@@ -208,6 +208,12 @@ h2 {
   border-color: var(--line-strong);
 }
 
+.dashboard-link {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+}
+
 .icon-button {
   display: grid;
   width: 38px;
@@ -233,6 +239,8 @@ h2 {
 
 button:hover:not(:disabled),
 button:focus-visible,
+.dashboard-link:hover,
+.dashboard-link:focus-visible,
 select:focus-visible {
   border-color: var(--brand);
   color: var(--brand-ink);
@@ -240,7 +248,8 @@ select:focus-visible {
   outline: none;
 }
 
-button:hover:not(:disabled) {
+button:hover:not(:disabled),
+.dashboard-link:hover {
   transform: translateY(-1px);
 }
 
