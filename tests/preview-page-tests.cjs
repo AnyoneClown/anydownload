@@ -5,13 +5,14 @@ const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 const Core = require("../extension/shared/core.js");
+const I18n = require("../extension/shared/i18n.js");
 const source = fs.readFileSync(path.join(__dirname, "../extension/preview/preview.js"), "utf8");
 const html = fs.readFileSync(path.join(__dirname, "../extension/preview/preview.html"), "utf8");
 const id = "preview-test-1234";
 const key = `imagePreview:${id}`;
 const now = 1789228800000;
 
-async function openPreview({ session = {}, cache = new Map(), clock = now, search = `?id=${id}`, missingTab = false, sourceTabUrl = "https://example.test/gallery" } = {}) {
+async function openPreview({ session = {}, cache = new Map(), clock = now, search = `?id=${id}`, missingTab = false, sourceTabUrl = "https://example.test/gallery", i18n = I18n } = {}) {
   const elements = new Map();
   const updates = [];
   const navigations = [];
@@ -22,6 +23,7 @@ async function openPreview({ session = {}, cache = new Map(), clock = now, searc
   PreviewURL.createObjectURL = () => "blob:preview-original";
   PreviewURL.revokeObjectURL = (url) => revoked.push(url);
   vm.runInNewContext(source, {
+    AnyDownloadI18n: i18n,
     ImageDownloaderCore: Core,
     URL: PreviewURL, AbortController,
     addEventListener: (type, callback) => { events[type] = callback; },
@@ -197,6 +199,31 @@ async function openPreview({ session = {}, cache = new Map(), clock = now, searc
   telegram.events.pagehide();
   assert.equal(telegram.transfers[0].signal.aborted, true);
   assert.deepEqual(telegram.revoked, ["blob:preview-original"]);
+
+  // Ukrainian, from the shipped dictionary.
+  const dictionaryFile = ["../extension/locales/uk.js"]
+    .map((file) => path.join(__dirname, file)).find((file) => fs.existsSync(file));
+  if (dictionaryFile) {
+    const i18n = I18n.create({ language: "uk", locales: { uk: require(dictionaryFile) } });
+    const ukrainian = await openPreview({ session: { [key]: payload }, i18n });
+    const ukrainianImage = ukrainian.elements.get("preview-image");
+    ukrainianImage.naturalWidth = 800;
+    ukrainianImage.naturalHeight = 600;
+    ukrainianImage.listeners.load();
+    assert.equal(ukrainian.elements.get("image-meta").textContent, "800 × 600 пікселів");
+    assert.equal(ukrainian.elements.get("image-name").textContent, "Photo", "The media name is page content");
+    ukrainian.elements.get("size-toggle").listeners.click();
+    assert.equal(ukrainian.elements.get("size-toggle").textContent, "Вписати у вікно");
+    assert.match(ukrainian.elements.get("preview-footer").textContent, /^Показано справжній розмір\./);
+    assert.equal(ukrainian.elements.get("preview-stage").classList.contains("actual-size"), true);
+    const unnamed = await openPreview({ session: { [key]: { ...payload, name: "", mediaType: "video", url: "https://cdn.example.test/clip.mp4" } }, i18n });
+    assert.equal(unnamed.elements.get("image-name").textContent, "Попередній перегляд відео");
+    assert.equal(unnamed.elements.get("loading-message").textContent, "Завантаження відео…");
+    const ukrainianExpired = await openPreview({ session: { [key]: { ...payload, createdAt: now - 5 * 60 * 1000 - 1 } }, i18n });
+    assert.equal(ukrainianExpired.elements.get("error-message").textContent,
+      "Термін дії цього попереднього перегляду минув. Поверніться на сторінку й відкрийте його знову.");
+    assert.equal(ukrainianExpired.elements.get("image-meta").textContent, "Попередній перегляд недоступний");
+  }
   console.log("Preview page checks passed.");
 })().catch(error => {
   console.error(error);

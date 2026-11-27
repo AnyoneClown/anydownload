@@ -28,6 +28,7 @@ async function openPage(options = {}) {
   let permissionReads = 0;
   let current = { ok: true, configured: true, consent: false, signedIn: false, config: CONFIG, ...options.status };
   const context = {
+    AnyDownloadI18n: options.i18n || require("../extension/shared/i18n.js"),
     URL, Date, console, setInterval: callback => { poll = callback; return 1; }, clearInterval() {},
     document: {
       querySelectorAll: () => Object.values(nodes),
@@ -76,6 +77,48 @@ async function openPage(options = {}) {
     resolvePermission: granted => permissionResolver(granted),
     storageChanged: () => changeListener({ cloudSyncState: { newValue: {} } }, "local")
   };
+}
+
+// The Ukrainian text comes from the shipped dictionary.
+function ukrainianDictionary() {
+  for (const candidate of ["../extension/locales/uk.js"]) {
+    try { return require(candidate); } catch (_error) { /* Try the next source. */ }
+  }
+  return null;
+}
+
+async function ukrainianChecks() {
+  const dictionary = ukrainianDictionary();
+  if (!dictionary) return;
+  const i18n = require("../extension/shared/i18n.js").create({ language: "uk", locales: { uk: dictionary } });
+  const signedOut = await openPage({ i18n });
+  assert.equal(signedOut.nodes["status-badge"].textContent, "Не підключено");
+  assert.equal(signedOut.nodes["account-email"].textContent, "Хмарна синхронізація");
+  signedOut.nodes["signin-button"].listeners.click();
+  assert.equal(signedOut.nodes["error-banner"].textContent, "Перш ніж продовжити, погодьтеся на хмарну синхронізацію вище.");
+
+  const failing = await openPage({ i18n, status: {
+    consent: true, signedIn: true, accountBound: true, email: "test@example.com",
+    lastSync: Date.now() - 5 * 60 * 1000, error: "Cloud request failed (503). Please try again."
+  } });
+  const text = id => failing.nodes[id].textContent;
+  assert.equal(text("error-banner"), "Не вдалося виконати запит до хмари (503). Спробуйте ще раз.",
+    "A status error from the cloud runtime is translated where it is shown");
+  assert.equal(text("status-badge"), "Потребує уваги");
+  assert.equal(text("account-email"), "test@example.com");
+  assert.equal(text("sync-button"), "Повторити синхронізацію");
+  assert.equal(text("signout-button"), "Вийти");
+  assert.equal(text("auto-label"), "Увімкнено");
+  assert.equal(text("last-sync"), "Остання успішна синхронізація: 5 хв тому");
+  assert.match(text("account-note"), /^Після виходу локальні й хмарні дані зберігаються\./);
+  await failing.updateStatus({ error: "Your cloud session expired. Sign in again." });
+  assert.equal(text("error-banner"), "Термін дії вашого хмарного сеансу минув. Увійдіть знову.");
+  await failing.updateStatus({ error: "Something Firefox said" });
+  assert.equal(text("error-banner"), "Something Firefox said", "Unknown text is shown unchanged");
+  await failing.updateStatus({ error: "", lastSync: Date.now() });
+  assert.equal(failing.nodes["error-banner"].hidden, true);
+  assert.equal(text("last-sync"), "Остання успішна синхронізація: щойно");
+  assert.equal(text("status-badge"), "Підключено");
 }
 
 async function run() {
@@ -219,6 +262,7 @@ async function run() {
     "Consent must disclose the recipient and data categories without opening details");
   assert.match(html, /not end-to-end encrypted/);
   assert.match(html, /Cloud-account deletion is currently managed by the service administrator/);
+  await ukrainianChecks();
   console.log("Cloud sync UI tests passed: private isolation, explicit consent, permissions, account binding, and safe status updates.");
 }
 

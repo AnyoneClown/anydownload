@@ -1539,7 +1539,8 @@ html.responsive-surface .app-shell {
   color: var(--ink);
 }
 
-#archive-selection-help {
+#archive-selection-help,
+.collection-actions-panel .load-entire-page-help {
   margin: 0 10px 6px;
 }
 

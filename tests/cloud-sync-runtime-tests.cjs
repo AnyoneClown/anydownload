@@ -618,7 +618,38 @@ async function idlePollSkipsLocalSnapshot() {
   assert.equal(h.local.includeBackgrounds, false, "A remote revision change is still applied on an otherwise idle poll");
 }
 
+async function snapshotReadsOnlySyncedKeys() {
+  let remote = { revision: 4, payload: { includeBackgrounds: true } };
+  const ignoreKey = IGNORE;
+  const galleryKeys = [`siteGallery:v2:${SITE}`, "siteGalleryIndex:v2", "siteGalleries:v1"];
+  const h = harness({ stored: { includeBackgrounds: true, [galleryKeys[0]]: { siteKey: SITE, records: [] },
+    [galleryKeys[1]]: [{ siteKey: SITE, updatedAt: 0, bytes: 2 }], [galleryKeys[2]]: [{ siteKey: SITE, records: [] }],
+    "downloadQueueState:v1": { jobs: [] }, [ignoreKey]: 5, [STATE]: signedState({ base: { includeBackgrounds: true }, revision: 4, lastSync: 0 }) },
+    fetch(call) {
+      if (call.method === "PATCH") { remote = { revision: call.body.revision, payload: call.body.payload }; return response([{ revision: remote.revision }]); }
+      return response([call.url.includes("payload") ? remote : { revision: remote.revision }]);
+    } });
+  await h.runtime.ready;
+  const get = h.browser.storage.local.get;
+  const read = new Set();
+  let fullReads = 0;
+  h.browser.storage.local.getKeys = async () => Object.keys(h.local);
+  h.browser.storage.local.get = (keys) => {
+    if (keys === null) fullReads += 1;
+    for (const key of Array.isArray(keys) ? keys : typeof keys === "string" ? [keys] : []) read.add(key);
+    return get(keys);
+  };
+  await h.write({ mediaLayout: "list" });
+  await h.browser.alarms.onAlarm.emit({ name: "anydownload-cloud-sync" });
+  assert.equal(remote.payload.mediaLayout, "list", "The local edit is uploaded");
+  assert.equal(remote.payload[ignoreKey], 5, "Ignore rules found by key listing are part of the snapshot");
+  assert.equal(fullReads, 0, "A snapshot lists keys instead of reading all of storage.local");
+  assert.ok(read.has(ignoreKey) && read.has("mediaLayout"));
+  assert.ok(!galleryKeys.some((key) => read.has(key)) && !read.has("downloadQueueState:v1"), "Galleries and the queue are never read for sync");
+  assert.ok(!galleryKeys.some((key) => key in remote.payload), "Galleries are never uploaded");
+}
+
 (async () => {
-  for (const check of [consentAndTrust, sharedProjectMigration, authentication, refreshAndOwnership, syncConflictsAndConcurrentEdits, revokedPermissions, journalRecovery, automaticDevices, syncProgressAndCancellation, integrationsSecurity, idlePollSkipsLocalSnapshot]) await check();
+  for (const check of [consentAndTrust, sharedProjectMigration, authentication, refreshAndOwnership, syncConflictsAndConcurrentEdits, revokedPermissions, journalRecovery, automaticDevices, syncProgressAndCancellation, integrationsSecurity, idlePollSkipsLocalSnapshot, snapshotReadsOnlySyncedKeys]) await check();
   console.log("Cloud sync runtime tests passed.");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

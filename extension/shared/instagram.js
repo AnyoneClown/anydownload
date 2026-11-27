@@ -1478,7 +1478,7 @@
       }
     }
 
-    function processJson(rootValue, sourceRoute, baseUrl, trustedLdRoot) {
+    function processJson(rootValue, sourceRoute, baseUrl, _trustedLdRoot) {
       let visitedNodes = 0;
       // The traversal limit is per JSON value: one oversized script must not
       // stop later profile, highlight, or story responses from being parsed.
@@ -1486,7 +1486,7 @@
       const seen = typeof WeakSet === "function" ? new WeakSet() : null;
       const processedContainers = typeof WeakSet === "function" ? new WeakSet() : null;
 
-      function processContainer(object, parentKey, depth, isRoot) {
+      function processContainer(object, parentKey, depth, _isRoot) {
         if (sourceRoute.kind === "story") {
           registerMatchingProfile(object, sourceRoute.username);
         }
@@ -3008,7 +3008,7 @@
         if (!hasExactScope && (ambiguousNeutralRoot || neutralCandidates.length > 1)) {
           return;
         }
-        let scoped = hasExactScope
+        const scoped = hasExactScope
           ? candidates.filter((item) => item.routeStatus === 1)
           : neutralCandidates;
         for (const candidate of scoped) {

@@ -66,11 +66,11 @@
               <option value="video">Videos</option>
             </select>
           </label>
-          <label class="option-row photos-only-toggle" title="Hide likely logos, icons, avatars, trackers, and other non-photo assets">
+          <label class="option-row photos-only-toggle" title="Hide images that look like logos, icons, avatars, or tracking pixels. Videos stay visible.">
             <input id="photos-only-input" type="checkbox" aria-describedby="photos-only-help">
             <span>Photos only</span>
           </label>
-          <p id="photos-only-help" class="field-help photos-only-help">Hide likely icons, logos, avatars, and tracking pixels.</p>
+          <p id="photos-only-help" class="field-help photos-only-help">Hides images that look like icons, logos, avatars, or tracking pixels. Videos stay visible.</p>
           <label id="instagram-collection-filter-field" class="compact-field" hidden>
             <span>Instagram collection</span>
             <select id="instagram-collection-filter-select">
@@ -120,7 +120,7 @@
         <strong id="summary-label" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">0 media files</strong>
       </section>
 
-      <div id="notice" class="notice" hidden><p id="notice-text" class="notice-text" role="status" aria-live="polite" aria-atomic="true"></p><button id="notice-dismiss-button" class="notice-dismiss" type="button" aria-label="Dismiss message" title="Dismiss"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button></div>
+      <div id="notice" class="notice" hidden><p id="notice-text" class="notice-text" role="status" aria-live="polite" aria-atomic="true"></p><button id="notice-dismiss-button" class="notice-dismiss" type="button" aria-label="Dismiss message" title="Dismiss message"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button></div>
       <div id="gallery-undo" class="gallery-undo" role="status" hidden><span>Website collection cleared.</span><button id="undo-clear-button" class="text-button" type="button">Undo</button></div>
       <div id="image-list" class="image-list" tabindex="-1" data-view="grid" role="list" aria-label="Media found on this page"></div>
       <nav id="gallery-pagination" class="gallery-pagination" aria-label="Collection pages" hidden>
@@ -152,9 +152,11 @@
     <section id="collection-actions-panel" class="settings-popover collection-actions-panel" popover aria-labelledby="collection-actions-heading">
       <div class="popover-heading"><h2 id="collection-actions-heading">Page actions</h2><button class="icon-button" type="button" popovertarget="collection-actions-panel" popovertargetaction="hide" aria-label="Close page actions">×</button></div>
       <button id="tracker-button" class="secondary-button tracker-button" type="button" popovertarget="tracker-panel" aria-expanded="false" aria-controls="tracker-panel" disabled>Track page</button>
+      <button id="load-entire-page-button" class="secondary-button" type="button" aria-describedby="load-entire-page-help" title="Scroll the page to its end, click its Load more buttons, and follow Next links to collect everything. You can stop at any time." disabled>Load entire page</button>
+      <p id="load-entire-page-help" class="field-help load-entire-page-help">Scrolls the page and follows Next links to collect everything.</p>
       <button id="refresh-media-button" class="secondary-button" type="button" title="Clear this website's remembered media and selections, then scan the current page again. Downloaded files and history are kept." disabled>Clear collection and rescan…</button>
       <label class="option-row scan-backgrounds" title="Include CSS background images on the next scan">
-        <input id="backgrounds-input" type="checkbox" checked><span>Include background images on the next scan</span>
+        <input id="backgrounds-input" type="checkbox"><span>Include background images on the next scan</span>
       </label>
       <button id="clear-gallery-button" class="text-button danger-button" type="button" title="Clear saved media and selections for this website. Downloaded files and history are kept. Undo is available until you leave this website or close the manager." disabled>Clear saved media for this website</button>
     </section>
@@ -178,7 +180,7 @@
       </div>
       <div class="folder-input-row">
         <span aria-hidden="true">Downloads /</span>
-        <input id="folder-input" type="text" value="Website media" maxlength="260" autocomplete="off" spellcheck="false" aria-describedby="folder-help">
+        <input id="folder-input" type="text" value="Website media" maxlength="260" autocomplete="off" spellcheck="false" aria-describedby="folder-help" translate="no">
       </div>
       <div class="folder-options">
         <label class="option-row" title="Show a Save As dialog when downloading exactly one file">
@@ -193,7 +195,7 @@
       </div>
       <div id="filename-template-panel" class="filename-template-panel" hidden>
         <label for="filename-template-input">Template</label>
-        <input id="filename-template-input" type="text" value="{index}-{filename}" maxlength="240" autocomplete="off" spellcheck="false" aria-describedby="filename-template-help">
+        <input id="filename-template-input" type="text" value="{index}-{filename}" maxlength="240" autocomplete="off" spellcheck="false" aria-describedby="filename-template-help" translate="no">
         <p id="filename-template-help" class="field-help" role="status" aria-live="polite" aria-atomic="true">Tokens: {filename}, {name}, {ext}, {index}, {hostname}, {page-title}, {width}, {height}, {date}. The zero-padded {index} follows selected page order.</p>
       </div>
     </section>
@@ -201,7 +203,7 @@
       <div class="popover-heading"><h2 id="tracker-heading">Track this page</h2><button class="icon-button" type="button" popovertarget="tracker-panel" popovertargetaction="hide" aria-label="Close tracking settings">×</button></div>
         <label id="tracker-page-field" class="compact-field tracker-page-field" hidden>
           <span>Page URL</span>
-          <input id="tracker-page-input" type="url" maxlength="2048" placeholder="https://example.com/gallery" autocomplete="off" spellcheck="false" aria-describedby="tracker-page-help">
+          <input id="tracker-page-input" type="url" maxlength="2048" placeholder="https://example.com/gallery" autocomplete="off" spellcheck="false" aria-describedby="tracker-page-help" translate="no">
           <span id="tracker-page-help" class="field-help">Use a webpage with images or direct videos in its HTML. JavaScript-only feeds may not work.</span>
         </label>
         <button id="tracker-page-retry" class="text-button" type="button" hidden>Retry checking page</button>
@@ -245,11 +247,11 @@
             </label>
             <label class="compact-field">
               <span>Include URL patterns</span>
-              <textarea id="tracker-include-patterns-input" rows="2" maxlength="4800" placeholder="*/gallery/*.jpg"></textarea>
+              <textarea id="tracker-include-patterns-input" rows="2" maxlength="4800" placeholder="*/gallery/*.jpg" translate="no"></textarea>
             </label>
             <label class="compact-field">
               <span>Exclude URL patterns</span>
-              <textarea id="tracker-exclude-patterns-input" rows="2" maxlength="4800" placeholder="*/thumbs/*"></textarea>
+              <textarea id="tracker-exclude-patterns-input" rows="2" maxlength="4800" placeholder="*/thumbs/*" translate="no"></textarea>
             </label>
             <label class="compact-field">
               <span>Max new items per check</span>
@@ -279,11 +281,11 @@
             </label>
             <label id="tracker-next-selector-field" class="compact-field" hidden>
               <span>Next-link selector (optional)</span>
-              <input id="tracker-next-selector-input" type="text" maxlength="240" autocomplete="off" placeholder="a.next">
+              <input id="tracker-next-selector-input" type="text" maxlength="240" autocomplete="off" placeholder="a.next" translate="no">
             </label>
             <label id="tracker-url-template-field" class="compact-field tracker-wide-field" hidden>
               <span>Page URL template</span>
-              <input id="tracker-url-template-input" type="text" maxlength="16384" autocomplete="off" spellcheck="false" placeholder="https://example.com/gallery?page={page}">
+              <input id="tracker-url-template-input" type="text" maxlength="16384" autocomplete="off" spellcheck="false" placeholder="https://example.com/gallery?page={page}" translate="no">
             </label>
           </div>
           <div class="tracker-notification-options">
@@ -310,7 +312,7 @@
 
     <dialog id="media-preview-dialog" class="media-preview-dialog" aria-labelledby="media-preview-title" aria-describedby="media-preview-meta">
       <header class="preview-heading"><h2 id="media-preview-title">Preview</h2><button id="close-preview-button" class="icon-button" type="button" aria-label="Close preview" autofocus>×</button></header>
-      <div id="media-preview-stage" class="media-preview-stage"></div>
+      <div id="media-preview-stage" class="media-preview-stage" translate="no"></div>
       <p id="media-preview-meta" class="field-help"></p>
       <p id="media-preview-error" class="field-help error" role="status" hidden>Preview unavailable. Try opening the source page.</p>
       <div class="preview-navigation"><button id="preview-previous-button" class="secondary-button" type="button">Previous</button><span id="media-preview-position" role="status"></span><button id="preview-next-button" class="secondary-button" type="button">Next</button></div>
@@ -335,7 +337,7 @@
         <p id="upload-destination-summary">Choose where the selected media should be uploaded.</p>
       </div>
       <div class="upload-destination-fields">
-        <label class="compact-field"><span>Connected server</span><select id="upload-connection-select"></select></label>
+        <label class="compact-field"><span>Connected server</span><select id="upload-connection-select" translate="no"></select></label>
         <div class="upload-album-heading"><label for="upload-album-select">Album</label></div>
         <select id="upload-album-select" aria-describedby="upload-album-help"><option value="">Library — no album</option></select>
         <p id="upload-album-help" class="field-help">Choose Library to upload without adding these files to an album.</p>
@@ -349,6 +351,8 @@
       </div>
     </dialog>
 
+    <script src="../locales/uk.js"></script>
+    <script src="../shared/i18n.js"></script>
     <script src="../shared/core.js"></script>
     <script src="../shared/image-fetch.js"></script>
     <script src="../shared/telegram.js"></script>
@@ -361,6 +365,7 @@
     <script src="../shared/tracker.js"></script>
     <script src="../shared/download-ledger.js"></script>
     <script src="../shared/gallery.js"></script>
+    <script src="../shared/variants.js"></script>
     <script src="../shared/immich.js"></script>
     <script src="../shared/integrations.js"></script>
     <script src="popup.js"></script>

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Test and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          # The project has no dependencies to cache.
+          package-manager-cache: false
+
+      - name: Check that versions match
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest_version="$(node -p "require('./extension/manifest.json').version")"
+          package_version="$(node -p "require('./package.json').version")"
+          if [[ "${package_version}" != "${manifest_version}" ]]; then
+            echo "package.json version ${package_version} does not match manifest version ${manifest_version}." >&2
+            exit 1
+          fi
+
+      - name: Run tests
+        run: npm test
+
+      - name: Lint extension
+        run: npm run lint

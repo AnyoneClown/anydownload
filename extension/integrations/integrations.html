@@ -33,7 +33,7 @@
         <h2 id="provider-title">Immich</h2>
         <p>Send images and direct video files to your Immich library or a writable album.</p>
         <p class="provider-limits">Up to 500 files per upload · 64 MiB per file</p>
-        <p id="provider-prerequisites" class="hint">You need an existing Immich server and an API key with <code>asset.upload</code> permission. For a local server, connect to its network or Tailscale.</p>
+        <p id="provider-prerequisites" class="hint" translate="no">You need an existing Immich server and an API key with <code>asset.upload</code> permission. For a local server, connect to its network or Tailscale.</p>
       </section>
       <p id="page-loading" class="page-loading" role="status">Checking your account and saved servers…</p>
       <p id="private-notice" class="state-note" hidden>Connect Immich in a normal Firefox window. Integrations and uploads are unavailable in private browsing.</p>
@@ -65,7 +65,7 @@
             <h2 id="form-title">Connect server</h2>
             <div id="server-field" class="form-field">
               <label for="server-url">Server URL</label>
-              <input id="server-url" type="url" required maxlength="2048" placeholder="https://photos.example.com" autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="server-note" disabled>
+              <input id="server-url" type="url" translate="no" required maxlength="2048" placeholder="https://photos.example.com" autocomplete="off" spellcheck="false" autocapitalize="none" aria-describedby="server-note" disabled>
               <p id="server-note" class="hint">HTTP, HTTPS, local network and Tailscale addresses are supported.</p>
             </div>
             <div class="form-field">
@@ -74,7 +74,7 @@
             </div>
             <details class="key-help">
               <summary>Create an Immich API key</summary>
-              <p>Create a key in your Immich account with <code>asset.upload</code>. For albums, also enable <code>album.read</code>, <code>albumAsset.create</code> and <code>user.read</code>.</p>
+              <p id="key-help-text" translate="no">Create a key in your Immich account with <code>asset.upload</code>. For albums, also enable <code>album.read</code>, <code>albumAsset.create</code> and <code>user.read</code>.</p>
             </details>
             <div class="form-actions">
               <button id="save" class="primary-button" type="submit" disabled>Test &amp; save</button>
@@ -94,6 +94,8 @@
         </div>
       </section>
     </main>
+    <script src="../locales/uk.js"></script>
+    <script src="../shared/i18n.js"></script>
     <script src="../shared/navigation.js"></script>
     <script src="../shared/immich.js"></script>
     <script src="../shared/integrations.js"></script>

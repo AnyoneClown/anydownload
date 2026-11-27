@@ -227,7 +227,7 @@ assert.equal(working.stats.lifetime.completed, 1, "Replayed completion must be c
 assert.equal(working.stats.lifetime.bytesDownloaded, 100, "Replayed bytes must be counted once");
 
 let delayedMetadata = enqueue(Queue.emptyState(BASE_TIME), 1).state;
-let delayedClaim = Queue.claimNextTasks(delayedMetadata, {
+const delayedClaim = Queue.claimNextTasks(delayedMetadata, {
   concurrency: 1,
   now: BASE_TIME + 1
 });
@@ -482,7 +482,7 @@ assert.equal(summary.percent, 71);
 assert.equal(Queue.progressSummary(working, "missing", { now: BASE_TIME }), null);
 assert.equal(Queue.progressSummary(working, "", { now: BASE_TIME }).total, 3);
 
-let retriedResult = Queue.retryFailures(working, {
+const retriedResult = Queue.retryFailures(working, {
   jobId: working.jobs[0].id,
   now: BASE_TIME + 14
 });
@@ -509,7 +509,7 @@ assert.equal(working.history.length, 1);
 assert.equal(working.history[0].status, "complete");
 
 let reconciled = enqueue(Queue.emptyState(BASE_TIME), 2).state;
-let reconcileClaim = Queue.claimNextTasks(reconciled, { concurrency: 2, now: BASE_TIME + 1 });
+const reconcileClaim = Queue.claimNextTasks(reconciled, { concurrency: 2, now: BASE_TIME + 1 });
 reconciled = Queue.bindDownload(reconcileClaim.state, reconcileClaim.tasks[0].id, 201, {
   now: BASE_TIME + 2
 });
@@ -600,7 +600,15 @@ const immutableTransitions = [
   () => Queue.retryFailures(immutableMixedQueue, immutableOptions),
   () => Queue.markLedgerRecorded(immutableMixedQueue, ["mixed-complete"], immutableOptions),
   () => Queue.clearCompleted(immutableMixedQueue, immutableOptions),
-  () => Queue.clearHistory(immutableMixedQueue, immutableOptions)
+  () => Queue.clearHistory(immutableMixedQueue, immutableOptions),
+  () => Queue.clearHistory(immutableMixedQueue, { ...immutableOptions, finishedJobs: true }),
+  () => Queue.applyDownloadSnapshot(
+    immutableMixedQueue,
+    { id: 502, state: "interrupted", error: "NETWORK_FAILED" },
+    { ...immutableOptions, autoRetry: true }
+  ),
+  () => Queue.claimCompletionNotices(immutableMixedQueue, { ...immutableOptions, minimumTasks: 1 }),
+  () => Queue.nextRetryAt(immutableMixedQueue, immutableOptions)
 ];
 for (const transition of immutableTransitions) {
   assert.doesNotThrow(transition, "Queue transitions must accept deeply frozen prior states");
@@ -655,7 +663,7 @@ assert.equal(targeted.stats.lifetime.interrupted, 2);
 assert.equal(targeted.stats.lifetime.cancelled, 1);
 
 const targetedInput = targeted;
-let targetedRetry = Queue.retryTask(targeted, targetedClaim.tasks[0].id, {
+const targetedRetry = Queue.retryTask(targeted, targetedClaim.tasks[0].id, {
   now: BASE_TIME + 4
 });
 targeted = targetedRetry.state;
@@ -1055,6 +1063,408 @@ assert.equal(boundedHistory.stats.lifetime.enqueued, 107);
   assert.equal(reused.jobs[1].tasks[0].status, "complete", "Events for a reused id must reach the new task");
   assert.equal(reused.jobs[1].tasks[0].bytesReceived, 4);
   assert.equal(reused.jobs[0].tasks[0].bytesReceived, 9);
+}
+
+// Automatic retry of transient interruptions: bounded, delayed, persisted on
+// the task, and never applied to cancellations, file errors or server refusals.
+{
+  assert.equal(Queue.AUTO_RETRY_LIMIT, 2);
+  assert.deepEqual(Array.from(Queue.AUTO_RETRY_DELAYS_MS), [5000, 30000]);
+  assert.ok(Object.isFrozen(Queue.AUTO_RETRY_DELAYS_MS));
+  for (const reason of [
+    "NETWORK_FAILED", "NETWORK_TIMEOUT", "NETWORK_DISCONNECTED",
+    "NETWORK_SERVER_DOWN", "SERVER_FAILED", "CRASH"
+  ]) {
+    assert.equal(Queue.isTransientError(reason), true, `${reason} is worth another attempt`);
+  }
+  for (const reason of [
+    "USER_CANCELED", "USER_SHUTDOWN", "FILE_FAILED", "FILE_NO_SPACE", "FILE_ACCESS_DENIED",
+    "FILE_TRANSIENT_ERROR", "SERVER_FORBIDDEN", "SERVER_UNAUTHORIZED", "SERVER_BAD_CONTENT",
+    "SERVER_NO_RANGE", "SERVER_CERT_PROBLEM", "NETWORK_INVALID_REQUEST", "network_failed",
+    " NETWORK_FAILED", "Download no longer exists in Firefox history.", "", null, undefined, 7,
+    { toString() { return "NETWORK_FAILED"; } }
+  ]) {
+    assert.equal(Queue.isTransientError(reason), false, `${String(reason)} must not be retried automatically`);
+  }
+
+  const start = (count, tag) => {
+    let state = enqueue(Queue.emptyState(BASE_TIME), count, {
+      idFactory: (kind, index) => `${kind}-${tag}-${index}`
+    }).state;
+    const claimed = Queue.claimNextTasks(state, { concurrency: count, now: BASE_TIME + 1 });
+    state = claimed.state;
+    claimed.tasks.forEach((task, index) => {
+      state = Queue.bindDownload(state, task.id, 9000 + index, { now: BASE_TIME + 2 });
+    });
+    return state;
+  };
+  const failure = (id, error) => ({ id, state: "interrupted", paused: false, error });
+
+  // Without the option the model behaves exactly as before.
+  const plain = Queue.applyDownloadSnapshot(start(1, "plain"), failure(9000, "NETWORK_FAILED"), {
+    now: BASE_TIME + 10
+  });
+  assert.equal(plain.jobs[0].tasks[0].status, "interrupted");
+  assert.equal(plain.jobs[0].tasks[0].autoRetries, 0);
+  assert.equal(plain.jobs[0].tasks[0].retryAt, 0);
+  assert.equal(plain.jobs[0].status, "interrupted");
+
+  const running = freezeState(start(2, "auto"));
+  let retried = Queue.applyDownloadSnapshot(running, failure(9000, "NETWORK_FAILED"), {
+    now: BASE_TIME + 10,
+    autoRetry: true
+  });
+  assert.equal(running.jobs[0].tasks[0].status, "in_progress", "The prior state must stay untouched");
+  let waiting = retried.jobs[0].tasks[0];
+  assert.equal(waiting.status, "queued", "A transient interruption re-queues the file");
+  assert.equal(waiting.retryAt, BASE_TIME + 10 + 5000, "The first retry waits about five seconds");
+  assert.equal(waiting.autoRetries, 1);
+  assert.equal(waiting.attempt, 2, "An automatic retry uses the bounded attempt counter");
+  assert.equal(waiting.recordedAttempt, 1);
+  assert.equal(waiting.downloadId, null);
+  assert.equal(waiting.needsReconciliation, false);
+  assert.equal(waiting.completedAt, 0);
+  assert.equal(waiting.error, "NETWORK_FAILED", "The reason stays visible while the file waits");
+  assert.equal(retried.jobs[0].status, "in_progress", "A batch with a pending retry is not finished");
+  assert.equal(retried.jobs[0].finishedAt, 0);
+  assert.equal(retried.history.length, 0);
+  assert.equal(retried.stats.lifetime.interrupted, 1, "The failed attempt still counts as an attempt");
+  assert.equal(Queue.progressSummary(retried).interrupted, 0);
+  assert.equal(Queue.progressSummary(retried).queued, 1);
+  assert.equal(Queue.progressSummary(retried).retrying, 1);
+  assert.equal(Queue.retryDelayRemaining(waiting, BASE_TIME + 10), 5000);
+  assert.equal(Queue.retryDelayRemaining(waiting, BASE_TIME + 5010), 0);
+  assert.equal(Queue.nextRetryAt(retried, { now: BASE_TIME + 11 }), BASE_TIME + 5010);
+  assert.equal(Queue.nextRetryAt(retried, { now: BASE_TIME + 5010 }), 0, "A due retry needs no further wake-up");
+
+  // The retry time is part of the durable state.
+  const restored = Queue.hydrate(JSON.parse(JSON.stringify(retried)), { now: BASE_TIME + 20 });
+  assert.equal(restored.jobs[0].tasks[0].retryAt, BASE_TIME + 5010);
+  assert.equal(restored.jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(Queue.nextRetryAt(restored, { now: BASE_TIME + 20 }), BASE_TIME + 5010);
+
+  // Not due yet: a free slot must not start it early, and it does not block
+  // or consume the concurrency limit.
+  let early = Queue.claimNextTasks(retried, { concurrency: 3, now: BASE_TIME + 4000 });
+  assert.equal(early.tasks.length, 0);
+  assert.equal(early.state.jobs[0].tasks[0].status, "queued");
+  // Due, but the only slot is taken by the other running file.
+  early = Queue.claimNextTasks(retried, { concurrency: 1, now: BASE_TIME + 6000 });
+  assert.equal(early.tasks.length, 0, "A due retry still respects the concurrency limit");
+  let due = Queue.claimNextTasks(retried, { concurrency: 2, now: BASE_TIME + 6000 });
+  assert.deepEqual(due.tasks.map((task) => [task.id, task.attempt]), [["task-auto-0", 2]]);
+  assert.equal(due.state.jobs[0].tasks[0].status, "starting");
+  assert.equal(due.state.jobs[0].tasks[0].retryAt, 0);
+  assert.equal(due.state.jobs[0].tasks[0].error, "", "Starting the retry clears the old reason");
+  assert.equal(due.state.jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(retried.jobs[0].tasks[0].retryAt, BASE_TIME + 5010, "Claiming must not edit the prior state");
+
+  // Second transient failure: one more attempt after the longer delay.
+  retried = Queue.bindDownload(due.state, "task-auto-0", 9100, { now: BASE_TIME + 6001 });
+  retried = Queue.applyDownloadChange(retried, 9100, {
+    state: { previous: "in_progress", current: "interrupted" },
+    error: { current: "SERVER_FAILED" }
+  }, { now: BASE_TIME + 7000, autoRetry: true });
+  waiting = retried.jobs[0].tasks[0];
+  assert.equal(waiting.status, "queued");
+  assert.equal(waiting.autoRetries, 2);
+  assert.equal(waiting.retryAt, BASE_TIME + 7000 + 30000);
+  assert.equal(waiting.attempt, 3);
+  due = Queue.claimNextTasks(retried, { concurrency: 2, now: BASE_TIME + 40000 });
+  assert.equal(due.tasks.length, 1);
+  retried = Queue.bindDownload(due.state, "task-auto-0", 9101, { now: BASE_TIME + 40001 });
+
+  // Third failure: the budget of two automatic retries is used up.
+  retried = Queue.applyDownloadSnapshots(retried, [failure(9101, "NETWORK_FAILED")], {
+    now: BASE_TIME + 41000,
+    autoRetry: true
+  });
+  waiting = retried.jobs[0].tasks[0];
+  assert.equal(waiting.status, "interrupted", "At most two automatic attempts per task");
+  assert.equal(waiting.autoRetries, 2);
+  assert.equal(waiting.retryAt, 0);
+  assert.equal(waiting.attempt, 3);
+  assert.equal(retried.stats.lifetime.interrupted, 3);
+  assert.equal(Queue.progressSummary(retried).retrying, 0);
+  assert.equal(Queue.nextRetryAt(retried, { now: BASE_TIME + 41000 }), 0);
+
+  // A manual retry starts a fresh budget.
+  const manual = Queue.retryTask(retried, "task-auto-0", { now: BASE_TIME + 42000 });
+  assert.equal(manual.retried, 1);
+  assert.equal(manual.state.jobs[0].tasks[0].autoRetries, 0);
+  assert.equal(manual.state.jobs[0].tasks[0].retryAt, 0);
+  assert.equal(manual.state.jobs[0].tasks[0].attempt, 4);
+  const bulk = Queue.retryFailures(retried, { now: BASE_TIME + 42000 });
+  assert.equal(bulk.retried, 1);
+  assert.equal(bulk.state.jobs[0].tasks[0].autoRetries, 0);
+
+  // Everything that is not a transient interruption stays a failure.
+  for (const reason of ["USER_CANCELED", "FILE_FAILED", "SERVER_FORBIDDEN", "SERVER_UNAUTHORIZED", "SERVER_BAD_CONTENT", ""]) {
+    const permanent = Queue.applyDownloadSnapshot(start(1, "permanent"), failure(9000, reason), {
+      now: BASE_TIME + 10,
+      autoRetry: true
+    });
+    assert.equal(permanent.jobs[0].tasks[0].status, "interrupted", `${reason || "An unknown reason"} must not be retried`);
+    assert.equal(permanent.jobs[0].tasks[0].autoRetries, 0);
+    assert.equal(permanent.jobs[0].tasks[0].retryAt, 0);
+    assert.equal(Queue.nextRetryAt(permanent, { now: BASE_TIME + 10 }), 0);
+  }
+  for (const option of [undefined, false, "true", 1, {}]) {
+    const disabled = Queue.applyDownloadSnapshot(start(1, "off"), failure(9000, "NETWORK_FAILED"), {
+      now: BASE_TIME + 10,
+      autoRetry: option
+    });
+    assert.equal(disabled.jobs[0].tasks[0].status, "interrupted", "Only an explicit true enables retries");
+  }
+  const startFailure = Queue.interruptTask(
+    Queue.claimNextTasks(enqueue(Queue.emptyState(BASE_TIME), 1).state, { concurrency: 1, now: BASE_TIME + 1 }).state,
+    "task-0",
+    "NETWORK_FAILED",
+    { now: BASE_TIME + 2 }
+  );
+  assert.equal(startFailure.jobs[0].tasks[0].status, "interrupted", "A failed start is not a Firefox interruption");
+
+  // A Firefox pause is "interrupted" with paused: true and stays resumable
+  // even when retries are enabled.
+  let pausedInFirefox = Queue.applyDownloadSnapshot(start(1, "pause"), {
+    id: 9000, state: "interrupted", paused: true, error: "USER_CANCELED"
+  }, { now: BASE_TIME + 10, autoRetry: true });
+  assert.equal(pausedInFirefox.jobs[0].tasks[0].status, "paused");
+  assert.equal(pausedInFirefox.jobs[0].tasks[0].downloadId, 9000);
+  assert.equal(pausedInFirefox.jobs[0].tasks[0].autoRetries, 0);
+  pausedInFirefox = Queue.applyDownloadChange(pausedInFirefox, 9000, {
+    state: { current: "interrupted" },
+    paused: { current: true },
+    error: { current: "NETWORK_FAILED" }
+  }, { now: BASE_TIME + 11, autoRetry: true });
+  assert.equal(pausedInFirefox.jobs[0].tasks[0].status, "paused", "paused: true wins over any error code");
+  assert.equal(pausedInFirefox.stats.lifetime.interrupted, 0);
+
+  // Cancelling a file that waits for its retry cancels the retry.
+  const waitingState = Queue.applyDownloadSnapshot(start(1, "cancel"), failure(9000, "NETWORK_FAILED"), {
+    now: BASE_TIME + 10,
+    autoRetry: true
+  });
+  assert.equal(waitingState.jobs[0].status, "queued");
+  let cancelledRetry = Queue.cancelTask(waitingState, "task-cancel-0", { now: BASE_TIME + 20 });
+  assert.equal(cancelledRetry.jobs[0].tasks[0].status, "cancelled");
+  assert.equal(cancelledRetry.jobs[0].tasks[0].retryAt, 0);
+  assert.equal(cancelledRetry.jobs[0].status, "cancelled");
+  assert.equal(Queue.nextRetryAt(cancelledRetry, { now: BASE_TIME + 20 }), 0);
+  assert.equal(Queue.claimNextTasks(cancelledRetry, { concurrency: 3, now: BASE_TIME + 60000 }).tasks.length, 0);
+  cancelledRetry = Queue.cancelTasks(waitingState, ["task-cancel-0"], { now: BASE_TIME + 20 });
+  assert.equal(cancelledRetry.cancelled, 1);
+  assert.equal(cancelledRetry.state.jobs[0].tasks[0].retryAt, 0);
+  assert.equal(Queue.nextRetryAt(cancelledRetry.state, { now: BASE_TIME + 20 }), 0);
+
+  // "Retry now" drops only the delay.
+  const retryNow = Queue.retryTask(waitingState, "task-cancel-0", { now: BASE_TIME + 20 });
+  assert.equal(retryNow.retried, 1);
+  assert.equal(retryNow.state.jobs[0].tasks[0].retryAt, 0);
+  assert.equal(retryNow.state.jobs[0].tasks[0].attempt, 2);
+  assert.equal(retryNow.state.jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(Queue.claimNextTasks(retryNow.state, { concurrency: 1, now: BASE_TIME + 21 }).tasks.length, 1);
+  assert.equal(Queue.retryFailures(waitingState, { now: BASE_TIME + 20 }).retried, 0, "A waiting file is not a failure");
+
+  // Pausing keeps the retry; resuming makes it claimable once it is due.
+  let pausedRetry = Queue.setTasksPaused(waitingState, ["task-cancel-0"], true, { now: BASE_TIME + 20 }).state;
+  assert.equal(pausedRetry.jobs[0].tasks[0].status, "paused");
+  assert.equal(Queue.nextRetryAt(pausedRetry, { now: BASE_TIME + 20 }), 0);
+  assert.equal(Queue.claimNextTasks(pausedRetry, { concurrency: 1, now: BASE_TIME + 60000 }).tasks.length, 0);
+  pausedRetry = Queue.setTasksPaused(pausedRetry, ["task-cancel-0"], false, { now: BASE_TIME + 60000 }).state;
+  assert.equal(Queue.claimNextTasks(pausedRetry, { concurrency: 1, now: BASE_TIME + 60001 }).tasks.length, 1);
+
+  // The bounded attempt counter also stops automatic retries.
+  const exhausted = Queue.hydrate({ jobs: [{ id: "exhausted-job", tasks: [{
+    id: "exhausted-task", url: "https://images.example/exhausted.jpg",
+    status: "in_progress", downloadId: 77, attempt: 1000000
+  }] }] }, { now: BASE_TIME });
+  const refused = Queue.applyDownloadSnapshot(exhausted, failure(77, "NETWORK_FAILED"), {
+    now: BASE_TIME + 1,
+    autoRetry: true
+  });
+  assert.equal(refused.jobs[0].tasks[0].status, "interrupted");
+  assert.equal(refused.jobs[0].tasks[0].attempt, 1000000);
+  assert.equal(refused.jobs[0].tasks[0].retryAt, 0);
+
+  // Stored retry data is validated like everything else.
+  const hostile = Queue.hydrate({ jobs: [{ id: "hostile-job", tasks: [
+    { id: "far", url: "https://images.example/far.jpg", status: "queued", retryAt: BASE_TIME + 86400000, autoRetries: 99 },
+    { id: "text", url: "https://images.example/text.jpg", status: "queued", retryAt: "soon", autoRetries: -4 },
+    { id: "done", url: "https://images.example/done.jpg", status: "complete", downloadId: 3, retryAt: BASE_TIME + 1000, autoRetries: 1 },
+    { id: "near", url: "https://images.example/near.jpg", status: "queued", retryAt: BASE_TIME + 1000, autoRetries: 1 }
+  ] }] }, { now: BASE_TIME });
+  const [far, text, done, near] = hostile.jobs[0].tasks;
+  assert.equal(far.retryAt, 0, "A retry time beyond the longest delay cannot strand a task");
+  assert.equal(far.autoRetries, Queue.AUTO_RETRY_LIMIT);
+  assert.equal(text.retryAt, 0);
+  assert.equal(text.autoRetries, 0);
+  assert.equal(done.retryAt, 0, "Only a queued or paused task can wait for a retry");
+  assert.equal(near.retryAt, BASE_TIME + 1000);
+  assert.equal(Queue.nextRetryAt(hostile, { now: BASE_TIME }), BASE_TIME + 1000);
+  assert.deepEqual(
+    Queue.claimNextTasks(hostile, { concurrency: 5, now: BASE_TIME }).tasks.map((task) => task.id),
+    ["far", "text"]
+  );
+  // A clock that jumped back must not leave the file waiting for hours.
+  assert.equal(Queue.retryDelayRemaining(near, BASE_TIME - 3600000), 0);
+  assert.equal(Queue.retryDelayRemaining({ status: "starting", retryAt: BASE_TIME + 1000 }, BASE_TIME), 0);
+  assert.equal(Queue.retryDelayRemaining(null, BASE_TIME), 0);
+}
+
+// One completion notice per finished batch of two or more files, claimed
+// durably so it cannot be announced twice.
+{
+  assert.equal(Queue.COMPLETION_NOTICE_MIN_TASKS, 2);
+  const begin = (count, tag) => {
+    let state = enqueue(Queue.emptyState(BASE_TIME), count, {
+      idFactory: (kind, index) => `${kind}-${tag}-${index}`
+    }).state;
+    const claimed = Queue.claimNextTasks(state, { concurrency: count, now: BASE_TIME + 1 });
+    state = claimed.state;
+    claimed.tasks.forEach((task, index) => {
+      state = Queue.bindDownload(state, task.id, 9500 + index, { now: BASE_TIME + 2 });
+    });
+    return state;
+  };
+  let batch = begin(3, "notice");
+  assert.equal(batch.jobs[0].completionNotified, false);
+  let claimed = Queue.claimCompletionNotices(batch, { now: BASE_TIME + 3 });
+  assert.deepEqual(claimed.notices, [], "A running batch is not announced");
+  assert.equal(claimed.state, batch, "Nothing to claim means nothing to write");
+
+  batch = Queue.applyDownloadSnapshot(batch, { id: 9500, state: "complete" }, { now: BASE_TIME + 4 });
+  batch = Queue.applyDownloadSnapshot(batch, { id: 9501, state: "complete" }, { now: BASE_TIME + 5 });
+  batch = Queue.applyDownloadSnapshot(batch, { id: 9502, state: "interrupted", error: "NETWORK_FAILED" }, {
+    now: BASE_TIME + 6,
+    autoRetry: true
+  });
+  claimed = Queue.claimCompletionNotices(batch, { now: BASE_TIME + 7 });
+  assert.deepEqual(claimed.notices, [], "A batch that waits for an automatic retry is not finished yet");
+
+  const due = Queue.claimNextTasks(batch, { concurrency: 3, now: BASE_TIME + 6000 });
+  batch = Queue.bindDownload(due.state, due.tasks[0].id, 9600, { now: BASE_TIME + 6001 });
+  batch = freezeState(Queue.applyDownloadSnapshot(batch, { id: 9600, state: "interrupted", error: "FILE_FAILED" }, {
+    now: BASE_TIME + 6002,
+    autoRetry: true
+  }));
+  assert.equal(batch.jobs[0].status, "interrupted");
+  claimed = Queue.claimCompletionNotices(batch, { now: BASE_TIME + 6003 });
+  assert.deepEqual(claimed.notices, [{
+    jobId: "job-notice-0", total: 3, completed: 2, failed: 1, cancelled: 0
+  }], "A notice carries counts only");
+  assert.equal(claimed.state.jobs[0].completionNotified, true);
+  assert.equal(batch.jobs[0].completionNotified, false, "Claiming must not edit the prior state");
+  assert.deepEqual(Queue.claimCompletionNotices(claimed.state, { now: BASE_TIME + 6004 }).notices, []);
+
+  // The claim survives storage, so a restarted background stays quiet.
+  const stored = JSON.parse(JSON.stringify(claimed.state));
+  assert.equal(stored.jobs[0].completionNotified, true);
+  const reloaded = Queue.hydrate(stored, { now: BASE_TIME + 7000 });
+  assert.deepEqual(Queue.claimCompletionNotices(reloaded, { now: BASE_TIME + 7001 }).notices, []);
+  // A finished batch stored but not yet announced is announced once.
+  stored.jobs[0].completionNotified = false;
+  assert.equal(Queue.claimCompletionNotices(stored, { now: BASE_TIME + 7001 }).notices.length, 1);
+  // Batches finished before this feature existed carry no flag and stay quiet.
+  delete stored.jobs[0].completionNotified;
+  assert.equal(Queue.hydrate(stored, { now: BASE_TIME + 7000 }).jobs[0].completionNotified, true);
+  assert.deepEqual(Queue.claimCompletionNotices(stored, { now: BASE_TIME + 7001 }).notices, []);
+  stored.jobs[0].completionNotified = "false";
+  assert.deepEqual(Queue.claimCompletionNotices(stored, { now: BASE_TIME + 7001 }).notices, []);
+
+  // Retrying reopens the batch; finishing again announces it again.
+  const reopened = Queue.retryFailures(claimed.state, { now: BASE_TIME + 8000 }).state;
+  assert.equal(reopened.jobs[0].completionNotified, false);
+  assert.deepEqual(Queue.claimCompletionNotices(reopened, { now: BASE_TIME + 8001 }).notices, []);
+
+  // A single file is never announced, whatever its result.
+  let single = begin(1, "single");
+  single = Queue.applyDownloadSnapshot(single, { id: 9500, state: "complete" }, { now: BASE_TIME + 4 });
+  claimed = Queue.claimCompletionNotices(single, { now: BASE_TIME + 5 });
+  assert.deepEqual(claimed.notices, []);
+  assert.equal(claimed.state, single);
+  assert.equal(Queue.claimCompletionNotices(single, { now: BASE_TIME + 5, minimumTasks: 1 }).notices.length, 1);
+  assert.deepEqual(Queue.claimCompletionNotices(single, { now: BASE_TIME + 5, minimumTasks: "many" }).notices, []);
+  assert.deepEqual(Queue.claimCompletionNotices(null, { now: BASE_TIME }).notices, []);
+}
+
+// Clearing history can also drop finished batches, and nothing else.
+{
+  let state = Queue.emptyState(BASE_TIME);
+  const add = (tag, count) => {
+    state = enqueue(state, count, {
+      idFactory: (kind, index) => `${kind}-${tag}-${index}`,
+      label: tag
+    }).state;
+  };
+  for (const tag of ["done", "failed", "cancelled", "pending", "paused", "retrying", "unsettled", "unrecorded"]) {
+    add(tag, tag === "pending" ? 2 : 1);
+  }
+  const claimed = Queue.claimNextTasks(state, { concurrency: 16, now: BASE_TIME + 1 });
+  state = claimed.state;
+  const downloadIds = new Map();
+  claimed.tasks.forEach((task, index) => {
+    if (task.id === "task-pending-1") {
+      return;
+    }
+    downloadIds.set(task.id, 9800 + index);
+    state = Queue.bindDownload(state, task.id, 9800 + index, { now: BASE_TIME + 2 });
+  });
+  const id = (tag) => downloadIds.get(`task-${tag}-0`);
+  state = Queue.applyDownloadSnapshot(state, { id: id("done"), state: "complete", bytesReceived: 5, totalBytes: 5 }, { now: BASE_TIME + 3 });
+  state = Queue.applyDownloadSnapshot(state, { id: id("failed"), state: "interrupted", error: "FILE_FAILED" }, { now: BASE_TIME + 3 });
+  state = Queue.cancelTask(state, "task-cancelled-0", { now: BASE_TIME + 3 });
+  state = Queue.setTaskPaused(state, "task-paused-0", true, { now: BASE_TIME + 3 });
+  state = Queue.applyDownloadSnapshot(state, { id: id("retrying"), state: "interrupted", error: "NETWORK_FAILED" }, {
+    now: BASE_TIME + 3,
+    autoRetry: true
+  });
+  state = Queue.applyDownloadChange(state, id("unsettled"), { state: { current: "complete" } }, { now: BASE_TIME + 3 });
+  state = Queue.applyDownloadSnapshot(state, { id: id("unrecorded"), state: "complete" }, { now: BASE_TIME + 3 });
+  state = Queue.markLedgerRecorded(state, ["task-done-0", "task-unsettled-0"], { now: BASE_TIME + 4 });
+  state = freezeState(state);
+  assert.equal(state.jobs.find((job) => job.id === "job-unsettled-0").tasks[0].needsReconciliation, true);
+  assert.equal(state.history.length, 5);
+  const statsBefore = JSON.stringify(state.stats);
+
+  const summariesOnly = Queue.clearHistory(state, { now: BASE_TIME + 5 });
+  assert.equal(summariesOnly.removed, 5);
+  assert.equal(summariesOnly.removedJobs, 0);
+  assert.equal(summariesOnly.state.jobs.length, 8, "Without the option only the summaries go");
+
+  const cleared = Queue.clearHistory(state, {
+    now: BASE_TIME + 5,
+    finishedJobs: true,
+    keepLedgerPending: true
+  });
+  assert.equal(cleared.removed, 5);
+  assert.equal(cleared.removedJobs, 3);
+  assert.deepEqual(cleared.state.history, []);
+  assert.deepEqual(
+    cleared.state.jobs.map((job) => [job.label, job.status]),
+    [
+      ["pending", "in_progress"],
+      ["paused", "paused"],
+      ["retrying", "queued"],
+      ["unsettled", "complete"],
+      ["unrecorded", "complete"]
+    ],
+    "Active, queued, paused and retry-pending work stays, as does unsettled bookkeeping"
+  );
+  assert.equal(cleared.state.jobs[2].tasks[0].retryAt, BASE_TIME + 3 + 5000);
+  assert.equal(JSON.stringify(cleared.state.stats), statsBefore, "Clearing history keeps the statistics");
+  assert.equal(state.jobs.length, 8, "Clearing must not edit the prior state");
+  assert.equal(state.history.length, 5);
+
+  const withoutLedger = Queue.clearHistory(state, { now: BASE_TIME + 5, finishedJobs: true });
+  assert.equal(withoutLedger.removedJobs, 4, "Without a ledger a completed batch has nothing left to record");
+  assert.ok(withoutLedger.state.jobs.some((job) => job.label === "unsettled"));
+  assert.equal(Queue.clearHistory(state, { now: BASE_TIME + 5, finishedJobs: "yes" }).removedJobs, 0);
+
+  // A batch that finishes after the clear is recorded as new history.
+  let later = Queue.applyDownloadSnapshot(cleared.state, { id: downloadIds.get("task-pending-0"), state: "complete" }, { now: BASE_TIME + 6 });
+  later = Queue.cancelTask(later, "task-pending-1", { now: BASE_TIME + 7 });
+  assert.deepEqual(later.history.map((item) => item.label), ["pending"]);
 }
 
 console.log("All durable download queue/history checks passed.");

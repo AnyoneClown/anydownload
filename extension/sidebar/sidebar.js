@@ -1,6 +1,7 @@
 (() => {
   "use strict";
 
+  const { t } = globalThis.AnyDownloadI18n;
   const status = document.getElementById("sidebar-status");
   const fallbackLink = document.getElementById("open-manager-link");
 
@@ -10,6 +11,6 @@
     window.location.replace(managerUrl);
   } catch (error) {
     console.error("Unable to open the AnyDownload sidebar", error);
-    status.textContent = "The media manager could not open automatically. Use the link below to try again.";
+    status.textContent = t("The media manager could not open automatically. Use the link below to try again.");
   }
 })();

@@ -3,6 +3,9 @@
 const assert = require("assert").strict;
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
+// Loading i18n.js also provides the AnyDownloadI18n global that tracking.js reads.
+const I18n = require("../extension/shared/i18n.js");
 const Tracking = require("../extension/tracking/tracking.js");
 
 const trackers = [
@@ -144,7 +147,7 @@ function descendants(node) {
 
 async function loadDashboard({ incognito = false, failures = new Set(), changeTrackersDuringReview = false, workspace,
   initialTrackers = trackers, initialReviews, loadError = false, deferLoad = false, deferContext = false,
-  sourceTabId = "", createError = false } = {}) {
+  sourceTabId = "", createError = false, tracking = Tracking } = {}) {
   const document = { activeElement: null, listeners: {} };
   const html = fs.readFileSync(path.join(__dirname, "../extension/tracking/tracking.html"), "utf8");
   const elements = new Map([...html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"[^>]*>/g)].map((match) =>
@@ -167,7 +170,7 @@ async function loadDashboard({ incognito = false, failures = new Set(), changeTr
     { id: "review-three", trackerId: "tracker-active", filename: "three.jpg", url: "https://example.test/three.jpg", mediaType: "image" }
   ]);
   let storageListener;
-  Tracking.initialize({
+  tracking.initialize({
     document,
     location: { href: `moz-extension://test/tracking/tracking.html?sourceTabId=${encodeURIComponent(sourceTabId)}` },
     frameElement: workspace ? {} : null,
@@ -471,8 +474,78 @@ async function testBulkActionFocus() {
   }
 }
 
+// The Ukrainian text comes from the shipped dictionary.
+function ukrainianDictionary() {
+  for (const file of ["../extension/locales/uk.js"]) {
+    const resolved = path.resolve(__dirname, file);
+    if (fs.existsSync(resolved)) return require(resolved);
+  }
+  return null;
+}
+
+async function testUkrainianText() {
+  const dictionary = ukrainianDictionary();
+  if (!dictionary) return;
+  // A second copy of the page script that sees a Ukrainian AnyDownloadI18n.
+  const module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../extension/tracking/tracking.js"), "utf8"), {
+    module, URL, AnyDownloadI18n: I18n.create({ language: "uk", locales: { uk: dictionary } })
+  }, { filename: "tracking.js" });
+  const Ukrainian = module.exports;
+  assert.equal(Ukrainian.intervalLabel(1440), "Раз на 1 день");
+  assert.equal(Ukrainian.intervalLabel(2880), "Раз на 2 дні");
+  assert.equal(Ukrainian.intervalLabel(7200), "Раз на 5 днів");
+  assert.equal(Ukrainian.intervalLabel(60), "Раз на 1 годину");
+  assert.equal(Ukrainian.intervalLabel(120), "Раз на 2 години");
+  assert.equal(Ukrainian.intervalLabel(300), "Раз на 5 годин");
+  assert.equal(Ukrainian.intervalLabel(15), "Раз на 15 хвилин");
+  assert.equal(
+    Ukrainian.describeMatching({
+      ...trackers[0],
+      matching: { excludeText: "thumb", includePatterns: ["*.jpg"], excludePatterns: ["*/small/*", "*/avatar/*"], maxDownloadsPerRun: 25 }
+    }),
+    "Зображення · Лише фото · JPEG · Пошук: «portrait» · Виключає «thumb» · 1 шаблон включення · 2 шаблони виключення · Макс. 25 за перевірку"
+  );
+  assert.equal(Ukrainian.describePagination({ pagination: { mode: "next-link", maxPages: 5 } }), "Статичне посилання «Далі» · до 5 сторінок");
+  assert.equal(Ukrainian.formatDuration(62000), "1 хв 2 с");
+  assert.equal(Ukrainian.describeLastResult({ lastError: "Queue full", activity: [{ status: "partial", queued: 2 }] }), "Частково · 2 у черзі");
+  assert.equal(Ukrainian.trackerMatchesSearch({ action: "review" }, "на перегляд"), true, "Search matches the wording that is shown");
+  assert.equal(Tracking.intervalLabel(2880), "Every 2 days", "The English copy is unaffected");
+
+  const timeout = "The tracked page did not respond within 15 seconds. Next automatic retry is delayed for 30 minutes.";
+  const page = await loadDashboard({
+    tracking: Ukrainian,
+    initialTrackers: [trackers[0], trackers[1], { ...trackers[2], lastError: timeout }]
+  });
+  const get = (id) => page.document.getElementById(id);
+  assert.equal(get("tracker-summary").textContent, "2 активні · 1 призупинено · 1 проблема");
+  assert.equal(get("review-count").textContent, "3 елементи");
+  assert.equal(get("review-link").textContent, "3 на перегляд");
+  assert.equal(get("tracker-tracker-active-toggle").textContent, "Призупинити");
+  assert.equal(get("review-review-one-download").textContent, "Завантажити");
+  assert.ok(descendants(get("review-list")).some((node) => node.textContent === "Призначення: Завантаження/Tracked/example"));
+  assert.ok(descendants(get("tracker-tracker-issue")).some((node) => node.className === "tracker-error" &&
+    node.textContent === "Відстежувана сторінка не відповіла протягом 15 секунд. Наступну автоматичну спробу відкладено на 30 хв."),
+    "Errors stored by the background are translated where they are shown");
+  assert.ok(descendants(get("tracker-tracker-active")).some((node) => node.className === "tracker-domain" && node.textContent === "example.test"),
+    "Page data is left alone");
+  get("review-tracker-filter").value = "tracker-active";
+  await get("review-tracker-filter").dispatch("change");
+  assert.equal(get("review-count").textContent, "2 з 3");
+  get("review-select-all").checked = true;
+  await get("review-select-all").dispatch("change");
+  assert.equal(get("review-status").textContent, "Вибрано: 2.");
+  await get("dismiss-selected-button").dispatch("click");
+  assert.equal(get("review-status").textContent, "Відхилено 2 елементи. ");
+  assert.equal(get("review-count").textContent, "1 елемент", "The emptied tracker filter falls back to all trackers");
+
+  const privatePage = await loadDashboard({ tracking: Ukrainian, incognito: true });
+  assert.equal(privatePage.elements.get("empty-title").textContent, "Трекери недоступні в приватних вікнах.");
+}
+
 testDashboardActions().then(testStorageRefreshDuringBulkReview).then(testCompactManagerDataAndDetails)
   .then(testEmptyAndLoadFailureStates).then(testUsefulTrackerStateActions).then(testBulkActionFocus)
+  .then(testUkrainianText)
   .then(() => console.log("Tracking dashboard model and UI tests passed.")).catch((error) => {
   console.error(error);
   process.exitCode = 1;

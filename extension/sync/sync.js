@@ -1,6 +1,7 @@
 (() => {
   "use strict";
 
+  const { t, localize } = globalThis.AnyDownloadI18n;
   const elements = {};
   let status = {};
   let busy = false;
@@ -28,19 +29,19 @@
     const permissionMissing = connected && status.permissionGranted === false;
     const focused = document.activeElement;
     const badge = elements["status-badge"];
-    badge.textContent = !loaded ? "Unavailable" : waitingPermission ? "Permission requested"
-      : syncing ? "Syncing…" : busy ? activeAction === "signout" ? "Signing out…" : activeAction === "pause" ? "Pausing…" : "Connecting…"
-      : pending ? "Sign-in pending" : !connected ? "Not connected"
-      : permissionMissing ? "Permission needed" : paused ? "Paused"
-      : status.error ? "Needs attention" : "Connected";
+    badge.textContent = !loaded ? t("Unavailable") : waitingPermission ? t("Permission requested")
+      : syncing ? t("Syncing…") : busy ? activeAction === "signout" ? t("Signing out…") : activeAction === "pause" ? t("Pausing…") : t("Connecting…")
+      : pending ? t("Sign-in pending") : !connected ? t("Not connected")
+      : permissionMissing ? t("Permission needed") : paused ? t("Paused")
+      : status.error ? t("Needs attention") : t("Connected");
     badge.setAttribute("data-tone", waitingPermission || syncing || busy || pending ? "busy"
       : !loaded || connected && (permissionMissing || status.error || paused) ? "warning" : connected ? "success" : "neutral");
-    elements["account-email"].textContent = connected ? status.email || "Google account" : "Cloud sync";
+    elements["account-email"].textContent = connected ? status.email || t("Google account") : t("Cloud sync");
     elements["sync-purpose"].hidden = connected || pending || !loaded;
-    const detail = waitingPermission ? "Allow Firefox permissions to continue."
-      : pending ? "Finish Google sign-in in the opened tab."
-      : permissionMissing ? "Allow Firefox permissions to resume sync."
-      : connected && paused ? "Automatic sync is paused. Sync now still works."
+    const detail = waitingPermission ? t("Allow Firefox permissions to continue.")
+      : pending ? t("Finish Google sign-in in the opened tab.")
+      : permissionMissing ? t("Allow Firefox permissions to resume sync.")
+      : connected && paused ? t("Automatic sync is paused. Sync now still works.")
       : "";
     if (elements["sync-status"].textContent !== detail) elements["sync-status"].textContent = detail;
     elements["sync-status"].hidden = !detail;
@@ -48,27 +49,28 @@
     const hasLastSync = Number(status.lastSync) > 0 && Number.isFinite(timestamp.getTime());
     const seconds = hasLastSync ? Math.max(0, Math.floor((Date.now() - timestamp.getTime()) / 1000)) : 0;
     elements["last-sync"].hidden = !connected;
-    elements["last-sync"].textContent = hasLastSync
-      ? `Last successful sync: ${seconds < 60 ? "just now" : seconds < 3600 ? `${Math.floor(seconds / 60)} min ago` : timestamp.toLocaleString()}`
-      : "No successful sync yet.";
+    elements["last-sync"].textContent = !hasLastSync ? t("No successful sync yet.")
+      : seconds < 60 ? t("Last successful sync: just now")
+      : seconds < 3600 ? t("Last successful sync: {minutes} min ago", { minutes: Math.floor(seconds / 60) })
+      : t("Last successful sync: {time}", { time: timestamp.toLocaleString() });
     elements["last-sync"].title = hasLastSync ? timestamp.toLocaleString() : "";
     elements["account-note"].hidden = !status.accountBound;
     elements["account-note"].textContent = connected
-      ? "Signing out keeps local and cloud data. This installation stays linked to this Google account."
-      : "This installation stays linked to your Google account. Use the same account to reconnect. Local and cloud data are kept.";
+      ? t("Signing out keeps local and cloud data. This installation stays linked to this Google account.")
+      : t("This installation stays linked to your Google account. Use the same account to reconnect. Local and cloud data are kept.");
     elements["setup-section"].hidden = connected || pending || !loaded;
     elements["automatic-section"].hidden = !connected;
     elements["auto-button"].disabled = !ready || busy || !connected;
     elements["auto-button"].setAttribute("aria-checked", String(!paused));
-    elements["auto-label"].textContent = paused ? "Off" : "On";
+    elements["auto-label"].textContent = paused ? t("Off") : t("On");
     elements["sync-consent"].disabled = !ready || busy || connected || pending || !loaded;
     elements["signin-button"].hidden = connected || pending || !loaded;
     elements["signin-button"].disabled = !ready || busy || !status.config || !elements["sync-consent"].checked;
     elements["sync-button"].hidden = !connected;
     elements["sync-button"].disabled = !ready || busy || syncing || !connected;
-    elements["sync-button"].textContent = syncing ? "Syncing…" : permissionMissing ? "Allow permissions & sync" : status.error ? "Retry sync" : "Sync now";
+    elements["sync-button"].textContent = syncing ? t("Syncing…") : permissionMissing ? t("Allow permissions & sync") : status.error ? t("Retry sync") : t("Sync now");
     elements["signout-button"].hidden = !connected && !pending;
-    elements["signout-button"].textContent = pending ? "Cancel sign-in" : "Sign out";
+    elements["signout-button"].textContent = pending ? t("Cancel sign-in") : t("Sign out");
     elements["signout-button"].disabled = !ready || busy;
     elements["refresh-button"].disabled = !ready || busy || refreshing;
     elements["refresh-button"].hidden = !loadFailed;
@@ -81,7 +83,7 @@
   }
 
   function applyStatus(response, initial = false) {
-    if (initial || loadFailed || response.error !== status.error || response.lastSync !== status.lastSync || response.signedIn !== status.signedIn) showError(response.error);
+    if (initial || loadFailed || response.error !== status.error || response.lastSync !== status.lastSync || response.signedIn !== status.signedIn) showError(localize(response.error));
     status = response;
     loaded = true;
     loadFailed = false;
@@ -99,13 +101,13 @@
       if (busy) return;
       if (!response || !response.ok) {
         loadFailed = true;
-        showError(response && response.error || "Firefox could not load cloud sync. Refresh to try again.");
+        showError(localize(response && response.error) || t("Firefox could not load cloud sync. Refresh to try again."));
         return;
       }
       applyStatus(response, initial);
     } catch (_error) {
       loadFailed = true;
-      showError("Firefox could not load cloud sync. Refresh to try again.");
+      showError(t("Firefox could not load cloud sync. Refresh to try again."));
     } finally {
       refreshing = false;
       elements["refresh-button"].setAttribute("aria-busy", "false");
@@ -134,13 +136,13 @@
     let permission = Promise.resolve(true);
     if (["signin", "sync", "resume"].includes(action)) {
       if (!elements["sync-consent"].checked) {
-        showError("Agree to cloud sync above before continuing.");
+        showError(t("Agree to cloud sync above before continuing."));
         return;
       }
       try {
         permission = permissionRequest(status.config);
       } catch (_error) {
-        showError("Cloud sync could not request permission. Refresh this page and try again.");
+        showError(t("Cloud sync could not request permission. Refresh this page and try again."));
         return;
       }
     }
@@ -150,19 +152,19 @@
     render();
     try {
       if (!await permission) {
-        showError("Permission was not granted. Cloud sync remains unchanged.");
+        showError(t("Permission was not granted. Cloud sync remains unchanged."));
         return;
       }
       waitingPermission = false;
       render();
       const response = await browser.runtime.sendMessage({ type: "CLOUD_SYNC", action, consent: true });
       if (!response || !response.ok) {
-        showError(response && response.error || "Cloud sync could not finish this request. Please try again.");
+        showError(localize(response && response.error) || t("Cloud sync could not finish this request. Please try again."));
         return;
       }
       applyStatus(response);
     } catch (_error) {
-      showError("Cloud sync could not finish this request. Please try again.");
+      showError(t("Cloud sync could not finish this request. Please try again."));
     } finally {
       busy = false;
       waitingPermission = false;
@@ -205,7 +207,7 @@
   document.addEventListener("DOMContentLoaded", () => {
     initialize().catch(() => {
       elements["page-loading"].hidden = true;
-      showError("Firefox could not open cloud sync. Reopen this page in a normal window.");
+      showError(t("Firefox could not open cloud sync. Reopen this page in a normal window."));
     });
   }, { once: true });
 })();

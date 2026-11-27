@@ -28,6 +28,11 @@ assert.deepEqual(Object.keys(Filters).sort(), [
   "normalizeFilters"
 ].sort());
 assert.ok(Object.isFrozen(Filters.DEFAULT_FILTERS));
+assert.equal(
+  Filters.DEFAULT_FILTERS.photosOnly,
+  false,
+  "Trackers and sync normalize against this default; only the media manager turns Photos only on for itself"
+);
 assert.deepEqual(Filters.normalizeFilters(), Filters.DEFAULT_FILTERS);
 
 assert.deepEqual(Filters.normalizeFilters({

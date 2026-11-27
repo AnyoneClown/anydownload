@@ -4,6 +4,32 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Use AnyDownload in Ukrainian. The interface follows Firefox's language: the media manager, Downloads, Trackers, ZIP, uploads, Account, Integrations, notifications and the context menu are translated, and the add-on's name and description are too. Other languages stay in English.
+- Load entire page in Page actions (⋯). It scrolls the page, clicks its Load more buttons and follows Next links to collect everything, with a Stop button in the toolbar. In the toolbar popup it opens the media tab and runs there. It is not offered on Instagram, FapFolder, YouTube and Telegram pages, which have their own collectors.
+- Retry interrupted downloads automatically. When the network drops or the server fails mid-download, AnyDownload tries the file again after about 5 seconds and once more after about 30 seconds, instead of leaving a failure to retry by hand. The Downloads page shows "Retrying" with a countdown and a Retry now button. Cancelled downloads, file and disk errors, and paused downloads are never retried.
+- Choose how many files download at once, from 1 to 6, in the new Download settings on the Downloads page. A change applies to the running queue right away; lowering it lets active downloads finish.
+- Choose what happens when a file with the same name exists: keep both (add a number) or replace the existing file. ZIP archives always keep both.
+- Get one notification when a batch of 2 or more files finishes, with counts only, such as "24 files downloaded · 2 failed". Click it to open Downloads. It can be turned off in Download settings.
+- Clear history on the Downloads page removes finished batches from the list after a confirmation. Downloaded files, active, queued, paused and retrying downloads, and the marks on media you already downloaded are kept. Private windows clear only their own history.
+
+### Changed
+
+- Start with Photos only on. A first scan now lists photos and videos instead of every icon, logo and tracking pixel. The Photos only chip shows how many images it hides and one click shows them; if it hides everything, the collection says so and offers to show them. If you already chose your filters, they stay as they are. Reset filters still shows everything.
+- Photos only no longer hides videos. Use the Images tab to see images only. Trackers with Photos only still skip videos, and the Track page panel says so.
+- Scan CSS background images only when "Include background images on the next scan" is turned on. It is now off unless you turned it on.
+- List a picture once when a page exposes it in several sizes, such as photo-150x150.jpg next to photo.jpg, ?w=200 next to ?w=1200, or a /thumbs/ copy. The largest file is kept and the small one becomes its preview.
+
+### Fixed
+
+- Deselect an automatically selected image when its real size shows it is an icon that Photos only hides.
+
+### Performance
+
+- Save each website's collection in its own storage record instead of rewriting every saved collection at once. Saving during live updates and long scans no longer reads and writes other websites' media, and managers open on other websites are no longer woken by it. Existing collections are moved over automatically.
+- Read only synced settings, ignore rules and the download ledger for cloud sync, instead of all extension storage including saved galleries and the download queue.
+
 ## [1.30.1] - 2026-11-11
 
 ### Fixed

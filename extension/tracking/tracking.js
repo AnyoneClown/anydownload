@@ -10,6 +10,8 @@
 })(typeof globalThis === "object" ? globalThis : this, function createTrackingDashboard() {
   "use strict";
 
+  const { t, tn, localize } = globalThis.AnyDownloadI18n;
+
   function count(value) {
     const number = Number(value);
     return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
@@ -69,68 +71,77 @@
       tracker && tracker.matching && tracker.matching.excludePatterns && tracker.matching.excludePatterns.join(" "),
       tracker && tracker.filters && tracker.filters.mediaType,
       tracker && tracker.filters && tracker.filters.format,
-      tracker && tracker.lastError
+      tracker && tracker.lastError,
+      // The error is shown translated, so the visible wording must match too.
+      localize(tracker && tracker.lastError)
     ].some((value) => String(value || "").toLocaleLowerCase().includes(needle));
   }
 
   function intervalLabel(value) {
     const minutes = count(value);
     if (minutes % 1440 === 0 && minutes >= 1440) {
-      const days = minutes / 1440;
-      return `Every ${days} day${days === 1 ? "" : "s"}`;
+      return tn(minutes / 1440, "Every {count} day", "Every {count} days");
     }
     if (minutes % 60 === 0 && minutes >= 60) {
-      const hours = minutes / 60;
-      return `Every ${hours} hour${hours === 1 ? "" : "s"}`;
+      return tn(minutes / 60, "Every {count} hour", "Every {count} hours");
     }
-    return `Every ${minutes || 15} minutes`;
+    return tn(minutes || 15, "Every {count} minutes", "Every {count} minutes");
+  }
+
+  function orientationLabel(orientation) {
+    switch (orientation) {
+      case "landscape": return t("Landscape");
+      case "portrait": return t("Portrait");
+      case "square": return t("Square");
+      default: return orientation[0].toUpperCase() + orientation.slice(1);
+    }
   }
 
   function describeFilters(tracker) {
     const filters = tracker && tracker.filters || {};
     const parts = [];
     if (filters.mediaType === "image") {
-      parts.push("Images");
+      parts.push(t("Images"));
     } else if (filters.mediaType === "video") {
-      parts.push("Videos");
+      parts.push(t("Videos"));
     } else {
-      parts.push("Images & videos");
+      parts.push(t("Images & videos"));
     }
     if (filters.photosOnly) {
-      parts.push("Photos only");
+      parts.push(t("Photos only"));
     }
     if (filters.format && filters.format !== "any") {
       parts.push(String(filters.format).toUpperCase());
     }
     if (filters.minWidth || filters.minHeight) {
-      parts.push(`At least ${count(filters.minWidth)} × ${count(filters.minHeight)} px`);
+      parts.push(t("At least {width} × {height} px", { width: count(filters.minWidth), height: count(filters.minHeight) }));
     }
     if (filters.orientation && filters.orientation !== "any") {
-      parts.push(filters.orientation[0].toUpperCase() + filters.orientation.slice(1));
+      parts.push(orientationLabel(filters.orientation));
     }
     if (tracker && tracker.query) {
-      parts.push(`Search: “${tracker.query}”`);
+      parts.push(t("Search: “{query}”", { query: tracker.query }));
     }
     return parts.join(" · ");
   }
 
-    function describeMatching(tracker) {
+  function describeMatching(tracker) {
     const matching = tracker && tracker.matching || {};
     const parts = [describeFilters(tracker)];
     if (matching.excludeText) {
-      parts.push(`Excludes “${matching.excludeText}”`);
+      parts.push(t("Excludes “{text}”", { text: matching.excludeText }));
     }
     const includeCount = Array.isArray(matching.includePatterns) ? matching.includePatterns.length : 0;
     const excludeCount = Array.isArray(matching.excludePatterns) ? matching.excludePatterns.length : 0;
     if (includeCount) {
-      parts.push(`${includeCount} include pattern${includeCount === 1 ? "" : "s"}`);
+      parts.push(tn(includeCount, "{count} include pattern", "{count} include patterns"));
     }
     if (excludeCount) {
-      parts.push(`${excludeCount} exclude pattern${excludeCount === 1 ? "" : "s"}`);
+      parts.push(tn(excludeCount, "{count} exclude pattern", "{count} exclude patterns"));
     }
     const maximum = count(matching.maxDownloadsPerRun);
     if (maximum) {
-      parts.push(`Max ${maximum}/check`);
+      parts.push(t("Max {count}/check", { count: maximum }));
     }
     return parts.filter(Boolean).join(" · ");
   }
@@ -138,60 +149,83 @@
   function describeAction(tracker) {
     const action = tracker && tracker.action;
     if (action === "review") {
-      return "Add to review";
+      return t("Add to review");
     }
     if (action === "notify") {
-      return "Notify only";
+      return t("Notify only");
     }
-    return "Download automatically";
+    return t("Download automatically");
+  }
+
+  function pageLimit(value) {
+    return tn(count(value) || 3, "up to {count} pages", "up to {count} pages");
+  }
+
+  function pageCount(value) {
+    return tn(count(value), "{count} page", "{count} pages");
+  }
+
+  function matchedCount(value) {
+    return tn(count(value), "{count} matched", "{count} matched");
+  }
+
+  // Why a check ran, as recorded by the background.
+  function reasonLabel(reason) {
+    switch (reason || "alarm") {
+      case "alarm": return t("alarm");
+      case "manual": return t("manual");
+      case "save": return t("save");
+      case "permission": return t("permission");
+      default: return reason;
+    }
   }
 
   function describePagination(tracker) {
     const pagination = tracker && tracker.pagination || {};
     if (pagination.mode === "next-link") {
-      return `Static Next link · up to ${count(pagination.maxPages) || 3} pages`;
+      return `${t("Static Next link")} · ${pageLimit(pagination.maxPages)}`;
     }
     if (pagination.mode === "url-template") {
-      return `URL template · up to ${count(pagination.maxPages) || 3} pages`;
+      return `${t("URL template")} · ${pageLimit(pagination.maxPages)}`;
     }
-    return "First page only";
+    return t("First page only");
   }
 
   function formatDuration(value) {
     const milliseconds = count(value);
     if (!milliseconds) {
-      return "<1s";
+      return t("<1s");
     }
     if (milliseconds < 1000) {
-      return `${milliseconds}ms`;
+      return t("{milliseconds}ms", { milliseconds });
     }
     if (milliseconds < 60000) {
-      return `${(milliseconds / 1000).toFixed(milliseconds < 10000 ? 1 : 0)}s`;
+      return t("{seconds}s", { seconds: (milliseconds / 1000).toFixed(milliseconds < 10000 ? 1 : 0) });
     }
     const minutes = Math.floor(milliseconds / 60000);
     const seconds = Math.floor(milliseconds % 60000 / 1000);
-    return `${minutes}m ${seconds}s`;
+    return t("{minutes}m {seconds}s", { minutes, seconds });
   }
 
   function activityStatusLabel(status) {
     if (status === "baseline") {
-      return "Baseline";
+      return t("Baseline");
     }
     if (status === "partial") {
-      return "Partial";
+      return t("Partial");
     }
     if (status === "error") {
-      return "Failed";
+      return t("Failed");
     }
     if (status === "skipped") {
-      return "Skipped";
+      return t("Skipped");
     }
-    return "Success";
+    return t("Success");
   }
 
   function actionLabel(tracker) {
-    return tracker && tracker.action === "review" ? "Review"
-      : tracker && tracker.action === "notify" ? "Notify" : "Download";
+    return tracker && tracker.action === "review" ? t("Review")
+      : tracker && tracker.action === "notify" ? t("Notify") : t("Download");
   }
 
   function trackerDomain(value) {
@@ -213,31 +247,33 @@
   }
 
   function activityOutcome(record) {
-    if (count(record.reviewed)) return `${count(record.reviewed).toLocaleString()} added to review`;
-    if (count(record.queued)) return `${count(record.queued).toLocaleString()} queued`;
-    if (count(record.discovered)) return `${count(record.discovered).toLocaleString()} new`;
+    if (count(record.reviewed)) return t("{count} added to review", { count: count(record.reviewed).toLocaleString() });
+    if (count(record.queued)) return t("{count} queued", { count: count(record.queued).toLocaleString() });
+    if (count(record.discovered)) {
+      return tn(count(record.discovered), "{count} new", "{count} new", { count: count(record.discovered).toLocaleString() });
+    }
     return "";
   }
 
   function describeLastResult(tracker) {
     const record = latestActivity(tracker);
     const partial = record && record.status === "partial";
-    if (tracker && tracker.lastError && !partial || record && record.status === "error") return "Failed";
+    if (tracker && tracker.lastError && !partial || record && record.status === "error") return t("Failed");
     if (record && record.status === "baseline") {
-      return "Baseline recorded · no action";
+      return t("Baseline recorded · no action");
     }
-    if (record && record.status === "skipped") return record.message || "Skipped";
+    if (record && record.status === "skipped") return localize(record.message) || t("Skipped");
     if (!record && !(tracker && tracker.lastSuccessAt)) return "";
     const outcome = activityOutcome(record || {
       reviewed: tracker.lastReviewed, queued: tracker.lastQueued, discovered: tracker.lastDiscovered
     });
-    return partial ? `Partial${outcome ? ` · ${outcome}` : ""}` : outcome || "No new media";
+    return partial ? `${t("Partial")}${outcome ? ` · ${outcome}` : ""}` : outcome || t("No new media");
   }
 
   function formatDate(value) {
     const date = new Date(Number(value));
     if (!Number.isFinite(date.getTime()) || Number(value) <= 0) {
-      return "Not checked yet";
+      return t("Not checked yet");
     }
     return date.toLocaleString(undefined, {
       dateStyle: "medium",
@@ -280,7 +316,9 @@
       }
     }
 
+    // Shows an error. Text from Firefox or the background arrives in English.
     function setError(message) {
+      message = localize(message);
       elements["error-banner"].textContent = message || "";
       elements["error-banner"].hidden = !message;
     }
@@ -301,7 +339,7 @@
         if (/^\d+$/.test(source || "") && Number.isSafeInteger(Number(source))) url.searchParams.set("sourceTabId", source);
         await browser.tabs.create({ active: true, url: url.href });
       } catch (_error) {
-        setError("Could not open tracker setup. Try Add tracker again.");
+        setError(t("Could not open tracker setup. Try Add tracker again."));
       } finally {
         for (const button of buttons) button.disabled = false;
       }
@@ -313,7 +351,7 @@
       try {
         await browser.windows.create({ incognito: false, url: browser.runtime.getURL("tracking/tracking.html") });
       } catch (_error) {
-        setError("Could not open a regular window. Open AnyDownload from a regular Firefox window.");
+        setError(t("Could not open a regular window. Open AnyDownload from a regular Firefox window."));
       } finally {
         elements["open-regular-window-button"].disabled = false;
       }
@@ -369,7 +407,7 @@
       try {
         await browser.tabs.create({ active: true, url: tracker.url });
       } catch (error) {
-        setError(`Firefox could not open the tracked page. (${error.message || error})`);
+        setError(t("Firefox could not open the tracked page. ({error})", { error: localize(String(error.message || error)) }));
       }
     }
 
@@ -385,7 +423,7 @@
           url: `${browser.runtime.getURL("popup/popup.html")}?editTrackerId=${encodeURIComponent(tracker.id)}`
         });
       } catch (error) {
-        setError(`Firefox could not open the tracker editor. (${error.message || error})`);
+        setError(t("Firefox could not open the tracker editor. ({error})", { error: localize(String(error.message || error)) }));
       }
     }
 
@@ -405,7 +443,7 @@
       if (!tracker || busyIds.has(tracker.id) || globalBusy) {
         return;
       }
-      if (type === "DELETE_TRACKER" && !root.confirm("Remove this background tracker? Its pending review items will be removed; download history will be kept.")) {
+      if (type === "DELETE_TRACKER" && !root.confirm(t("Remove this background tracker? Its pending review items will be removed; download history will be kept."))) {
         return;
       }
       busyIds.add(tracker.id);
@@ -414,7 +452,7 @@
       try {
         const response = await browser.runtime.sendMessage({ type, id: tracker.id, ...(extra || {}) });
         if (!response || !response.ok) {
-          throw new Error(response && response.error || "Firefox could not update this tracker.");
+          throw new Error(response && response.error || t("Firefox could not update this tracker."));
         }
         if (type === "DELETE_TRACKER") {
           trackers = trackers.filter((item) => item.id !== tracker.id);
@@ -445,29 +483,30 @@
       header.className = "tracker-header";
       const copy = document.createElement("div");
       copy.className = "tracker-copy";
-      const openButton = createButton(tracker.pageTitle || trackerDomain(tracker.url) || "Tracked page", "tracker-title", () => openTrackedPage(tracker));
+      const openButton = createButton(tracker.pageTitle || trackerDomain(tracker.url) || t("Tracked page"), "tracker-title", () => openTrackedPage(tracker));
       openButton.id = `${card.id}-open`;
-      openButton.title = `Open ${tracker.url || "tracked page"}`;
+      openButton.title = tracker.url ? t("Open {url}", { url: tracker.url }) : t("Open tracked page");
       const domain = document.createElement("span");
       domain.className = "tracker-domain";
       domain.textContent = trackerDomain(tracker.url);
       copy.append(openButton, domain);
       const pill = document.createElement("span");
       pill.className = `status-pill ${status}`;
-      pill.textContent = tracker.enabled ? status === "issue" ? "Needs attention" : "Active"
-        : tracker.autoPausedReason ? "Automatically paused" : "Paused";
-      if (!tracker.enabled && tracker.lastError) pill.textContent += " · issue";
+      pill.textContent = tracker.enabled ? status === "issue" ? t("Needs attention") : t("Active")
+        : tracker.autoPausedReason
+          ? tracker.lastError ? t("Automatically paused · issue") : t("Automatically paused")
+          : tracker.lastError ? t("Paused · issue") : t("Paused");
 
       const actions = document.createElement("div");
       actions.className = "tracker-actions";
-      const runButton = createButton(busy ? "Checking…" : "Run now", "tracker-button", () =>
+      const runButton = createButton(busy ? t("Checking…") : t("Run now"), "tracker-button", () =>
         performTrackerAction("RUN_TRACKER", tracker)
       );
-      const toggleButton = createButton(tracker.enabled ? "Pause" : "Resume", "tracker-button", () =>
+      const toggleButton = createButton(tracker.enabled ? t("Pause") : t("Resume"), "tracker-button", () =>
         performTrackerAction("SET_TRACKER_ENABLED", tracker, { enabled: !tracker.enabled })
       );
       const expanded = expandedDetails.has(tracker.id);
-      const detailsButton = createButton("Details", "tracker-button details-button", () => {
+      const detailsButton = createButton(t("Details"), "tracker-button details-button", () => {
         if (expandedDetails.has(tracker.id)) expandedDetails.delete(tracker.id);
         else expandedDetails.add(tracker.id);
         render();
@@ -484,15 +523,15 @@
       const facts = document.createElement("div");
       facts.className = "tracker-facts";
       const next = nextCheckAt(tracker);
-      const nextText = !tracker.enabled ? "Paused" : busy ? "Checking…"
-        : next ? next <= Date.now() ? "Due" : formatDate(next) : "Not scheduled";
-      const nextFact = createDetail("Next check", nextText);
+      const nextText = !tracker.enabled ? t("Paused") : busy ? t("Checking…")
+        : next ? next <= Date.now() ? t("Due") : formatDate(next) : t("Not scheduled");
+      const nextFact = createDetail(t("Next check"), nextText);
       nextFact.className = "tracker-fact";
       nextFact.id = `${card.id}-next-check`;
       if (next) nextFact.title = formatDate(next);
       const record = latestActivity(tracker);
       const completedAt = record && (record.finishedAt || record.startedAt) || (!tracker.lastError && tracker.lastSuccessAt);
-      const lastFact = createDetail("Last check", completedAt ? formatDate(completedAt) : tracker.lastError ? "—" : "Not checked");
+      const lastFact = createDetail(t("Last check"), completedAt ? formatDate(completedAt) : tracker.lastError ? "—" : t("Not checked"));
       lastFact.className = "tracker-fact";
       lastFact.id = `${card.id}-last-check`;
       const resultText = describeLastResult(tracker);
@@ -502,14 +541,16 @@
         result.textContent = resultText;
         lastFact.append(result);
       }
-      const actionFact = createDetail("Action", actionLabel(tracker));
+      const actionFact = createDetail(t("Action"), actionLabel(tracker));
       actionFact.className = "tracker-fact";
       facts.append(nextFact, lastFact, actionFact);
       card.append(header, facts);
       if (tracker.lastError) {
         const error = document.createElement("p");
         error.className = "tracker-error";
-        error.textContent = `${record && record.status === "partial" && resultText !== "Partial" ? `${resultText} · ` : ""}${tracker.lastError}`;
+        // A partial check that still did something leads with that outcome.
+        const partialOutcome = record && record.status === "partial" && activityOutcome(record);
+        error.textContent = `${partialOutcome ? `${resultText} · ` : ""}${localize(tracker.lastError)}`;
         card.append(error);
       }
 
@@ -520,22 +561,23 @@
       const details = document.createElement("div");
       details.className = "tracker-details";
       details.append(
-        createDetail("Page", tracker.url || ""),
-        createDetail("Schedule", intervalLabel(tracker.intervalMinutes)),
-        createDetail("Folder", `Downloads/${tracker.folder || ""}`),
-        createDetail("Matching", describeMatching(tracker)),
-        createDetail("Pagination", describePagination(tracker))
+        createDetail(t("Page"), tracker.url || ""),
+        createDetail(t("Schedule"), intervalLabel(tracker.intervalMinutes)),
+        createDetail(t("Folder"), t("Downloads/{folder}", { folder: tracker.folder || "" })),
+        createDetail(t("Matching"), describeMatching(tracker)),
+        createDetail(t("Pagination"), describePagination(tracker))
       );
-      if (tracker.autoPausedReason) details.append(createDetail("Pause reason", tracker.autoPausedReason));
-      if (count(tracker.consecutiveErrors)) details.append(createDetail("Consecutive errors", count(tracker.consecutiveErrors).toLocaleString()));
+      if (tracker.autoPausedReason) details.append(createDetail(t("Pause reason"), localize(tracker.autoPausedReason)));
+      if (count(tracker.consecutiveErrors)) details.append(createDetail(t("Consecutive errors"), count(tracker.consecutiveErrors).toLocaleString()));
       if (record) {
-        details.append(createDetail("Last check", `${count(record.found)} matched · ${count(record.pagesChecked)} page${count(record.pagesChecked) === 1 ? "" : "s"} · ${formatDuration(record.durationMs)}`));
-        if (record.message) details.append(createDetail("Last result", record.message));
+        details.append(createDetail(t("Last check"),
+          [matchedCount(record.found), pageCount(record.pagesChecked), formatDuration(record.durationMs)].join(" · ")));
+        if (record.message) details.append(createDetail(t("Last result"), localize(record.message)));
       }
       const detailActions = document.createElement("div");
       detailActions.className = "detail-actions";
-      const editButton = createButton("Edit tracker", "tracker-button", () => editTracker(tracker));
-      const removeButton = createButton("Remove", "tracker-button danger-button", () =>
+      const editButton = createButton(t("Edit tracker"), "tracker-button", () => editTracker(tracker));
+      const removeButton = createButton(t("Remove"), "tracker-button danger-button", () =>
         performTrackerAction("DELETE_TRACKER", tracker)
       );
       editButton.id = `${card.id}-edit`;
@@ -545,7 +587,7 @@
       detailActions.append(editButton);
       const activity = Array.isArray(tracker.activity) ? tracker.activity : [];
       if (activity.length) {
-        const historyButton = createButton(`Activity (${activity.length})`, "tracker-button activity-button", () => {
+        const historyButton = createButton(t("Activity ({count})", { count: activity.length }), "tracker-button activity-button", () => {
           if (expandedActivity.has(tracker.id)) expandedActivity.delete(tracker.id);
           else expandedActivity.add(tracker.id);
           render();
@@ -574,14 +616,20 @@
           date.textContent = formatDate(record.finishedAt || record.startedAt);
           heading.append(activityPill, date);
           const metrics = document.createElement("p");
-          const actionMetrics = record.status === "baseline" ? "no action"
-            : activityOutcome(record) || (["error", "skipped"].includes(record.status) ? "no action" : "No new media");
-          metrics.textContent = `${count(record.pagesChecked)} page${count(record.pagesChecked) === 1 ? "" : "s"} · ${count(record.found)} matched · ${actionMetrics} · ${formatDuration(record.durationMs)} · ${record.reason || "alarm"}`;
+          const actionMetrics = record.status === "baseline" ? t("no action")
+            : activityOutcome(record) || (["error", "skipped"].includes(record.status) ? t("no action") : t("No new media"));
+          metrics.textContent = [
+            pageCount(record.pagesChecked),
+            matchedCount(record.found),
+            actionMetrics,
+            formatDuration(record.durationMs),
+            reasonLabel(record.reason)
+          ].join(" · ");
           row.append(heading, metrics);
           if (record.message) {
             const message = document.createElement("p");
             message.className = "activity-message";
-            message.textContent = record.message;
+            message.textContent = localize(record.message);
             row.append(message);
           }
           history.append(row);
@@ -613,25 +661,31 @@
               type: "TRACKER_REVIEW_ACTION", action, id: review.id
             });
             if (!response || !response.ok || !Array.isArray(response.reviews)) {
-              throw new Error(response && response.error || "Firefox could not update the review inbox.");
+              throw new Error(response && response.error || t("Firefox could not update the review inbox."));
             }
             reviews = response.reviews;
             selectedReviewIds.delete(review.id);
             completed += 1;
             queued += count(response.queued);
           } catch (error) {
-            failures.push(`${review.filename || "Item"}: ${error && error.message || error}`);
+            failures.push(`${review.filename || t("Item")}: ${localize(String(error && error.message || error))}`);
           }
-          elements["review-status"].textContent = `${action === "dismiss" ? "Dismissing" : "Adding to Downloads"}: ${completed + failures.length} of ${items.length} reviewed…`;
+          const progress = { done: completed + failures.length, total: items.length };
+          elements["review-status"].textContent = action === "dismiss"
+            ? t("Dismissing: {done} of {total} reviewed…", progress)
+            : t("Adding to Downloads: {done} of {total} reviewed…", progress);
         }
         for (const tracker of trackers) {
           tracker.pendingReviewCount = reviews.filter((item) => item.trackerId === tracker.id).length;
         }
         reviewResult = action === "dismiss"
-          ? `${completed} item${completed === 1 ? "" : "s"} dismissed.`
-          : `${queued} added to Downloads.${completed > queued ? ` ${completed - queued} already downloaded.` : ""}`;
+          ? tn(completed, "{count} item dismissed.", "{count} items dismissed.")
+          : `${t("{count} added to Downloads.", { count: queued })}${completed > queued ? ` ${t("{count} already downloaded.", { count: completed - queued })}` : ""}`;
         if (failures.length) {
-          setError(`${failures.length} item${failures.length === 1 ? "" : "s"} could not be ${action === "dismiss" ? "dismissed" : "downloaded"}. ${failures[0]} Remaining items stay in review.`);
+          const summary = action === "dismiss"
+            ? tn(failures.length, "{count} item could not be dismissed.", "{count} items could not be dismissed.")
+            : tn(failures.length, "{count} item could not be downloaded.", "{count} items could not be downloaded.");
+          setError(`${summary} ${failures[0]} ${t("Remaining items stay in review.")}`);
         }
       } finally {
         reviewBusyIds.clear();
@@ -659,7 +713,8 @@
       checkbox.type = "checkbox";
       checkbox.checked = selectedReviewIds.has(review.id);
       checkbox.disabled = busy || globalBusy;
-      checkbox.setAttribute("aria-label", `Select ${review.filename || review.alt || "tracked media"}`);
+      const subject = review.filename || review.alt;
+      checkbox.setAttribute("aria-label", subject ? t("Select {name}", { name: subject }) : t("Select tracked media"));
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) selectedReviewIds.add(review.id);
         else selectedReviewIds.delete(review.id);
@@ -678,42 +733,43 @@
         image.referrerPolicy = "no-referrer";
         image.addEventListener("error", () => {
           preview.replaceChildren();
-          preview.textContent = "No preview";
+          preview.textContent = t("No preview");
         }, { once: true });
         preview.append(image);
       } else {
-        preview.textContent = review.mediaType === "video" ? "Video" : "No preview";
+        preview.textContent = review.mediaType === "video" ? t("Video") : t("No preview");
       }
 
       const copy = document.createElement("div");
       copy.className = "review-copy";
       const title = document.createElement("strong");
-      title.textContent = review.filename || review.alt || "Tracked media";
-      title.title = title.textContent;
+      const reviewName = subject || t("Tracked media");
+      title.textContent = reviewName;
+      title.title = reviewName;
       const sourceTracker = trackers.find((tracker) => tracker.id === review.trackerId);
       const source = document.createElement("span");
-      source.textContent = `${sourceTracker && sourceTracker.pageTitle || review.pageTitle || "Removed tracker"}${review.detectedAt ? ` · ${formatDate(review.detectedAt)}` : ""}`;
+      source.textContent = `${sourceTracker && sourceTracker.pageTitle || review.pageTitle || t("Removed tracker")}${review.detectedAt ? ` · ${formatDate(review.detectedAt)}` : ""}`;
       source.title = review.url || "";
       const destination = document.createElement("span");
       destination.className = "review-destination";
       destination.textContent = sourceTracker
-        ? `Destination: Downloads/${sourceTracker.folder || ""}`
-        : "Tracker removed — dismiss this item";
+        ? t("Destination: Downloads/{folder}", { folder: sourceTracker.folder || "" })
+        : t("Tracker removed — dismiss this item");
       copy.append(title, source, destination);
 
       const actions = document.createElement("div");
       actions.className = "review-actions";
-      const open = createButton("Preview", "tracker-button", async () => {
+      const open = createButton(t("Preview"), "tracker-button", async () => {
         try {
           await browser.tabs.create({ active: true, url: review.url });
         } catch (error) {
-          setError(`Firefox could not open this media. (${error.message || error})`);
+          setError(t("Firefox could not open this media. ({error})", { error: localize(String(error.message || error)) }));
         }
       });
-      const approve = createButton(busy ? "Working…" : "Download", "tracker-button approve-button", () =>
+      const approve = createButton(busy ? t("Working…") : t("Download"), "tracker-button approve-button", () =>
         performReviewAction([review], "approve")
       );
-      const dismiss = createButton("Dismiss", "tracker-button", () =>
+      const dismiss = createButton(t("Dismiss"), "tracker-button", () =>
         performReviewAction([review], "dismiss")
       );
       for (const [action, button] of Object.entries({ preview: open, download: approve, dismiss })) {
@@ -738,12 +794,12 @@
       const trackerIds = [...new Set(reviews.map((review) => review.trackerId))];
       const all = document.createElement("option");
       all.value = "all";
-      all.textContent = "All trackers";
+      all.textContent = t("All trackers");
       filter.replaceChildren(all, ...trackerIds.map((id) => {
         const option = document.createElement("option");
         const tracker = trackers.find((item) => item.id === id);
         option.value = id;
-        option.textContent = `${tracker && (tracker.pageTitle || tracker.url) || "Removed tracker"} (${reviews.filter((review) => review.trackerId === id).length})`;
+        option.textContent = `${tracker && (tracker.pageTitle || tracker.url) || t("Removed tracker")} (${reviews.filter((review) => review.trackerId === id).length})`;
         return option;
       }));
       filter.value = trackerIds.includes(current) ? current : "all";
@@ -759,15 +815,24 @@
         elements[id].hidden = !selectedCount;
         elements[id].disabled = privateContext || globalBusy || refreshing || !selectedCount;
       }
-      elements["review-count"].textContent = `${visible.length.toLocaleString()}${filter.value !== "all" ? ` of ${reviews.length.toLocaleString()}` : ""} item${visible.length === 1 ? "" : "s"}`;
+      elements["review-count"].textContent = filter.value !== "all"
+        ? tn(visible.length, "{count} of {total} item", "{count} of {total} items", {
+          count: visible.length.toLocaleString(),
+          total: reviews.length.toLocaleString()
+        })
+        : tn(visible.length, "{count} item", "{count} items", { count: visible.length.toLocaleString() });
       const hidden = selectedCount - selectedVisible;
-      elements["review-status"].textContent = `${reviewResult ? `${reviewResult} ` : ""}${selectedCount ? `${selectedCount} selected${hidden ? ` (${hidden} hidden by the tracker filter)` : ""}.` : ""}`;
-      elements["review-status"].hidden = !elements["review-status"].textContent;
+      const selection = !selectedCount ? ""
+        : hidden ? t("{count} selected ({hidden} hidden by the tracker filter).", { count: selectedCount, hidden })
+          : t("{count} selected.", { count: selectedCount });
+      const statusText = `${reviewResult ? `${reviewResult} ` : ""}${selection}`;
+      elements["review-status"].textContent = statusText;
+      elements["review-status"].hidden = !statusText;
       elements["review-section"].hidden = !reviews.length || privateContext;
       elements["review-tools"].hidden = !reviews.length || privateContext;
       elements["review-tracker-filter"].hidden = trackerIds.length < 2;
       elements["review-empty"].hidden = visible.length > 0 || !reviews.length;
-      elements["review-empty"].textContent = "No items from this tracker. Choose All trackers to view the full inbox.";
+      elements["review-empty"].textContent = t("No items from this tracker. Choose All trackers to view the full inbox.");
       elements["review-list"].replaceChildren(...visible.map(renderReviewItem));
     }
 
@@ -794,14 +859,16 @@
       const focusedReviewControl = focused && ["review-select-all", "review-tracker-filter", "download-selected-button", "dismiss-selected-button", "review-heading"].includes(focused.id);
       const summary = summarizeTrackers(trackers, reviews);
       const counts = [];
-      if (summary.active) counts.push(`${summary.active.toLocaleString()} active`);
-      if (summary.paused) counts.push(`${summary.paused.toLocaleString()} paused`);
-      if (summary.issues) counts.push(`${summary.issues.toLocaleString()} issue${summary.issues === 1 ? "" : "s"}`);
+      if (summary.active) counts.push(tn(summary.active, "{count} active", "{count} active", { count: summary.active.toLocaleString() }));
+      if (summary.paused) counts.push(t("{count} paused", { count: summary.paused.toLocaleString() }));
+      if (summary.issues) counts.push(tn(summary.issues, "{count} issue", "{count} issues", { count: summary.issues.toLocaleString() }));
       elements["tracker-summary"].textContent = counts.join(" · ");
       elements["tracker-summary"].hidden = !loaded || privateContext || !counts.length;
       elements["review-link"].hidden = !reviews.length || privateContext;
-      elements["review-link"].textContent = `${reviews.length.toLocaleString()} to review`;
-      elements["review-link"].setAttribute("aria-label", `${reviews.length.toLocaleString()} item${reviews.length === 1 ? "" : "s"} to review. Go to review inbox.`);
+      elements["review-link"].textContent = t("{count} to review", { count: reviews.length.toLocaleString() });
+      elements["review-link"].setAttribute("aria-label", tn(reviews.length,
+        "{count} item to review. Go to review inbox.", "{count} items to review. Go to review inbox.",
+        { count: reviews.length.toLocaleString() }));
       elements["tracker-tools"].hidden = !trackers.length || privateContext;
       elements["header-create-tracker-button"].hidden = !loaded || !trackers.length || privateContext;
       elements["pause-all-button"].hidden = !summary.active || privateContext;
@@ -824,13 +891,16 @@
       const filterEmpty = loaded && filtered && !visible.length && !privateContext;
       const normalWindowAvailable = privateContext && typeof browser.windows?.create === "function";
       elements["empty-state"].setAttribute("data-state", privateContext ? "private" : !loaded ? loadFailed ? "error" : "loading" : filtered ? "filtered" : "first-use");
-      elements["empty-title"].textContent = privateContext ? "Trackers are unavailable in private windows."
-        : !loaded ? loadFailed ? "Could not load trackers" : "Loading trackers…"
-        : filtered ? "No matching trackers" : "Check a page for new media";
-      elements["empty-detail"].textContent = privateContext ? "Open AnyDownload in a regular Firefox window to create and manage trackers."
-        : !loaded ? loadFailed ? "Your saved pages could not be read. Retry to load them." : "Reading saved pages and pending reviews."
-        : filtered ? `${summary.total.toLocaleString()} saved page${summary.total === 1 ? "" : "s"}. Clear the search and status filters to show them.`
-        : "Save a webpage and check it on a schedule for new images or videos. Checks run while Firefox is open.";
+      elements["empty-title"].textContent = privateContext ? t("Trackers are unavailable in private windows.")
+        : !loaded ? loadFailed ? t("Could not load trackers") : t("Loading trackers…")
+        : filtered ? t("No matching trackers") : t("Check a page for new media");
+      elements["empty-detail"].textContent = privateContext ? t("Open AnyDownload in a regular Firefox window to create and manage trackers.")
+        : !loaded ? loadFailed ? t("Your saved pages could not be read. Retry to load them.") : t("Reading saved pages and pending reviews.")
+        : filtered ? tn(summary.total,
+          "{count} saved page. Clear the search and status filters to show them.",
+          "{count} saved pages. Clear the search and status filters to show them.",
+          { count: summary.total.toLocaleString() })
+        : t("Save a webpage and check it on a schedule for new images or videos. Checks run while Firefox is open.");
       elements["empty-detail"].hidden = !elements["empty-detail"].textContent;
       elements["create-tracker-button"].hidden = !firstUse;
       elements["reset-filters-button"].hidden = !filterEmpty;
@@ -873,7 +943,7 @@
       try {
         const response = await browser.runtime.sendMessage({ type: "GET_TRACKERS" });
         if (!response || !response.ok || !Array.isArray(response.trackers)) {
-          throw new Error(response && response.error || "Firefox could not load background trackers.");
+          throw new Error(response && response.error || t("Firefox could not load background trackers."));
         }
         trackers = response.trackers;
         reviews = Array.isArray(response.reviews) ? response.reviews : [];
@@ -906,7 +976,7 @@
           enabled
         });
         if (!response || !response.ok || !Array.isArray(response.trackers)) {
-          throw new Error(response && response.error || "Firefox could not update the trackers.");
+          throw new Error(response && response.error || t("Firefox could not update the trackers."));
         }
         trackers = response.trackers;
       } catch (error) {

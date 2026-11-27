@@ -4,6 +4,7 @@ const assert = require("assert").strict;
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
+const I18n = require("../extension/shared/i18n.js");
 
 const historySource = fs.readFileSync(
   path.resolve(__dirname, "../extension/history/history.js"),
@@ -14,15 +15,23 @@ const historyHtml = fs.readFileSync(path.resolve(__dirname, "../extension/histor
 const ELEMENT_IDS = Array.from(historyHtml.matchAll(/\bid="([^"]+)"/g), match => match[1]);
 assert.equal(new Set(ELEMENT_IDS).size, ELEMENT_IDS.length, "History IDs must remain unique");
 
+// The opening tag of an element with an id, to mirror the attributes the
+// static page starts with.
+function openingTag(id) {
+  const match = new RegExp(`<[a-z0-9]+\\b[^>]*\\bid="${id}"[^>]*>`, "i").exec(historyHtml);
+  return match ? match[0] : "";
+}
+
 class FakeElement {
   constructor(tagName, id) {
     this.tagName = String(tagName || "div").toUpperCase();
     this.id = id || "";
     this.children = [];
     this.className = "";
-    this.disabled = false;
+    this.checked = false;
+    this.disabled = /\sdisabled(?=[\s>])/.test(openingTag(id));
     this.dataset = {};
-    this.hidden = false;
+    this.hidden = /\shidden(?=[\s>])/.test(openingTag(id));
     this.listeners = new Map();
     this.max = 1;
     this.replaceCount = 0;
@@ -73,10 +82,10 @@ class FakeElement {
     this.append(...children);
   }
 
-  async dispatch(type) {
+  async dispatch(type, detail) {
     const listener = this.listeners.get(type);
     if (listener) {
-      await listener({ currentTarget: this, target: this, type });
+      await listener({ currentTarget: this, target: this, type, ...detail });
     }
   }
 }
@@ -160,15 +169,35 @@ function descendants(element) {
   return found;
 }
 
-async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads }) {
+async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads, settings, notifications, i18n }) {
   const document = new FakeDocument();
   const messages = [];
+  const storedSettings = {
+    concurrency: 3,
+    autoRetry: true,
+    conflictAction: "uniquify",
+    notifyOnComplete: true,
+    ...settings
+  };
+  const settingsFailures = [];
   const browser = {
     downloads,
     extension: extension || { inIncognitoContext: false },
+    notifications,
     runtime: {
-      async sendMessage(message) {
+      async sendMessage(received) {
+        // Copy out of the page's realm so deep comparisons work.
+        const message = JSON.parse(JSON.stringify(received));
         messages.push(message);
+        if (message.type === "DOWNLOAD_SETTINGS") {
+          if (settingsFailures.length) {
+            return { ok: false, error: settingsFailures.shift() };
+          }
+          if (message.action === "set") {
+            Object.assign(storedSettings, message.settings);
+          }
+          return { ok: true, settings: { ...storedSettings } };
+        }
         return { ok: true, snapshot };
       }
     },
@@ -177,6 +206,7 @@ async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads }
   };
   const context = {
     addEventListener() {},
+    AnyDownloadI18n: i18n || I18n,
     browser,
     clearTimeout() {},
     document,
@@ -188,7 +218,7 @@ async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads }
   vm.createContext(context);
   vm.runInContext(historySource, context, { filename: "history.js" });
   await document.dispatch("DOMContentLoaded");
-  return { document, messages };
+  return { document, messages, settingsFailures, storedSettings };
 }
 
 async function exercisePrivateContextAndStats() {
@@ -422,7 +452,8 @@ async function exerciseCompactEmptyAndStatistics() {
   assert.equal(get("history-empty-title").textContent, "No downloads yet");
   assert.equal(get("history-empty-detail").textContent, "Select files in Media to start downloading.");
   for (const id of ["queue-section", "history-tools", "statistics-panel", "pause-all-button",
-    "resume-all-button", "cancel-pending-button", "retry-failed-button", "clear-completed-button"]) {
+    "resume-all-button", "cancel-pending-button", "retry-failed-button", "clear-completed-button",
+    "clear-history-button", "clear-history-confirm", "settings-panel"]) {
     assert.equal(get(id).hidden, true, `An empty page must not show ${id}`);
   }
   const populated = await loadHistoryPage({ snapshot: emptySnapshot({ stats: {
@@ -559,6 +590,356 @@ async function exerciseConditionalActionsAndFilterRecovery() {
   assert.equal(page.document.activeElement, get("refresh-button"));
 }
 
+async function exerciseAutomaticRetryRows() {
+  const soon = Date.now() + 12000;
+  const snapshot = emptySnapshot({
+    summary: { total: 7, active: 2, queued: 3, retrying: 2, failed: 1, complete: 1 },
+    jobs: [
+      { id: "retries", label: "Trip", status: "active", createdAt: 1700000010000,
+        counts: { total: 6, active: 2, queued: 2, retrying: 1, failed: 1, complete: 0, pending: 4 },
+        tasks: [
+          { id: "waiting", filename: "waiting.jpg", status: "queued", error: "NETWORK_FAILED", autoRetries: 1, retryAt: soon },
+          { id: "due", filename: "due.jpg", status: "queued", error: "NETWORK_FAILED", autoRetries: 1, retryAt: 0 },
+          { id: "again", filename: "again.jpg", status: "in_progress", error: "", autoRetries: 2, retryAt: 0 },
+          { id: "gave-up", filename: "gave-up.jpg", status: "interrupted", error: "NETWORK_FAILED", autoRetries: 2, retryAt: 0 },
+          { id: "plain", filename: "plain.jpg", status: "in_progress", error: "", autoRetries: 0, retryAt: 0 },
+          { id: "once", filename: "once.jpg", status: "interrupted", error: "SERVER_FAILED", autoRetries: 1, retryAt: 0 }
+        ] },
+      { id: "only-waiting", label: "Almost done", status: "queued", createdAt: 1700000000000,
+        counts: { total: 2, complete: 1, queued: 1, retrying: 1, pending: 1 },
+        tasks: [
+          { id: "saved", filename: "saved.jpg", status: "complete", bytesReceived: 10, totalBytes: 10 },
+          { id: "last", filename: "last.jpg", status: "queued", error: "CRASH", autoRetries: 2, retryAt: soon + 18000 }
+        ] }
+    ]
+  });
+  snapshot.autoRetryLimit = 2;
+  const page = await loadHistoryPage({ snapshot, downloads: {} });
+  const get = id => page.document.getElementById(id);
+  const list = get("job-list");
+  const rows = descendants(list).filter(element => element.className === "task-row");
+  const row = id => rows.find(element => element.dataset.focusScope === `task:${id}`);
+  const part = (id, className) => descendants(row(id)).find(element => element.className === className);
+  const buttons = id => descendants(row(id)).filter(element => element.tagName === "BUTTON").map(element => element.textContent);
+
+  assert.equal(part("waiting", "status-pill retrying").textContent, "Retrying",
+    "A file that waits for its automatic retry must not look like a failure");
+  assert.match(part("waiting", "task-meta retry-meta").textContent,
+    /^Retry 1 of 2 in 1[12] s · The network connection failed\.$/);
+  assert.equal(part("waiting", "task-meta retry-meta").title, "NETWORK_FAILED");
+  assert.equal(part("waiting", "task-meta"), undefined, "The red failure line is reserved for real failures");
+  assert.deepEqual(buttons("waiting"), ["Pause", "Cancel", "Retry now"]);
+  assert.equal(descendants(row("waiting")).find(element => element.textContent === "Retry now")["aria-label"], "Retry now waiting.jpg");
+
+  assert.equal(part("due", "status-pill queued").textContent, "Queued");
+  assert.equal(part("due", "task-meta retry-meta").textContent, "Retry 1 of 2");
+  assert.deepEqual(buttons("due"), ["Pause", "Cancel"]);
+  assert.equal(part("again", "task-meta retry-meta").textContent, "Retry 2 of 2");
+  assert.equal(part("plain", "task-meta retry-meta"), undefined);
+
+  assert.equal(part("gave-up", "status-pill interrupted").textContent, "Failed");
+  assert.equal(part("gave-up", "task-meta").textContent,
+    "The network connection failed. Check your connection, then retry. Retried automatically 2 times.");
+  assert.match(part("once", "task-meta").textContent, / Retried automatically once\.$/);
+  assert.deepEqual(buttons("gave-up"), ["Retry"]);
+
+  const cards = descendants(list).filter(element => element.className === "job-card");
+  const card = id => descendants(cards.find(element => element.dataset.focusScope === `job:${id}`));
+  assert.equal(card("retries").find(element => element.className === "job-count").textContent,
+    "0 / 6 complete · 1 failed · 1 waiting to retry");
+  assert.equal(card("retries").find(element => element.className === "status-pill active").textContent, "Active");
+  assert.equal(card("only-waiting").find(element => element.className === "status-pill retrying").textContent, "Retrying",
+    "A batch that only waits for retries says so");
+  assert.match(card("only-waiting").find(element => element.className === "task-meta retry-meta").textContent,
+    /^Retry 2 of 2 in (?:29|30) s · Firefox stopped during the download\.$/);
+  assert.equal(get("queue-description").textContent, "2 downloading · 1 queued · 2 waiting to retry");
+  assert.equal(get("queue-section").hidden, false);
+
+  // The countdown follows the clock, so an unchanged snapshot is redrawn.
+  const drawn = list.replaceCount;
+  await get("refresh-button").dispatch("click");
+  assert.equal(list.replaceCount, drawn + 1, "A visible retry countdown must keep counting");
+
+  const retryNow = descendants(list).find(element => element.dataset.focusKey === "task:waiting:retry");
+  await retryNow.dispatch("click");
+  const action = page.messages.find(message => message.type === "DOWNLOAD_QUEUE_ACTION");
+  assert.deepEqual(action, { type: "DOWNLOAD_QUEUE_ACTION", action: "retry", targetType: "task", id: "waiting", incognito: false });
+
+  // Once nothing waits, an unchanged snapshot is left alone again.
+  snapshot.jobs.forEach(job => job.tasks.forEach(task => { task.retryAt = 0; }));
+  await get("refresh-button").dispatch("click");
+  const settled = list.replaceCount;
+  await get("refresh-button").dispatch("click");
+  assert.equal(list.replaceCount, settled);
+}
+
+async function exerciseDownloadSettingsPanel() {
+  assert.match(historyHtml, /<section id="settings-panel"[^>]*\bhidden>/, "Settings stay out of the way until requested");
+  assert.match(historyHtml, /<button id="settings-button"[^>]*aria-label="Download settings"[^>]*aria-expanded="false"[^>]*aria-controls="settings-panel"/);
+  assert.deepEqual(
+    Array.from(historyHtml.matchAll(/<option value="([^"]+)">([^<]+)<\/option>/g), match => `${match[1]}=${match[2]}`)
+      .filter(option => !/^(?:all|active|complete|failed|cancelled)=/.test(option)),
+    ["1=1", "2=2", "3=3", "4=4", "5=5", "6=6",
+      "uniquify=Keep both (add a number)", "overwrite=Replace the existing file"]
+  );
+  for (const id of ["concurrency-select", "conflict-select", "auto-retry-checkbox", "notify-checkbox"]) {
+    assert.match(historyHtml, new RegExp(`id="${id}"[^>]*\\bdisabled>`), `${id} waits for the stored value`);
+  }
+  assert.match(historyHtml, /also apply to private windows/);
+
+  const page = await loadHistoryPage({
+    snapshot: emptySnapshot(),
+    downloads: {},
+    notifications: { async create() {} },
+    settings: { concurrency: 4, autoRetry: false, conflictAction: "overwrite" }
+  });
+  const get = id => page.document.getElementById(id);
+  const settingsMessages = () => page.messages.filter(message => message.type === "DOWNLOAD_SETTINGS");
+  assert.equal(page.messages[0].type, "GET_DOWNLOAD_DASHBOARD");
+  assert.deepEqual(settingsMessages(), [], "Settings are read when the panel opens, not on every page load");
+  assert.equal(get("settings-panel").hidden, true);
+  assert.equal(get("concurrency-select").disabled, true);
+
+  await get("settings-button").dispatch("click");
+  await Promise.resolve();
+  assert.equal(get("settings-panel").hidden, false);
+  assert.equal(get("settings-button")["aria-expanded"], "true");
+  assert.deepEqual(settingsMessages(), [{ type: "DOWNLOAD_SETTINGS", action: "get" }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(get("concurrency-select").value, "4");
+  assert.equal(get("conflict-select").value, "overwrite");
+  assert.equal(get("auto-retry-checkbox").checked, false);
+  assert.equal(get("notify-checkbox").checked, true);
+  for (const id of ["concurrency-select", "conflict-select", "auto-retry-checkbox", "notify-checkbox"]) {
+    assert.equal(get(id).disabled, false, `${id} becomes usable once the stored value is shown`);
+  }
+
+  get("concurrency-select").value = "6";
+  await get("concurrency-select").dispatch("change");
+  get("conflict-select").value = "uniquify";
+  await get("conflict-select").dispatch("change");
+  get("auto-retry-checkbox").checked = true;
+  await get("auto-retry-checkbox").dispatch("change");
+  get("notify-checkbox").checked = false;
+  await get("notify-checkbox").dispatch("change");
+  assert.deepEqual(settingsMessages().slice(1), [
+    { type: "DOWNLOAD_SETTINGS", action: "set", settings: { concurrency: 6 } },
+    { type: "DOWNLOAD_SETTINGS", action: "set", settings: { conflictAction: "uniquify" } },
+    { type: "DOWNLOAD_SETTINGS", action: "set", settings: { autoRetry: true } },
+    { type: "DOWNLOAD_SETTINGS", action: "set", settings: { notifyOnComplete: false } }
+  ], "Each control saves only its own, typed value");
+  assert.deepEqual(page.storedSettings,
+    { concurrency: 6, autoRetry: true, conflictAction: "uniquify", notifyOnComplete: false });
+  assert.equal(get("settings-status").textContent, "Saved.");
+  assert.ok(settingsMessages().every(message => !("incognito" in message)),
+    "The preferences are shared by normal and private windows");
+
+  // A rejected change is reported and the control shows the stored value again.
+  page.settingsFailures.push("Simultaneous downloads must be a whole number from 1 to 6.");
+  get("concurrency-select").value = "2";
+  await get("concurrency-select").dispatch("change");
+  assert.equal(get("settings-status").textContent,
+    "Not saved: Simultaneous downloads must be a whole number from 1 to 6.");
+  assert.equal(get("concurrency-select").value, "6");
+  assert.equal(get("error-banner").hidden, true, "A settings problem stays inside the settings panel");
+
+  await get("settings-button").dispatch("click");
+  assert.equal(get("settings-panel").hidden, true);
+  assert.equal(get("settings-button")["aria-expanded"], "false");
+  assert.equal(settingsMessages().length, 6, "Closing the panel sends nothing");
+
+  // Settings that cannot be read leave the controls disabled.
+  const broken = await loadHistoryPage({ snapshot: emptySnapshot(), downloads: {} });
+  broken.settingsFailures.push("Storage is unavailable.");
+  await broken.document.getElementById("settings-button").dispatch("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(broken.document.getElementById("settings-status").textContent, "Settings unavailable: Storage is unavailable.");
+  assert.equal(broken.document.getElementById("concurrency-select").disabled, true);
+  // Reopening tries again; without the notifications API that choice is off.
+  await broken.document.getElementById("settings-button").dispatch("click");
+  await broken.document.getElementById("settings-button").dispatch("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(broken.document.getElementById("settings-status").textContent, "");
+  assert.equal(broken.document.getElementById("concurrency-select").disabled, false);
+  assert.equal(broken.document.getElementById("concurrency-select").value, "3");
+  assert.equal(broken.document.getElementById("notify-checkbox").disabled, true);
+  assert.match(broken.document.getElementById("notify-checkbox").title, /not available/);
+}
+
+async function exerciseClearHistoryConfirmation() {
+  assert.doesNotMatch(historySource, /\bconfirm\s*\(/, "The confirmation is inline, not a browser dialog");
+  const clearTag = openingTag("clear-history-button");
+  assert.match(clearTag, /title="[^"]*Downloaded files[^"]*"/);
+  assert.match(clearTag, /title="[^"]*waiting to retry[^"]*"/);
+  assert.match(clearTag, /title="[^"]*already downloaded[^"]*"/);
+  assert.ok(historyHtml.indexOf('id="clear-completed-button"') < historyHtml.indexOf('id="clear-history-button"'));
+
+  const activeJob = { id: "active", label: "Running", status: "active", createdAt: 1700000020000,
+    counts: { total: 2, active: 1, queued: 1, retrying: 1, pending: 2 },
+    tasks: [
+      { id: "running", filename: "running.jpg", status: "in_progress" },
+      { id: "waiting", filename: "waiting.jpg", status: "queued", autoRetries: 1, retryAt: Date.now() + 9000, error: "NETWORK_FAILED" }
+    ] };
+  const finishedJob = { id: "finished", label: "Finished", status: "interrupted", createdAt: 1700000010000,
+    counts: { total: 2, complete: 1, failed: 1, pending: 0 },
+    tasks: [
+      { id: "ok", filename: "ok.jpg", status: "complete" },
+      { id: "bad", filename: "bad.jpg", status: "interrupted", error: "FILE_FAILED" }
+    ] };
+
+  const onlyActive = await loadHistoryPage({
+    snapshot: emptySnapshot({ summary: { total: 2, active: 1, queued: 1, retrying: 1 }, jobs: [activeJob] }),
+    downloads: {}
+  });
+  assert.equal(onlyActive.document.getElementById("clear-history-button").hidden, true,
+    "Pending work alone is not history that can be cleared");
+
+  const snapshot = emptySnapshot({
+    summary: { total: 4, active: 1, queued: 1, retrying: 1, complete: 1, failed: 1 },
+    jobs: [activeJob, finishedJob]
+  });
+  const page = await loadHistoryPage({
+    snapshot,
+    tabs: { async getCurrent() { return { incognito: true }; } },
+    downloads: {}
+  });
+  const get = id => page.document.getElementById(id);
+  const actions = () => page.messages.filter(message => message.type === "DOWNLOAD_QUEUE_ACTION");
+  assert.equal(get("history-tools").hidden, false);
+  assert.equal(get("clear-history-button").hidden, false);
+  assert.equal(get("clear-history-button").disabled, false);
+  assert.equal(get("clear-history-confirm").hidden, true);
+
+  get("clear-history-button").focus();
+  await get("clear-history-button").dispatch("click");
+  assert.deepEqual(actions(), [], "The first click only asks");
+  assert.equal(get("clear-history-button").hidden, true);
+  assert.equal(get("clear-history-confirm").hidden, false);
+  assert.equal(page.document.activeElement, get("clear-history-cancel-button"),
+    "Focus lands on the safe choice");
+
+  // A poll while the question is open keeps it open.
+  await get("refresh-button").dispatch("click");
+  assert.equal(get("clear-history-confirm").hidden, false);
+
+  await get("clear-history-cancel-button").dispatch("click");
+  assert.deepEqual(actions(), []);
+  assert.equal(get("clear-history-confirm").hidden, true);
+  assert.equal(get("clear-history-button").hidden, false);
+  assert.equal(page.document.activeElement, get("clear-history-button"));
+
+  await get("clear-history-button").dispatch("click");
+  await get("clear-history-confirm").dispatch("keydown", { key: "Enter" });
+  assert.equal(get("clear-history-confirm").hidden, false);
+  await get("clear-history-confirm").dispatch("keydown", { key: "Escape" });
+  assert.equal(get("clear-history-confirm").hidden, true, "Escape answers the question with no");
+  assert.deepEqual(actions(), []);
+
+  await get("clear-history-button").dispatch("click");
+  snapshot.jobs = [activeJob];
+  Object.assign(snapshot.summary, { total: 2, complete: 0, failed: 0 });
+  await get("clear-history-confirm-button").dispatch("click");
+  assert.deepEqual(actions(), [{
+    type: "DOWNLOAD_QUEUE_ACTION",
+    action: "clear_history",
+    targetType: "all",
+    id: "",
+    incognito: true
+  }], "A private page clears only the private queue's history");
+  assert.equal(get("clear-history-confirm").hidden, true);
+  assert.equal(get("clear-history-button").hidden, true, "Nothing is left to clear");
+  assert.equal(page.document.activeElement, get("refresh-button"),
+    "Focus moves to a control that still exists");
+  assert.equal(descendants(get("job-list")).filter(element => element.className === "job-card").length, 1);
+
+  // A history-only summary is clearable, and the question closes by itself
+  // when another view already cleared it.
+  const summaryOnly = emptySnapshot({ jobs: [{ id: "old", label: "Old", status: "complete", historyOnly: true,
+    counts: { total: 3, complete: 3, pending: 0 }, tasks: [] }] });
+  const summaryPage = await loadHistoryPage({ snapshot: summaryOnly, downloads: {} });
+  const summaryGet = id => summaryPage.document.getElementById(id);
+  assert.equal(summaryGet("clear-history-button").hidden, false);
+  assert.equal(summaryGet("clear-completed-button").hidden, true);
+  await summaryGet("clear-history-button").dispatch("click");
+  summaryOnly.jobs = [];
+  await summaryGet("refresh-button").dispatch("click");
+  assert.equal(summaryGet("clear-history-confirm").hidden, true);
+  assert.equal(summaryGet("clear-history-button").hidden, true);
+  assert.equal(summaryGet("history-tools").hidden, true);
+}
+
+// The Ukrainian text comes from the shipped dictionary.
+function ukrainianDictionary() {
+  for (const file of ["../extension/locales/uk.js"]) {
+    const resolved = path.resolve(__dirname, file);
+    if (fs.existsSync(resolved)) {
+      return require(resolved);
+    }
+  }
+  return null;
+}
+
+async function exerciseUkrainianText() {
+  const dictionary = ukrainianDictionary();
+  if (!dictionary) {
+    return;
+  }
+  const i18n = I18n.create({ language: "uk", locales: { uk: dictionary } });
+  assert.equal(i18n.locale, "uk");
+  const failedTask = (id, autoRetries) =>
+    ({ id, filename: `${id}.jpg`, status: "interrupted", error: "NETWORK_FAILED", autoRetries, retryAt: 0 });
+  const snapshot = emptySnapshot({
+    summary: { total: 5, active: 1, queued: 3, retrying: 2, failed: 3 },
+    jobs: [{ id: "trip", label: "Trip", folder: "Summer", status: "active", createdAt: 1700000010000,
+      counts: { total: 7, complete: 0, active: 1, queued: 3, retrying: 2, failed: 3, pending: 4 },
+      tasks: [
+        failedTask("once", 1),
+        failedTask("twice", 2),
+        failedTask("five", 5),
+        { id: "waiting", filename: "waiting.jpg", status: "queued", error: "CRASH", autoRetries: 1, retryAt: Date.now() + 12000 },
+        { id: "loading", filename: "loading.jpg", status: "in_progress", bytesReceived: 2048, totalBytes: 0 }
+      ] }]
+  });
+  snapshot.autoRetryLimit = 5;
+  const page = await loadHistoryPage({ snapshot, downloads: {}, i18n });
+  const get = id => page.document.getElementById(id);
+  const rows = descendants(get("job-list")).filter(element => element.className === "task-row");
+  const row = id => descendants(rows.find(element => element.dataset.focusScope === `task:${id}`));
+  const part = (id, className) => row(id).find(element => element.className === className);
+
+  assert.equal(part("once", "task-meta").textContent,
+    "Збій з’єднання з мережею. Перевірте підключення й повторіть спробу. Автоматично повторено 1 раз.");
+  assert.match(part("twice", "task-meta").textContent, / Автоматично повторено 2 рази\.$/);
+  assert.match(part("five", "task-meta").textContent, / Автоматично повторено 5 разів\.$/);
+  assert.equal(part("once", "task-meta").title, "NETWORK_FAILED", "The raw Firefox code is not translated");
+  assert.equal(part("once", "status-pill interrupted").textContent, "Не вдалося");
+  const retry = row("once").find(element => element.tagName === "BUTTON");
+  assert.equal(retry.textContent, "Повторити");
+  assert.equal(retry["aria-label"], "Повторити once.jpg");
+  assert.match(part("waiting", "task-meta retry-meta").textContent,
+    /^Повторна спроба 1 з 5 через 1[12] с · Firefox припинив роботу під час завантаження\.$/);
+  assert.equal(part("waiting", "status-pill retrying").textContent, "Повторна спроба");
+  assert.equal(part("loading", "task-size").textContent, "Отримано 2 КіБ");
+
+  const card = descendants(get("job-list"));
+  assert.equal(card.find(element => element.className === "job-count").textContent,
+    "0 / 7 завершено · 3 не вдалося · 2 очікують повторної спроби");
+  assert.equal(card.find(element => element.className === "job-folder").textContent, "Завантаження/Summer");
+  assert.match(card.find(element => element.className === "job-time").textContent, /^Додано /);
+  assert.equal(card.find(element => element.className === "job-title").textContent, "Trip", "Page titles are user content");
+  assert.equal(get("queue-description").textContent, "1 завантажується · 1 у черзі · 2 очікують повторної спроби");
+
+  // Text that the background wrote in English is translated where it is shown.
+  page.settingsFailures.push("Simultaneous downloads must be a whole number from 1 to 6.");
+  await get("settings-button").dispatch("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(get("settings-status").textContent,
+    "Налаштування недоступні: Кількість одночасних завантажень має бути цілим числом від 1 до 6.");
+
+  const empty = await loadHistoryPage({ snapshot: emptySnapshot(), downloads: {}, i18n });
+  assert.equal(empty.document.getElementById("history-empty-title").textContent, "Завантажень ще немає");
+}
+
 Promise.resolve()
   .then(exerciseCompactEmptyAndStatistics)
   .then(exerciseUsefulBatchRowsAndIndeterminateSizes)
@@ -569,6 +950,10 @@ Promise.resolve()
   .then(exerciseUnchangedRefreshSkipsDomRebuild)
   .then(exerciseDownloadsApiFailures)
   .then(exerciseFileFiltersAndLiveFocus)
+  .then(exerciseAutomaticRetryRows)
+  .then(exerciseDownloadSettingsPanel)
+  .then(exerciseClearHistoryConfirmation)
+  .then(exerciseUkrainianText)
   .then(() => {
     console.log("All download dashboard page checks passed.");
   })

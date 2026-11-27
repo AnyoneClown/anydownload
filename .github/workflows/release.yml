@@ -68,7 +68,7 @@ jobs:
         run: npm test
 
       - name: Lint extension
-        run: npx --yes web-ext@10.8.0 lint --source-dir extension
+        run: npm run lint
 
       - name: Build extension package
         run: |

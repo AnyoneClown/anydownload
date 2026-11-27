@@ -10,6 +10,9 @@ const photo = (name, selected = true) => ({
   url: `https://cdn.test/${name}.jpg`, pageUrl: `${siteKey}/${name}`,
   pageTitle: name, selected, width: 1200, height: 800
 });
+// What storage.onChanged reports when a site's own record is written with its gallery from `sites`.
+const galleryChange = (sites, site = siteKey) =>
+  ({ [Gallery.storageKeyForSite(site)]: { newValue: Gallery.getSite(sites, site) } });
 
 let saved = Gallery.updateSites([], { siteKey, epoch: 0, records: [photo("one", false)] });
 saved = Gallery.updateSites(saved.sites, { siteKey, epoch: 0, records: [photo("two")] });
@@ -94,8 +97,11 @@ class Element {
   closest() { return this; }
 }
 
-function popupHarness(stored = { local: [], session: [] }) {
+// `options.settings` is what storage.local holds (preferences); `options.href`
+// replaces the manager-tab address, for the toolbar popup and tracker setup.
+function popupHarness(stored = { local: [], session: [] }, options = {}) {
   const elements = new Map();
+  const messages = [];
   const timers = new Map();
   let timerId = 0;
   let scrolls = 0;
@@ -121,7 +127,8 @@ function popupHarness(stored = { local: [], session: [] }) {
   const context = {
     URL, TextEncoder, TextDecoder, console, Date,
     crypto: require("node:crypto").webcrypto,
-    location: { href: "moz-extension://test/popup/popup.html?sourceTabId=1" },
+    AnyDownloadI18n: require("../extension/shared/i18n.js"),
+    location: { href: options.href || "moz-extension://test/popup/popup.html?sourceTabId=1" },
     addEventListener() {},
     document: {
       documentElement: new Element("html"),
@@ -165,8 +172,9 @@ function popupHarness(stored = { local: [], session: [] }) {
     },
     browser: {
       storage: {
-        local: { async get() { return {}; }, async set() {}, async remove() {} },
-        session: { async get() { return {}; }, async set() {}, async remove() {} }
+        local: { async get() { return options.settings || {}; }, async set() {}, async remove() {} },
+        session: { async get() { return {}; }, async set() {}, async remove() {} },
+        onChanged: { addListener() {} }
       },
       tabs: {
         async get() { return { ...tab }; }, async query() { return [{ ...tab }]; },
@@ -175,6 +183,7 @@ function popupHarness(stored = { local: [], session: [] }) {
       runtime: {
         getURL: file => `moz-extension://test/${file}`,
         async sendMessage(message) {
+          messages.push(message);
           if (message.type === "SITE_GALLERY") {
             if (message.action === "clear" && clearError) return { ok: false, error: "Clear failed" };
             const area = message.incognito ? "session" : "local";
@@ -240,7 +249,7 @@ function popupHarness(stored = { local: [], session: [] }) {
     }
   };
   vm.createContext(context);
-  for (const file of ["core", "filters", "templates", "tracker", "download-ledger", "gallery", "instagram"]) {
+  for (const file of ["core", "filters", "templates", "tracker", "download-ledger", "gallery", "variants", "instagram"]) {
     vm.runInContext(fs.readFileSync(`${__dirname}/../extension/shared/${file}.js`, "utf8"), context);
   }
   context.ImageDownloaderCollector = function collectImagesFromPage(options, parsed) {
@@ -254,6 +263,7 @@ function popupHarness(stored = { local: [], session: [] }) {
       state, elements, scanPage, saveCurrentGallery, clearSiteGallery, undoClearSiteGallery, collectGallery,
       stopGalleryCollection, resetSidebarPageState, beginSidebarTransition, handleGalleryStorageChanges,
       renderedDownloadItems, wireSourceTabLifecycle, mergeScanResults, wireEvents, renderImages, makeImageRow, filteredImages,
+      initialize, applyDimensionResult,
       prepare() { cacheElements(); applySmartFiltersToControls(Filters.DEFAULT_FILTERS); }
     };
     document.addEventListener("DOMContentLoaded",`), context);
@@ -264,7 +274,7 @@ function popupHarness(stored = { local: [], session: [] }) {
   elements.get("filename-template-input").value = "{page-title}-{index}-{filename}";
   elements.get("backgrounds-input").checked = true;
   return {
-    popup, tab, stored, elements, fetchedPages, scriptCalls,
+    popup, tab, stored, elements, fetchedPages, scriptCalls, messages,
     setResultExtras(extras) { resultExtras = extras || {}; },
     failCollector(error) { collectorError = error; },
     progressCalls,
@@ -759,7 +769,7 @@ async function checkSavedCollectionView() {
   const first = popupHarness();
   await first.popup.scanPage();
   const urls = () => Array.from(first.popup.filteredImages(), (item) => item.url);
-  const notify = () => first.popup.handleGalleryStorageChanges({ [Gallery.STORAGE_KEY]: { newValue: first.stored.local } }, "local");
+  const notify = () => first.popup.handleGalleryStorageChanges(galleryChange(first.stored.local), "local");
   const second = popupHarness(first.stored);
   second.tab.url = `${siteKey}/other-page`;
   const shared = { ...photo("one"), pageUrl: second.tab.url, url: `${photo("one").url}?token=fresh` };
@@ -792,8 +802,45 @@ async function checkSavedCollectionView() {
   assert.deepEqual(urls(), [shared.url], "A newer clear epoch replaces old records with the current saved collection");
 
   const normalUrls = urls();
-  first.popup.handleGalleryStorageChanges({ [Gallery.STORAGE_KEY]: { newValue: [] } }, "session");
+  first.popup.handleGalleryStorageChanges(galleryChange([]), "session");
   assert.deepEqual(urls(), normalUrls, "Private storage changes cannot replace the normal collection");
+
+  // Every site has its own storage record: another site's save is not this view's business.
+  const otherSite = "https://other.test";
+  const foreign = Gallery.updateSites([], { siteKey: otherSite, epoch: 0,
+    records: [{ ...photo("foreign"), pageUrl: `${otherSite}/page` }] });
+  first.popup.handleGalleryStorageChanges({
+    ...galleryChange(foreign.sites, otherSite), [Gallery.INDEX_KEY]: { newValue: [] },
+    [Gallery.LEGACY_STORAGE_KEY]: { newValue: [] }
+  }, "local");
+  assert.deepEqual(urls(), normalUrls, "A change to another site's record, the index or the old record is ignored");
+  // A record stored under this site's key for another site is not this site's gallery either.
+  first.popup.handleGalleryStorageChanges({
+    [Gallery.storageKeyForSite(siteKey)]: { newValue: foreign.gallery }
+  }, "local");
+  assert.equal(first.popup.state.images.some((image) => image.pageTitle === "foreign"), false);
+
+  // A removed record means the gallery was evicted. As when a site left the
+  // old shared record, that reads as an empty gallery at epoch 0: a view of a
+  // collection that was cleared before starts over, a view at epoch 0 stays.
+  const removed = { [Gallery.storageKeyForSite(siteKey)]: { oldValue: Gallery.getSite(first.stored.local, siteKey) } };
+  const untouched = popupHarness();
+  untouched.setImages([photo("kept")]);
+  await untouched.popup.scanPage();
+  untouched.popup.handleGalleryStorageChanges(removed, "local");
+  assert.deepEqual(Array.from(untouched.popup.state.images, (item) => item.url), [photo("kept").url],
+    "Removal of a record that was never cleared leaves the visible media alone");
+  first.setImages([photo("one")]);
+  await first.popup.scanPage();
+  assert.ok(Gallery.getSite(first.stored.local, siteKey).epoch > 0 && urls().length > 0);
+  first.stored.local = [];
+  first.popup.handleGalleryStorageChanges(removed, "local");
+  assert.deepEqual(urls(), [], "Removal of a record with a newer epoch empties the view");
+  first.setImages([photo("after-removal")]);
+  await first.popup.scanPage({ preserveSelection: true, live: true });
+  await first.popup.saveCurrentGallery();
+  assert.deepEqual(Gallery.getSite(first.stored.local, siteKey).records.map((record) => record.url),
+    [photo("after-removal").url], "The view then saves into the new, empty record");
 }
 
 async function checkFixedPageLimit() {
@@ -838,7 +885,7 @@ async function checkAutomaticLargeCollection() {
     await reopened.popup.scanPage();
     assert.equal(reopened.popup.state.images.length, 2739);
     assert.equal(reopened.popup.state.selected.has(images[0].url), false);
-    reopened.popup.handleGalleryStorageChanges({ [Gallery.STORAGE_KEY]: { newValue: harness.stored[area] } }, area);
+    reopened.popup.handleGalleryStorageChanges(galleryChange(harness.stored[area]), area);
     assert.equal(reopened.popup.state.images.length, 2739, "Storage updates must not truncate a restored large collection");
   }
 }
@@ -979,6 +1026,285 @@ async function checkUndoAndFilteredScan() {
     "Rescans preserve known hidden selections while only auto-selecting eligible new items");
 }
 
+// What a new user sees after the first scan: likely icons and pixels are
+// hidden and not selected, videos are listed, and CSS backgrounds are skipped.
+async function checkFirstScanDefaults() {
+  const lake = photo("lake");
+  const logo = { ...photo("site-logo"), width: 300, height: 200 };
+  const pixel = { ...photo("p"), width: 1, height: 1 };
+  const clip = { ...photo("clip"), url: "https://cdn.test/clip.mp4", mediaType: "video" };
+  const scanOptions = (harness) => harness.scriptCalls.find((call) => call.name === "collectImagesFromPage").args[0];
+  const shown = (harness) => Array.from(harness.popup.filteredImages(), (item) => item.url);
+
+  const fresh = popupHarness();
+  fresh.setImages([lake, logo, pixel, clip]);
+  await fresh.popup.initialize();
+  assert.equal(fresh.popup.state.smartFilters.photosOnly, true, "Without saved filters the manager starts with Photos only");
+  assert.equal(fresh.elements.get("photos-only-input").checked, true);
+  assert.equal(fresh.elements.get("backgrounds-input").checked, false, "Background images are off until the user asks for them");
+  assert.equal(scanOptions(fresh).includeBackgrounds, false);
+  assert.equal(fresh.popup.state.images.length, 4, "Hidden media is still part of the collection");
+  assert.deepEqual(shown(fresh), [lake.url, clip.url]);
+  assert.deepEqual(Array.from(fresh.popup.state.selected), [lake.url, clip.url],
+    "Icons hidden by default are not selected for download");
+  assert.deepEqual(Gallery.getSite(fresh.stored.local, siteKey).records.map((record) => [record.url, record.selected]),
+    [[lake.url, true], [logo.url, false], [pixel.url, false], [clip.url, true]]);
+  assert.equal(fresh.messages.some((message) => message.type === "CLOUD_LOCAL_WRITE"), false,
+    "Showing the defaults stores nothing");
+
+  // Reset filters still means "show everything".
+  fresh.elements.get("reset-filters-button").listeners.get("click")();
+  assert.equal(fresh.popup.state.smartFilters.photosOnly, false);
+  assert.deepEqual(shown(fresh), [lake.url, logo.url, pixel.url, clip.url]);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(fresh.messages.filter((message) => message.type === "CLOUD_LOCAL_WRITE").at(-1).values.smartFilters)),
+    { mediaType: "any", photosOnly: false, format: "any", minWidth: 0, minHeight: 0, orientation: "any" },
+    "The reset is remembered as the user's choice");
+
+  // A user who has saved filters keeps them, whatever they are.
+  for (const [smartFilters, expected] of [
+    [{ mediaType: "any", photosOnly: false, format: "any", minWidth: 0, minHeight: 0, orientation: "any" }, false],
+    [{ mediaType: "image" }, false],
+    [{ photosOnly: true, format: "jpeg" }, true]
+  ]) {
+    const returning = popupHarness(undefined, { settings: { smartFilters, includeBackgrounds: true } });
+    returning.setImages([lake, logo, pixel, clip]);
+    await returning.popup.initialize();
+    assert.equal(returning.popup.state.smartFilters.photosOnly, expected, "Saved filters win over the new default");
+    assert.equal(returning.elements.get("backgrounds-input").checked, true, "A saved background choice is kept");
+    assert.equal(scanOptions(returning).includeBackgrounds, true);
+  }
+  const everything = popupHarness(undefined, { settings: { smartFilters: { photosOnly: false } } });
+  everything.setImages([lake, logo, pixel, clip]);
+  await everything.popup.initialize();
+  assert.equal(everything.popup.state.selected.size, 4, "With Photos only off, everything is listed and selected as before");
+  assert.equal(everything.elements.get("backgrounds-input").checked, false,
+    "Only an explicit saved choice turns background images on");
+}
+
+// One picture exposed in several sizes is listed once, as its largest file.
+async function checkSizeVariants() {
+  const page = `${siteKey}/one`;
+  const thumb = { url: "https://cdn.test/uploads/lake-300x200.jpg", pageUrl: page, pageTitle: "one", alt: "Lake", width: 300, height: 200 };
+  const full = { url: "https://cdn.test/uploads/lake.jpg", pageUrl: page, pageTitle: "one", width: 0, height: 0 };
+  const other = photo("one");
+  const listed = (harness) => Array.from(harness.popup.state.images, (item) => item.url);
+  const saves = (harness) => harness.messages.filter((message) => message.type === "SITE_GALLERY" && message.action === "save").length;
+  const echo = (harness) => harness.popup.handleGalleryStorageChanges(
+    galleryChange(harness.stored.local), "local");
+
+  const harness = popupHarness();
+  harness.setImages([thumb, full, other]);
+  await harness.popup.scanPage();
+  assert.deepEqual(listed(harness), [full.url, other.url], "The smaller size of the same picture is not listed");
+  assert.equal(harness.popup.state.images[0].previewUrl, thumb.url, "The page's small file is the grid preview");
+  assert.equal(harness.popup.state.images[0].alt, "Lake");
+  assert.deepEqual(Array.from(harness.popup.state.selected), [full.url, other.url]);
+  assert.deepEqual(Gallery.getSite(harness.stored.local, siteKey).records.map((record) => record.url), [full.url, other.url],
+    "A dropped size never reaches the saved gallery");
+
+  // Scanning the same page again keeps the same record and saves nothing new.
+  const savesAfterFirstScan = saves(harness);
+  for (let scan = 0; scan < 3; scan += 1) {
+    harness.setImages(scan % 2 ? [full, thumb, other] : [other, thumb, full]);
+    assert.equal(await harness.popup.scanPage({ preserveSelection: true, live: true }), true);
+    assert.deepEqual(listed(harness), [full.url, other.url]);
+    assert.equal(harness.popup.state.images[0].previewUrl, thumb.url);
+    assert.deepEqual(Array.from(harness.popup.state.selected), [full.url, other.url]);
+  }
+  assert.equal(saves(harness), savesAfterFirstScan, "Rescans must not churn the saved gallery");
+  assert.doesNotMatch(harness.elements.get("notice-text").textContent || "", /added/,
+    "A size that is dropped again is not announced as new media");
+
+  // The small size is found first; the full size shows up after scrolling.
+  for (const keepSelected of [true, false]) {
+    const growing = popupHarness();
+    growing.setImages([thumb, other]);
+    await growing.popup.scanPage();
+    assert.deepEqual(listed(growing), [thumb.url, other.url], "A lone size is listed as it is; no URL is invented");
+    if (!keepSelected) growing.popup.state.selected.delete(thumb.url);
+    await growing.popup.saveCurrentGallery();
+    growing.setImages([thumb, other, full]);
+    await growing.popup.scanPage({ preserveSelection: true, live: true });
+    assert.deepEqual(listed(growing), [other.url, full.url], "The larger file replaces the smaller one");
+    assert.equal(growing.popup.state.selected.has(full.url), keepSelected,
+      "A picture the user deselected stays deselected when its larger file arrives");
+    assert.equal(growing.popup.state.selected.has(thumb.url), false);
+
+    // Storage still holds the smaller record: saves only add records. Its
+    // echo must not bring it back or redraw the collection.
+    assert.ok(Gallery.getSite(growing.stored.local, siteKey).records.some((record) => record.url === thumb.url));
+    const imagesBefore = growing.popup.state.images;
+    echo(growing);
+    assert.equal(growing.popup.state.images, imagesBefore, "A storage echo leaves the collapsed collection untouched");
+
+    // Reopening restores the gallery without the smaller size.
+    const reopened = popupHarness(growing.stored);
+    reopened.setImages([thumb, other, full]);
+    await reopened.popup.scanPage();
+    assert.deepEqual(listed(reopened), [other.url, full.url]);
+    assert.equal(reopened.popup.state.selected.has(full.url), keepSelected, "The saved selection of the kept file is restored");
+    echo(reopened);
+    assert.deepEqual(listed(reopened), [other.url, full.url]);
+  }
+
+  // A gallery saved before sizes were collapsed, opened on another page of the site.
+  const legacy = Gallery.updateSites([], { siteKey, epoch: 0, records: [
+    { ...thumb, selected: true }, { ...full, selected: false }, { ...other, selected: true }
+  ] });
+  const upgraded = popupHarness({ local: legacy.sites, session: [] });
+  upgraded.setImages([photo("two")]);
+  await upgraded.popup.scanPage();
+  assert.deepEqual(listed(upgraded), [full.url, other.url, photo("two").url]);
+  assert.equal(upgraded.popup.state.selected.has(full.url), false, "The kept file keeps its own saved selection");
+  assert.equal(upgraded.popup.state.selected.has(thumb.url), false, "A dropped size cannot stay selected for download");
+
+  // The saved gallery is shown collapsed even when the page cannot be scanned.
+  const offline = popupHarness({ local: legacy.sites, session: [] });
+  offline.failScan();
+  assert.equal(await offline.popup.scanPage(), false);
+  assert.deepEqual(listed(offline), [full.url, other.url]);
+  assert.deepEqual(Array.from(offline.popup.state.selected), [other.url]);
+
+  // The next page of a paginated gallery (Load entire page) is collapsed too.
+  const paged = popupHarness();
+  paged.setProfilePages(new Map([
+    [`${siteKey}/album`, { links: [`${siteKey}/album2`], images: [{ ...thumb, pageUrl: `${siteKey}/album` }] }],
+    [`${siteKey}/album2`, { links: [], images: [{ ...full, pageUrl: `${siteKey}/album2` }] }]
+  ]), `${siteKey}/album`);
+  await paged.popup.scanPage();
+  await paged.popup.collectGallery();
+  assert.deepEqual(paged.fetchedPages, [`${siteKey}/album2`]);
+  assert.deepEqual(listed(paged), [full.url]);
+  assert.equal(paged.popup.state.selected.has(full.url), true);
+
+  // Adapter records and videos have their own identity rules.
+  const adapters = popupHarness();
+  const story = { ...thumb, identityKey: "instagram:1", sourceProvider: "instagram" };
+  const clip = { ...thumb, url: "https://cdn.test/uploads/clip-640x360.jpg", mediaType: "video" };
+  const poster = { ...thumb, url: "https://cdn.test/uploads/clip.jpg" };
+  adapters.setImages([story, full, clip, poster]);
+  await adapters.popup.scanPage();
+  assert.deepEqual(listed(adapters), [story.url, full.url, clip.url, poster.url]);
+}
+
+// "Load entire page" in Page actions: when it can run, and that only one long scan runs at a time.
+async function checkLoadEntirePage() {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 1));
+  const harness = popupHarness();
+  const { popup, elements } = harness;
+  const button = elements.get("load-entire-page-button");
+  const stop = elements.get("stop-gallery-button");
+  const panel = elements.get("collection-actions-panel");
+  popup.wireEvents();
+  popup.renderImages();
+  assert.equal(button.disabled, true, "Nothing can be loaded before a page was scanned");
+  assert.match(button.title, /normal web page/);
+  await popup.collectGallery();
+  assert.equal(harness.scrolls, 0);
+
+  // Disabled while another scan works.
+  let release;
+  const started = harness.delayScan(new Promise((resolve) => { release = resolve; }));
+  const scanning = popup.scanPage();
+  await started;
+  popup.renderImages();
+  assert.equal(button.disabled, true);
+  release();
+  assert.equal(await scanning, true);
+  assert.equal(button.disabled, false, "A scanned page can be loaded in full");
+  assert.match(button.title, /Scroll the page to its end.*Next links/);
+  assert.equal(stop.hidden, true);
+
+  // Every notice shown from here on, to check the run stays quiet.
+  const notices = [];
+  const noticeText = elements.get("notice-text");
+  let noticeValue = "";
+  Object.defineProperty(noticeText, "textContent", {
+    get() { return noticeValue; },
+    set(value) { noticeValue = value; notices.push(value); }
+  });
+
+  panel.showPopover();
+  const loading = button.listeners.get("click")();
+  assert.equal(panel.popoverOpen, false, "Starting closes Page actions");
+  assert.equal(button.disabled, true, "It cannot be started twice");
+  assert.match(button.title, /already being loaded/);
+  assert.equal(stop.hidden, false, "The run can be stopped from the toolbar");
+  assert.match(elements.get("gallery-status").textContent, /^Loading the entire page on gallery\.test/);
+  assert.equal(elements.get("refresh-media-button").hidden, true);
+  assert.equal(elements.get("download-button").disabled, true, "Downloads wait for the run to finish");
+  await settle();
+  const scrollsBeforeSecondStart = harness.scrolls;
+  await popup.collectGallery();
+  assert.equal(harness.scrolls, scrollsBeforeSecondStart, "A second start is ignored while one runs");
+  await loading;
+  assert.equal(popup.state.images.length, 3, "Scrolled and Next-page media were collected");
+  assert.equal(harness.fetchedPages.length, 1);
+  assert.equal(button.disabled, false);
+  assert.equal(stop.hidden, true);
+  assert.equal(elements.get("gallery-status").textContent, "gallery.test", "The status line returns to the website");
+  assert.match(notices.at(-1), /Kept 3 media from 2 pages/);
+  assert.equal(notices.some((notice) => /Automatic live updates added/.test(notice)), false,
+    "Progress is reported in the status line, not as a notice for every step");
+
+  // Stop works from the toolbar button.
+  const stopping = button.listeners.get("click")();
+  await settle();
+  stop.listeners.get("click")();
+  await stopping;
+  assert.match(notices.at(-1), /^Scan stopped\./);
+  assert.equal(button.disabled, false);
+  assert.equal(stop.hidden, true);
+
+  // Pages with their own collector are collected in full by it; the two
+  // kinds of long scan never run together.
+  const instagram = popupHarness();
+  instagram.tab.url = "https://www.instagram.com/alice/";
+  instagram.setImages([{ ...photo("first"), pageUrl: instagram.tab.url }]);
+  await instagram.popup.scanPage();
+  const instagramButton = instagram.elements.get("load-entire-page-button");
+  assert.equal(instagramButton.disabled, true);
+  assert.match(instagramButton.title, /its own Instagram collector/);
+  await instagram.popup.collectGallery();
+  assert.equal(instagram.scrolls, 0, "Load entire page does not start on an Instagram page");
+  // While an Instagram run is still collecting, the reason is the running scan.
+  const running = popupHarness();
+  running.tab.url = "https://www.instagram.com/alice/";
+  running.setProgress(() => ({ active: true, changed: [], removed: [] }));
+  let finish;
+  const runStarted = running.delayScan(new Promise((resolve) => { finish = resolve; }));
+  const run = running.popup.scanPage();
+  await runStarted;
+  assert.equal(running.elements.get("stop-gallery-button").hidden, false);
+  assert.equal(running.elements.get("load-entire-page-button").disabled, true);
+  await running.popup.collectGallery();
+  assert.equal(running.scrolls, 0);
+  finish();
+  await run;
+
+  // The toolbar popup is too small for a long run: it opens the manager tab, which starts it.
+  const small = popupHarness(undefined, { href: "moz-extension://test/popup/popup.html" });
+  await small.popup.scanPage();
+  small.popup.wireEvents();
+  assert.equal(small.elements.get("load-entire-page-button").disabled, false);
+  small.elements.get("collection-actions-panel").showPopover();
+  await small.elements.get("load-entire-page-button").listeners.get("click")();
+  assert.equal(small.elements.get("collection-actions-panel").popoverOpen, false);
+  assert.deepEqual(
+    small.messages.filter((message) => message.type === "OPEN_MANAGER_TAB").map((message) => ({ ...message })),
+    [{ type: "OPEN_MANAGER_TAB", sourceTabId: 1, collectGallery: true }]
+  );
+  assert.equal(small.scrolls, 0, "The popup itself does not scroll the page");
+
+  // Tracker setup reuses this page without a collection.
+  const creator = popupHarness(undefined, { href: "moz-extension://test/popup/popup.html?createTracker=1&sourceTabId=1" });
+  creator.popup.state.siteKey = siteKey;
+  creator.popup.renderImages();
+  assert.equal(creator.elements.get("load-entire-page-button").disabled, true);
+  assert.match(creator.elements.get("load-entire-page-button").title, /tracker/);
+}
+
 async function checkFetch() {
   const context = {
     location: { href: `${siteKey}/one` }, URL, AbortController, TextDecoder, setTimeout, clearTimeout,
@@ -1085,6 +1411,9 @@ function checkScrolling() {
   await checkFapelloPagination();
   await checkPhotoStory();
   await checkUndoAndFilteredScan();
+  await checkFirstScanDefaults();
+  await checkSizeVariants();
+  await checkLoadEntirePage();
   await checkFetch();
   checkScrolling();
   const stoppable = popupHarness();

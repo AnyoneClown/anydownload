@@ -20,7 +20,7 @@ To load it in your existing Firefox profile:
 
 Use **All / Images / Videos** above the gallery to narrow the collection. Advanced filters appear as removable chips; filtering preserves your selection, and the footer identifies selected files hidden by filters.
 
-Use **Download** for individual files, or its arrow menu for an image-only ZIP or an Immich upload. Each card's **More** menu offers download and ignore/restore actions. The three main tabs are **Media**, **Downloads**, and **Trackers**; the small buttons at the top right open **Account** and **Integrations**. In **Trackers**, choose **Add tracker** to enter a page URL and set its check interval and action. **Page actions** contains tracking for the current page, scan options, and **Clear collection and rescan…**, which resets the saved collection while keeping downloaded files and history.
+Use **Download** for individual files, or its arrow menu for an image-only ZIP or an Immich upload. Each card's **More** menu offers download and ignore/restore actions. The three main tabs are **Media**, **Downloads**, and **Trackers**; the small buttons at the top right open **Account** and **Integrations**. In **Trackers**, choose **Add tracker** to enter a page URL and set its check interval and action. **Page actions** contains tracking for the current page, **Load entire page** (scrolls the page and follows its Load more and Next links), scan options, and **Clear collection and rescan…**, which resets the saved collection while keeping downloaded files and history. **Photos only** is on for a first scan, so icons and logos are hidden until you remove that filter chip. On **Downloads**, the settings button sets how many files download at once, automatic retries, what happens to a file with the same name, and the notification for a finished batch.
 
 The same manager opens in the Firefox Sidebar, with a compact list at narrow widths.
 
@@ -29,15 +29,30 @@ The same manager opens in the Firefox Sidebar, with a compact list at narrow wid
 The Node tests require no dependency installation.
 
 ```bash
-npm test
-npx --yes web-ext@10.8.0 lint --source-dir extension
+npm test              # every test file, several at a time; lists all failures
+npm test -- queue     # only test files whose name contains "queue"
+npm run lint          # web-ext lint, then ESLint correctness rules
+npm run check         # both
 ```
+
+`tests/run-all.cjs` finds every `tests/*-tests.cjs` file, so a new test file needs no registration. Files ending in `-live-tests.cjs` call real services and only run when named, for example `npm test -- cloud-sync-live`. [CI](.github/workflows/ci.yml) runs `npm run check` on every push to `main` and on pull requests.
+
+## Localization
+
+The interface is written in English in the code and follows Firefox's language when a dictionary exists. Ukrainian is included.
+
+- `extension/shared/i18n.js` provides `t("Text")`, `t("Kept {count} media.", { count })`, `tn(count, "{count} file", "{count} files")` for plurals, and `localize(text)` for text that another module already produced in English (collector warnings, validation errors, background replies). Static page text and `title`, `aria-label`, `placeholder` and `alt` attributes are translated when a page loads; add `translate="no"` to an element that must keep its text.
+- `extension/locales/uk.js` is the Ukrainian dictionary: `strings` (keyed by the English text), `plurals` (one / few / many forms keyed by the English plural), `messages` (text matched after the fact, with `{placeholder}` patterns) and `unchanged` (text that is deliberately the same).
+- `extension/_locales/` holds the add-on's name, description and button titles for the add-ons manager.
+
+`npm run i18n` lists text without a translation, translations that no longer match anything, and `t()` calls the extractor cannot read; `npm test` runs the same check. To add a language, copy `extension/locales/uk.js` and `extension/_locales/uk/`, translate them, and load the new dictionary before `shared/i18n.js` in the manifest's background scripts and in every page.
 
 ## Code structure and performance
 
 | Area | Responsibility |
 | --- | --- |
 | `extension/shared/` | Reusable validation, collectors, provider adapters, filtering, filenames, queue and storage models. Modules expose browser globals and CommonJS exports for dependency-free tests. |
+| `extension/locales/`, `extension/_locales/` | Interface dictionaries and the localized add-on name and description. |
 | `extension/background.js` | Firefox APIs, serialized durable queue operations, download reconciliation, trackers, saved galleries and cloud integration. Normal and private work use separate storage contexts. |
 | `extension/popup/` | Gallery state, filters, selection, paginated rendering, previews and bounded dimension probes. The Sidebar reuses this manager. |
 | Other extension page folders | Dedicated interfaces for history, tracking, archive creation, uploads, synchronization and integrations. |
@@ -101,9 +116,14 @@ The ZIP is written to `release-artifacts/`. For permanent installation, submit i
 
 ## Publish a release
 
-1. Update the version in `extension/manifest.json`, `package.json`, and `tests/run-tests.cjs`.
-2. Move the relevant **Unreleased** entries in `CHANGELOG.md` into a dated version section.
-3. Run the tests and lint above, then commit and push `main`.
+1. Write the release notes under **Unreleased** in `CHANGELOG.md`.
+2. Set the version. This updates `extension/manifest.json` and `package.json` and turns **Unreleased** into a dated section:
+
+   ```bash
+   npm run release:version -- 1.31.0
+   ```
+
+3. Run `npm run check`, then commit and push `main`.
 4. Create and push an annotated tag matching the new version:
 
 ```bash

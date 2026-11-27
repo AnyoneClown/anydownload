@@ -2,6 +2,7 @@
   "use strict";
   const Core = root.ImageDownloaderCore || (typeof module === "object" ? require("../shared/core.js") : null);
   const Uploads = root.ImageDownloaderUploads || (typeof module === "object" ? require("../shared/uploads.js") : null);
+  const { t, tn, localize } = root.AnyDownloadI18n || (typeof module === "object" ? require("../shared/i18n.js") : null);
   const STORE_KEY = "externalUploads:v1";
   const INDEX_KEY = "externalUploads:index:v2";
   const JOB_KEY_PREFIX = "externalUploads:job:v2:";
@@ -12,8 +13,8 @@
 
   function createStore(browser, locks) {
     const keyFor = (id) => `${JOB_KEY_PREFIX}${id}`;
-    const invalid = () => new Error("Saved upload records are invalid.");
-    const full = () => new Error("Upload history is full. Remove an old upload record before starting another.");
+    const invalid = () => new Error(t("Saved upload records are invalid."));
+    const full = () => new Error(t("Upload history is full. Remove an old upload record before starting another."));
     const bytesFor = (job) => new TextEncoder().encode(JSON.stringify(job)).length;
     let initialized = false;
     let initializing = null;
@@ -144,13 +145,13 @@
     if (!value || value.incognito !== false || !Number.isFinite(value.createdAt) ||
         Date.now() - value.createdAt > 600000 || value.createdAt > Date.now() + 60000 ||
         !Array.isArray(value.items) || !value.items.length || value.items.length > 500) {
-      throw new Error("The selected-media request expired or is invalid. Select the media again.");
+      throw new Error(t("The selected-media request expired or is invalid. Select the media again."));
     }
     if (value.connectionId !== undefined && !UUID.test(value.connectionId) ||
         value.albumId != null && !UUID.test(value.albumId) ||
         value.albumName !== undefined && (typeof value.albumName !== "string" || value.albumName.length > 200) ||
         value.autoStart !== undefined && typeof value.autoStart !== "boolean") {
-      throw new Error("The selected-media destination is invalid. Choose it again.");
+      throw new Error(t("The selected-media destination is invalid. Choose it again."));
     }
     return {
       items: value.items,
@@ -172,10 +173,10 @@
     const tab = await browser.tabs.getCurrent();
     if (browser.extension?.inIncognitoContext || tab?.incognito) {
       elements["private-notice"].hidden = false;
-      elements["account-status"].textContent = "Private window";
+      elements["account-status"].textContent = t("Private window");
       return;
     }
-    if (!locks) throw new Error("Firefox could not acquire upload locks. Reopen this page in a normal window.");
+    if (!locks) throw new Error(t("Firefox could not acquire upload locks. Reopen this page in a normal window."));
     const client = options.client || root.AnyDownloadIntegrations.create(browser);
     const provider = options.provider || root.ImageDownloaderImmich;
     const imageFetch = options.imageFetch || root.ImageDownloaderImageFetch;
@@ -208,7 +209,7 @@
     function preserveTransfer(event, link) {
       if (busy) {
         event.preventDefault();
-        browser.tabs.create({ url: link.href, active: true }).catch(() => error("Firefox could not open that page."));
+        browser.tabs.create({ url: link.href, active: true }).catch(() => error(t("Firefox could not open that page.")));
         return;
       }
       const page = new URL(location.href);
@@ -224,19 +225,43 @@
       const total = Array.isArray(values) ? values.length : Number(values && values.total) || 0;
       const videos = Array.isArray(values) ? values.filter((item) => item.mediaType === "video").length
         : Number(values && values.videos) || 0;
-      if (videos === total && total) return `${total} video${total === 1 ? "" : "s"}`;
-      if (!videos) return `${total} image${total === 1 ? "" : "s"}`;
-      return `${total} media files`;
+      if (videos === total && total) return tn(total, "{count} video", "{count} videos");
+      if (!videos) return tn(total, "{count} image", "{count} images");
+      return tn(total, "{count} media file", "{count} media files");
+    }
+    // "2 of 5 images complete": the counted noun takes another case here, so
+    // each media kind gets its own whole sentence.
+    function progressLabel(values, complete) {
+      const total = values.length;
+      const videos = values.filter((item) => item.mediaType === "video").length;
+      const unfinished = total - complete;
+      if (videos === total && total) {
+        return unfinished > 0
+          ? tn(total, "{complete} of {count} video complete · {unfinished} unfinished.",
+            "{complete} of {count} videos complete · {unfinished} unfinished.", { complete, unfinished })
+          : tn(total, "{complete} of {count} video complete.", "{complete} of {count} videos complete.", { complete });
+      }
+      if (!videos) {
+        return unfinished > 0
+          ? tn(total, "{complete} of {count} image complete · {unfinished} unfinished.",
+            "{complete} of {count} images complete · {unfinished} unfinished.", { complete, unfinished })
+          : tn(total, "{complete} of {count} image complete.", "{complete} of {count} images complete.", { complete });
+      }
+      return unfinished > 0
+        ? tn(total, "{complete} of {count} media file complete · {unfinished} unfinished.",
+          "{complete} of {count} media files complete · {unfinished} unfinished.", { complete, unfinished })
+        : tn(total, "{complete} of {count} media file complete.", "{complete} of {count} media files complete.", { complete });
     }
     function updateResultRow(item, entry) {
-      const asset = item.assetId ? item.duplicate ? "Already in Immich" : "Uploaded to Immich" : {
-        pending: "Waiting to upload", fetching: `Reading ${item.mediaType === "video" ? "video" : "image"}…`, uploading: "Uploading…",
-        failed: "Upload failed", uncertain: "Upload needs confirmation", cancelled: "Cancelled"
+      const asset = item.assetId ? item.duplicate ? t("Already in Immich") : t("Uploaded to Immich") : {
+        pending: t("Waiting to upload"), fetching: item.mediaType === "video" ? t("Reading video…") : t("Reading image…"),
+        uploading: t("Uploading…"), failed: t("Upload failed"), uncertain: t("Upload needs confirmation"), cancelled: t("Cancelled")
       }[item.uploadStatus];
       const album = item.assetId && job.albumId ? {
-        pending: "Album step pending", attaching: "Adding to album…", complete: "Added to album", failed: "Album step failed"
+        pending: t("Album step pending"), attaching: t("Adding to album…"), complete: t("Added to album"), failed: t("Album step failed")
       }[item.albumStatus] : "";
-      const description = `${asset}${album ? ` · ${album}` : ""}${item.errorCode ? ` — ${Uploads.errorMessage(item.errorCode)}` : ""}`;
+      // Separate status phrases joined by separators; the error text comes from the shared modules.
+      const description = `${asset}${album ? ` · ${album}` : ""}${item.errorCode ? ` — ${localize(Uploads.errorMessage(item.errorCode))}` : ""}`;
       if (entry.title.textContent !== item.filename) entry.title.textContent = item.filename;
       if (entry.detail.textContent !== description) entry.detail.textContent = description;
       entry.row.dataset.complete = String(Boolean(item.assetId && ["none", "complete"].includes(item.albumStatus)));
@@ -244,7 +269,8 @@
     }
 
     function render(changedItemId = null) {
-      elements["account-status"].textContent = account.signedIn ? `Signed in as ${account.email || "your AnyDownload account"}` : "Sign in on the Account page to connect a destination and upload.";
+      elements["account-status"].textContent = !account.signedIn ? t("Sign in on the Account page to connect a destination and upload.")
+        : account.email ? t("Signed in as {email}", { email: account.email }) : t("Signed in as your AnyDownload account");
       elements["upload-content"].hidden = !account.signedIn;
       elements["signin-card"].hidden = account.signedIn;
       elements["connection-select"].disabled = busy || Boolean(job) || !connections.length;
@@ -253,28 +279,28 @@
       elements["local-files"].disabled = busy;
       elements["start-button"].hidden = Boolean(job);
       elements["start-button"].disabled = busy || !selectedConnection() || !items.length;
-      elements["start-label"].textContent = busy && !job ? "Preparing upload…" : "Upload media";
+      elements["start-label"].textContent = busy && !job ? t("Preparing upload…") : t("Upload media");
       elements["retry-button"].hidden = !job || job.status === "complete";
       const selectedMedia = job ? job.items : items;
-      const mediaKind = selectedMedia.some((item) => item.mediaType === "video")
-        ? selectedMedia.some((item) => item.mediaType !== "video") ? "media" : "videos"
-        : "images";
-      elements["retry-button"].textContent = busy ? "Uploading…" : `Retry unfinished ${mediaKind}`;
+      const retryLabel = selectedMedia.some((item) => item.mediaType === "video")
+        ? selectedMedia.some((item) => item.mediaType !== "video") ? t("Retry unfinished media") : t("Retry unfinished videos")
+        : t("Retry unfinished images");
+      elements["retry-button"].textContent = busy ? t("Uploading…") : retryLabel;
       elements["retry-button"].disabled = busy || !selectedConnection() || Boolean(job &&
         (job.connectionId !== selectedConnection()?.id || job.serverUrl !== selectedConnection()?.serverUrl));
       elements["cancel-button"].disabled = !busy;
       elements["selection-count"].textContent = mediaLabel(selectedMedia);
       elements["selection-note"].textContent = job
-        ? job.status === "complete" ? "All media uploaded. Choose New upload to send more." : "To retry local media after reopening, choose the original files again."
-        : items.length ? "Ready to upload. Choosing local files replaces this selection." : "Select up to 500 images and videos for one upload.";
+        ? job.status === "complete" ? t("All media uploaded. Choose New upload to send more.") : t("To retry local media after reopening, choose the original files again.")
+        : items.length ? t("Ready to upload. Choosing local files replaces this selection.") : t("Select up to 500 images and videos for one upload.");
       if (busy && job && job.status !== "complete") {
-        elements["selection-note"].textContent = `Uploading ${mediaLabel(job.items)}. Keep this view open.`;
+        elements["selection-note"].textContent = t("Uploading {media}. Keep this view open.", { media: mediaLabel(job.items) });
       }
       elements["progress-empty"].hidden = Boolean(job);
       elements["progress-panel"].dataset.state = job?.status || "ready";
       if (!job) {
-        elements["progress-heading"].textContent = "Ready when you are";
-        elements["progress-summary"].textContent = "No upload started.";
+        elements["progress-heading"].textContent = t("Ready when you are");
+        elements["progress-summary"].textContent = t("No upload started.");
         elements["upload-progress"].max = 1;
         elements["upload-progress"].value = 0;
         if (renderedJobId !== null) elements["results-list"].replaceChildren();
@@ -283,10 +309,10 @@
         return;
       }
       const complete = job.items.filter((item) => item.assetId && (item.albumStatus === "none" || item.albumStatus === "complete")).length;
-      elements["progress-heading"].textContent = job.status === "complete" ? "Upload complete" : busy ? "Uploading…" : "Ready to retry";
+      elements["progress-heading"].textContent = job.status === "complete" ? t("Upload complete") : busy ? t("Uploading…") : t("Ready to retry");
       elements["upload-progress"].max = job.items.length;
       elements["upload-progress"].value = complete;
-      elements["progress-summary"].textContent = `${complete} of ${mediaLabel(job.items)} complete${complete < job.items.length ? ` · ${job.items.length - complete} unfinished` : ""}.`;
+      elements["progress-summary"].textContent = progressLabel(job.items, complete);
       if (renderedJobId !== job.id || renderedRows.size !== job.items.length) {
         renderedRows = new Map();
         const rows = job.items.map((item) => {
@@ -320,22 +346,23 @@
         link.href = `upload.html?job=${encodeURIComponent(saved.id)}`;
         link.addEventListener("click", (event) => preserveTransfer(event, link));
         const title = document.createElement("strong");
-        title.textContent = `${mediaLabel(saved)} to Immich`;
+        title.textContent = t("{media} to Immich", { media: mediaLabel(saved) });
         const date = document.createElement("span");
-        date.textContent = new Date(saved.createdAt).toLocaleString();
+        const createdAt = new Date(saved.createdAt).toLocaleString();
+        date.textContent = createdAt;
         link.append(title, date);
         const status = document.createElement("span");
         status.className = "status-badge";
         status.dataset.tone = { complete: "success", running: "busy", queued: "" }[saved.status] ?? "warning";
-        status.textContent = { complete: "Complete", running: "Uploading", queued: "Ready" }[saved.status] || "Needs attention";
+        status.textContent = { complete: t("Complete"), running: t("Uploading"), queued: t("Ready") }[saved.status] || t("Needs attention");
         const remove = document.createElement("button");
         remove.type = "button";
-        remove.textContent = "Remove record";
-        remove.ariaLabel = `Remove upload record: ${mediaLabel(saved)} to Immich, ${date.textContent}`;
+        remove.textContent = t("Remove record");
+        remove.ariaLabel = t("Remove upload record: {media} to Immich, {date}", { media: mediaLabel(saved), date: createdAt });
         remove.disabled = busy && job?.id === saved.id;
         remove.addEventListener("click", () => act(async () => {
           await locks.request(`upload:${saved.id}`, { ifAvailable: true }, async (lock) => {
-            if (!lock) throw new Error("This upload is active in another tab.");
+            if (!lock) throw new Error(t("This upload is active in another tab."));
             await store.remove(saved.id, account.ownerId);
             if (job?.id === saved.id) { job = null; items = []; files = []; }
           });
@@ -354,7 +381,7 @@
       destinationJobId = job?.id || null;
       const library = document.createElement("option");
       library.value = "";
-      library.textContent = "Library — no album";
+      library.textContent = t("Library — no album");
       elements["album-select"].replaceChildren(library);
       const requestedId = !job && connection?.id === requestedConnectionId ? requestedAlbumId : null;
       const defaultId = job ? job.albumId : requestedId || connection?.defaultAlbumId;
@@ -363,11 +390,11 @@
         saved.value = defaultId;
         saved.textContent = requestedId && requestedAlbumName
           ? requestedAlbumName
-          : "Saved album — load albums to check access";
+          : t("Saved album — load albums to check access");
         elements["album-select"].append(saved);
         elements["album-select"].value = defaultId;
       }
-      elements["connection-note"].textContent = connection?.serverUrl || "Connect Immich in Integrations first.";
+      elements["connection-note"].textContent = connection?.serverUrl || t("Connect Immich in Integrations first.");
       render();
     }
 
@@ -404,7 +431,7 @@
         if (!connections.length) {
           const option = document.createElement("option");
           option.value = "";
-          option.textContent = "No connected servers";
+          option.textContent = t("No connected servers");
           elements["connection-select"].append(option);
         }
         if (connections.some((connection) => connection.id === previous)) elements["connection-select"].value = previous;
@@ -412,7 +439,7 @@
         if (generation !== refreshGeneration) return;
         if (job && !connections.some((connection) => connection.id === job.connectionId && connection.serverUrl === job.serverUrl)) {
           client.cancel();
-          error("This connection was deleted or its server changed. Create a new upload with the reconfigured connection.");
+          error(t("This connection was deleted or its server changed. Create a new upload with the reconfigured connection."));
         }
         await history();
       }
@@ -427,7 +454,7 @@
       actionController = new AbortController();
       error(); render();
       try { await callback(actionController.signal); }
-      catch (failure) { error(failure.message || "The upload could not finish. Retry unfinished steps."); }
+      catch (failure) { error(localize(failure.message) || t("The upload could not finish. Retry unfinished steps.")); }
       finally { busy = false; actionController = null; render(); }
     }
 
@@ -441,7 +468,7 @@
         const requestId = params.get("request");
         const jobId = params.get("job");
         if (requestId) {
-          if (!ID.test(requestId)) throw new Error("Invalid selected-media request.");
+          if (!ID.test(requestId)) throw new Error(t("Invalid selected-media request."));
           const key = `uploadJobRequest:${requestId}`;
           const selected = validateRequest((await browser.storage.session.get(key))[key]);
           if (!current()) return;
@@ -455,12 +482,12 @@
           }
           await browser.storage.session.remove(key);
         } else if (jobId) {
-          if (!ID.test(jobId)) throw new Error("Invalid saved upload.");
+          if (!ID.test(jobId)) throw new Error(t("Invalid saved upload."));
           await locks.request(`upload:${jobId}`, { ifAvailable: true }, async (lock) => {
-            if (!lock) throw new Error("This upload is active in another tab. Use that tab to control it.");
+            if (!lock) throw new Error(t("This upload is active in another tab. Use that tab to control it."));
             const saved = await store.get(jobId, ownerId);
             if (!current()) return;
-            if (!saved) throw new Error("This upload is unavailable for the signed-in account.");
+            if (!saved) throw new Error(t("This upload is unavailable for the signed-in account."));
             const restored = Uploads.recoverJob(saved);
             await store.save(restored);
             if (current()) {
@@ -508,16 +535,16 @@
       const requestedItems = retry ? job.items : structuredClone(items);
       let permission;
       try { permission = permissions(connection, requestedItems, existingPermissionOnly); }
-      catch (_failure) { error("Firefox could not request access to the server and media hosts."); return; }
+      catch (_failure) { error(t("Firefox could not request access to the server and media hosts.")); return; }
       return act(async (actionSignal) => {
         if (!await permission) throw new Error(existingPermissionOnly
-          ? "Media access changed before the upload started. Return to Media and choose Upload selected again."
-          : "Server and source-media access is required. Click Upload or Retry to grant it.");
+          ? t("Media access changed before the upload started. Return to Media and choose Upload selected again.")
+          : t("Server and source-media access is required. Click Upload or Retry to grant it."));
         actionSignal.throwIfAborted();
         const status = await client.status();
         actionSignal.throwIfAborted();
         if (!status.signedIn || status.ownerId !== requestedOwner || account.ownerId !== requestedOwner || epoch !== currentEpoch) {
-          throw new Error("The account changed. Reopen Uploads.");
+          throw new Error(t("The account changed. Reopen Uploads."));
         }
         if (!retry) {
           const created = Uploads.createJob(requestedItems, { ownerId: requestedOwner, connectionId: connection.id,
@@ -527,11 +554,11 @@
           root.history?.replaceState(null, "", `?job=${encodeURIComponent(job.id)}`);
         }
         if (job.connectionId !== connection.id || job.serverUrl !== connection.serverUrl || job.ownerId !== account.ownerId) {
-          throw new Error("The saved connection changed. Create a new upload for this server.");
+          throw new Error(t("The saved connection changed. Create a new upload for this server."));
         }
         const activeJob = job;
         await locks.request(`upload:${activeJob.id}`, { ifAvailable: true }, async (lock) => {
-          if (!lock) throw new Error("This upload is active in another tab. Use that tab to control it.");
+          if (!lock) throw new Error(t("This upload is active in another tab. Use that tab to control it."));
           // Reload inside the lock so two tabs cannot retry a stale asset upload.
           job = Uploads.recoverJob(await store.get(activeJob.id, account.ownerId));
           // A failed checkpoint can leave a confirmed asset only in this tab's memory.
@@ -555,7 +582,7 @@
           if (!retry) await client.defaultAlbum(connection.id, job.albumId);
           const runningJob = job;
           await client.withCredential(connection, async (credential, { signal }) => {
-            if (epoch !== currentEpoch) throw new Error("The account changed. Reopen Uploads.");
+            if (epoch !== currentEpoch) throw new Error(t("The account changed. Reopen Uploads."));
             const combined = AbortSignal.any([signal, actionSignal]);
             combined.throwIfAborted();
             render();
@@ -580,7 +607,7 @@
       if (!connection) return;
       const permission = permissions(connection, []);
       act(async (actionSignal) => {
-        if (!await permission) throw new Error("Grant access to the Immich server to list albums.");
+        if (!await permission) throw new Error(t("Grant access to the Immich server to list albums."));
         actionSignal.throwIfAborted();
         const albums = await client.withCredential(connection, (credential, { signal }) =>
           provider.listAlbums(credential, { signal: AbortSignal.any([signal, actionSignal]) }));
@@ -594,9 +621,9 @@
         }
         if (previous && !albums.some((album) => album.id === previous)) {
           const unavailable = document.createElement("option"); unavailable.value = previous;
-          unavailable.textContent = "Saved album unavailable — choose another album or Library";
+          unavailable.textContent = t("Saved album unavailable — choose another album or Library");
           elements["album-select"].append(unavailable);
-          error("The saved album is no longer writable. Choose an available destination before uploading.");
+          error(t("The saved album is no longer writable. Choose an available destination before uploading."));
         }
         elements["album-select"].value = previous;
       });
@@ -604,7 +631,7 @@
     elements["local-files"].addEventListener("change", () => {
       if (busy) return;
       files = [...elements["local-files"].files];
-      if (files.length > 500) { files = []; error("Choose at most 500 images and videos."); }
+      if (files.length > 500) { files = []; error(t("Choose at most 500 images and videos.")); }
       if (!job) items = files.map((file) => ({ source: "file", filename: file.name, size: file.size,
         lastModified: file.lastModified,
         mediaType: /^video\//i.test(file.type) || /\.(?:m4v|mkv|mov|mp4|ogg|ogv|webm)$/i.test(file.name) ? "video" : "image" }));
@@ -614,12 +641,12 @@
     elements["retry-button"].addEventListener("click", () => begin(true));
     elements["cancel-button"].addEventListener("click", () => { actionController?.abort(); client.cancel(); });
     root.addEventListener?.("pagehide", () => { epoch += 1; client.dispose(); files = []; items = []; }, { once: true });
-    root.addEventListener?.("focus", () => { if (!busy) refresh().catch(() => error("Could not refresh your account. Reopen this page.")); });
+    root.addEventListener?.("focus", () => { if (!busy) refresh().catch(() => error(t("Could not refresh your account. Reopen this page."))); });
     browser.storage.onChanged.addListener((changes, area) => {
-      if (area === "local" && changes["cloudSync:v1"]) refresh().catch(() => { client.cancel(); error("Account access changed. Reopen this page."); });
+      if (area === "local" && changes["cloudSync:v1"]) refresh().catch(() => { client.cancel(); error(t("Account access changed. Reopen this page.")); });
     });
     browser.runtime.onMessage.addListener((message, sender) => {
-      if (message?.type === "INTEGRATIONS_CHANGED" && sender?.id === browser.runtime.id) refresh().catch(() => { client.cancel(); error("The saved connection changed. Reopen this page."); });
+      if (message?.type === "INTEGRATIONS_CHANGED" && sender?.id === browser.runtime.id) refresh().catch(() => { client.cancel(); error(t("The saved connection changed. Reopen this page.")); });
     });
     for (const link of document.querySelectorAll("a")) link.addEventListener("click", (event) => preserveTransfer(event, link), true);
 
@@ -638,7 +665,7 @@
   if (root.document && root.browser) root.document.addEventListener("DOMContentLoaded", () => {
     initialize().catch((failure) => {
       const banner = root.document.getElementById("error-banner");
-      banner.hidden = false; banner.textContent = failure.message || "Uploads could not open.";
+      banner.hidden = false; banner.textContent = localize(failure.message) || t("Uploads could not open.");
     });
   }, { once: true });
 })(globalThis);

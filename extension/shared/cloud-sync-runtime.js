@@ -160,6 +160,16 @@
       }
     }
 
+    // Reads only the keys a snapshot uses. get(null) would also read the
+    // saved galleries, download queue and history, which can be megabytes.
+    async function readSyncedStorage() {
+      const area = browser.storage.local;
+      if (typeof area.getKeys !== "function") {
+        return area.get(null);
+      }
+      return area.get(Model.storageKeys(await area.getKeys()));
+    }
+
     async function recover() {
       if (!needsRecovery) return;
       const state = await load();
@@ -169,7 +179,7 @@
       }
       const target = Model.normalizeSnapshot(state.journal.target);
       const remote = Model.normalizeSnapshot(state.journal.remote);
-      const stored = await browser.storage.local.get(null);
+      const stored = await readSyncedStorage();
       const current = Model.toStorage(Model.snapshot(stored));
       const values = Model.toStorage(target);
       const remove = Object.keys(current).filter((key) => !Object.hasOwn(values, key));
@@ -229,7 +239,7 @@
           await local(async () => save({ ...await load(), lastSync: Date.now(), error: "" }));
           return;
         }
-        if (!initial) initial = await local(async () => Model.snapshot(await browser.storage.local.get(null)));
+        if (!initial) initial = await local(async () => Model.snapshot(await readSyncedStorage()));
         if (rows[0] && rows[0].revision !== state.revision) {
           rows = await api(state, `${table}&select=revision,payload&limit=1`);
           if (!Array.isArray(rows) || rows.length > 1) throw new Error("Invalid cloud sync record.");
@@ -256,7 +266,7 @@
           }
         }
         await local(async () => {
-          const latest = Model.snapshot(await browser.storage.local.get(null));
+          const latest = Model.snapshot(await readSyncedStorage());
           // Retain edits made while the request was in flight. A durable journal
           // finishes interrupted multi-key writes before the next local mutation.
           const target = Model.merge(initial, latest, merged);
@@ -509,7 +519,7 @@
       return enqueue(async () => {
         try {
           if (message.action !== "signout") await local(() => undefined);
-          let state = await load();
+          const state = await load();
           if (message.action === "signin") {
             await signin(message.consent);
           } else if (message.action === "sync") {

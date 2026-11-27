@@ -3,7 +3,6 @@
 
   const YOUTUBE_HOST_PATTERN = /(?:^|\.)(?:youtube\.com|youtube-nocookie\.com)$/i;
   const SHORT_HOST_PATTERN = /(?:^|\.)youtu\.be$/i;
-  const VIDEO_ID_PATTERN = /^[A-Za-z0-9_-]{11}$/;
 
   function isYouTubeUrl(rawUrl) {
     try {

@@ -497,7 +497,7 @@ function urls(result) {
       return { nextNode() { walkerReads += 1; return walker.nextNode(); } };
     };
     globalThis.getComputedStyle = () => { styleReads += 1; return {}; };
-    const result = collectImagesFromPage({ maxImages: 5000, maxElements: 20 });
+    const result = collectImagesFromPage({ includeBackgrounds: true, maxImages: 5000, maxElements: 20 });
     assert.deepEqual(result.images.map((item) => item.url), [
       "https://gallery.test/first.jpg",
       "https://gallery.test/tail.jpg",
@@ -515,6 +515,29 @@ function urls(result) {
   ), { maxElements: 3 });
   assert.equal(limited.images.length, 3, "the direct-media pass must also have a finite budget");
   assert(limited.warnings.some((warning) => /first 3 direct media elements/.test(warning)));
+}
+
+// CSS backgrounds are mostly decoration: a scan reads computed styles and
+// collects them only when the caller asks for backgrounds.
+{
+  const banner = element("div", {}, { clientWidth: 1200, clientHeight: 400 });
+  withFakePage([banner, element("img", { src: "/photo.jpg" })], () => {
+    let styleReads = 0;
+    globalThis.getComputedStyle = () => {
+      styleReads += 1;
+      return { backgroundImage: 'url("/banner.jpg")' };
+    };
+    assert.deepEqual(urls(collectImagesFromPage()), ["https://gallery.test/photo.jpg"],
+      "backgrounds are off unless requested");
+    assert.equal(styleReads, 0, "a default scan must not read computed styles");
+    const withBackgrounds = collectImagesFromPage({ includeBackgrounds: true });
+    assert.deepEqual(urls(withBackgrounds).sort(), [
+      "https://gallery.test/banner.jpg",
+      "https://gallery.test/photo.jpg"
+    ]);
+    assert.ok(styleReads > 0);
+    assert.deepEqual(withBackgrounds.images.find((item) => item.url.endsWith("/banner.jpg")).kinds, ["CSS image"]);
+  });
 }
 
 // A completed tree walk already includes every direct media element, including

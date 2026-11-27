@@ -20,7 +20,7 @@ const archiveCss = fs.readFileSync(
   "utf8"
 );
 
-const browserContext = { TextEncoder };
+const browserContext = { TextEncoder, AnyDownloadI18n: require("../extension/shared/i18n.js") };
 vm.createContext(browserContext);
 vm.runInContext(archivePageSource, browserContext);
 assert.equal(
@@ -825,6 +825,71 @@ async function exerciseErrorReportNameIsReserved() {
     "Archive complete with skipped images");
 }
 
+// The Ukrainian text comes from the shipped dictionary.
+function ukrainianDictionary() {
+  for (const candidate of ["../extension/locales/uk.js"]) {
+    try { return require(candidate); } catch (_error) { /* Try the next source. */ }
+  }
+  return null;
+}
+
+async function exerciseUkrainianPage() {
+  const dictionary = ukrainianDictionary();
+  if (!dictionary) {
+    return;
+  }
+  const I18n = require("../extension/shared/i18n.js");
+  const context = vm.createContext({
+    AnyDownloadI18n: I18n.create({ language: "uk", locales: { uk: dictionary } }),
+    ImageDownloaderCore: require("../extension/shared/core.js"),
+    // The shared ZIP writer reports its errors in English.
+    ImageDownloaderArchive: { createStoredZip() { throw new Error("Duplicate ZIP entry name: photo.png"); } },
+    AbortController, Blob, TextEncoder, URL, URLSearchParams, atob, clearTimeout, setTimeout
+  });
+  vm.runInContext(archivePageSource, context);
+  const UkrainianPage = context.ImageDownloaderArchivePage;
+  assert.equal(UkrainianPage.formatBytes(0), "0 Б");
+  assert.match(UkrainianPage.formatBytes(64 * 1024 * 1024), /^64\s*МіБ$/);
+  assert.match(
+    new TextDecoder().decode(UkrainianPage.archiveErrorReport([{ index: 0, filename: "a.png", url: "", error: "" }])),
+    /^AnyDownload не зміг додати до архіву такі зображення:\n\nЗображення 1 \(a\.png\): Невідома помилка\n/
+  );
+  assert.throws(
+    () => UkrainianPage.validateArchiveRequest(null, Date.now()),
+    /Цей запит на архів відсутній або його вже використано\./
+  );
+
+  for (const [count, summary] of [
+    [1, "1 вибране зображення → Завантаження/uk-gallery"],
+    [2, "2 вибрані зображення → Завантаження/uk-gallery"],
+    [5, "5 вибраних зображень → Завантаження/uk-gallery"]
+  ]) {
+    const documentObject = new FakeDocument(ARCHIVE_ELEMENT_IDS);
+    const request = {
+      createdAt: Date.now(), folder: "uk-gallery", incognito: false,
+      items: Array.from({ length: count }, () => ({ url: "data:image/png;base64,AA==" }))
+    };
+    await UkrainianPage.initializeArchivePage({
+      browser: {
+        storage: { session: { async get(key) { return { [key]: request }; }, async remove() {} } },
+        downloads: { onChanged: { addListener() {}, removeListener() {} } }
+      },
+      document: documentObject,
+      location: { search: `?job=ukrainian-job-${count}` },
+      window: { addEventListener() {} }
+    });
+    const text = (id) => documentObject.getElementById(id).textContent;
+    assert.equal(text("job-summary"), summary);
+    assert.equal(text("destination-label"), "Завантаження/uk-gallery");
+    assert.equal(text("byte-count"), `${count} Б`);
+    assert.equal(text("status-heading"), "Архівування зупинено");
+    assert.equal(text("current-item"), "Зупинено");
+    assert.equal(text("fatal-message"), "Повторюване ім’я запису ZIP: photo.png",
+      "An error from the shared ZIP writer is translated where it is shown");
+    assert.equal(documentObject.getElementById("fatal-panel").hidden, false);
+  }
+}
+
 Promise.resolve()
   .then(exerciseCancellationFallback)
   .then(exercisePausedDownloadKeepsWaiting)
@@ -833,6 +898,7 @@ Promise.resolve()
   .then(exerciseCancellationCopyTracksSavedParts)
   .then(exerciseFiveHundredItemPage)
   .then(exerciseFailedImageRetry)
+  .then(exerciseUkrainianPage)
   .then(() => {
     console.log("All Archive Progress page checks passed.");
   })

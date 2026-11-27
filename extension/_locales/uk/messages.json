@@ -1,0 +1,18 @@
+{
+  "extensionName": {
+    "message": "AnyDownload — завантажувач медіа",
+    "description": "Name of the extension, shown in the add-ons manager."
+  },
+  "extensionDescription": {
+    "message": "Завантажуйте й відстежуйте медіа зі сторінок, колекції Instagram і прості відео YouTube з надійними чергами завантажень.",
+    "description": "Short description of the extension."
+  },
+  "actionTitle": {
+    "message": "Завантажити медіа зі сторінки",
+    "description": "Tooltip of the toolbar button."
+  },
+  "sidebarTitle": {
+    "message": "Медіа AnyDownload",
+    "description": "Title of the Firefox Sidebar panel."
+  }
+}
