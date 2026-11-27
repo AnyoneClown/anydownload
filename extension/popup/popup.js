@@ -1,6 +1,14 @@
 (function exposeDimensionProbeScheduler(globalScope) {
   "use strict";
 
+  // Interface text goes through t() and tn(). Text another context produced in
+  // English (collector warnings, background replies, validation errors) is
+  // translated with localize() where it is shown. Functions injected into a
+  // page (collectLiveGalleryFingerprint, readCollectorProgress) use neither.
+  const { t, tn, localize } = typeof module === "object" && module && module.exports
+    ? require("../shared/i18n.js")
+    : globalScope.AnyDownloadI18n;
+
   // kind "video" reads a video's metadata (duration and frame size) through a
   // detached <video preload="metadata"> and drops its connection afterwards.
   function createDimensionProbeScheduler(options) {
@@ -750,15 +758,25 @@
       ? result.errors[0].error
       : "";
     if (failed > 0) {
-      const problem = firstError ? ` First problem: ${firstError}` : "";
+      const counts = {
+        queued: queued.toLocaleString(),
+        total: total.toLocaleString(),
+        failed: failed.toLocaleString()
+      };
       return {
         type: "error",
-        message: `Added ${queued.toLocaleString()} of ${total.toLocaleString()} downloads to the queue. ${failed.toLocaleString()} could not be queued.${problem}`
+        message: firstError
+          ? t("Added {queued} of {total} downloads to the queue. {failed} could not be queued. First problem: {problem}",
+            { ...counts, problem: localize(firstError) })
+          : t("Added {queued} of {total} downloads to the queue. {failed} could not be queued.", counts)
       };
     }
     return {
       type: "success",
-      message: `Added ${queued.toLocaleString()} download${queued === 1 ? "" : "s"} to the queue. Open Downloads to monitor progress.`
+      message: tn(queued,
+        "Added {count} download to the queue. Open Downloads to monitor progress.",
+        "Added {count} downloads to the queue. Open Downloads to monitor progress.",
+        { count: queued.toLocaleString() })
     };
   }
 
@@ -815,6 +833,7 @@
   const Filters = globalThis.ImageDownloaderFilters;
   const Templates = globalThis.ImageDownloaderTemplates;
   const Gallery = globalThis.AnyDownloadGallery;
+  const Variants = globalThis.AnyDownloadVariants;
   const Tracker = globalThis.AnyDownloadTracker;
   const Immich = globalThis.ImageDownloaderImmich;
   const Integrations = globalThis.AnyDownloadIntegrations;
@@ -856,6 +875,16 @@
   const editTrackerId = new URL(launchUrl).searchParams.get("editTrackerId");
   const createTrackerMode = new URL(launchUrl).searchParams.get("createTracker") === "1";
   const responsiveSurface = managerTabMode || sidebarMode || Boolean(editTrackerId) || createTrackerMode;
+  // Without saved filters the manager hides likely icons and logos. Tracker
+  // setup keeps the shared defaults: a tracker stores the filters it is given.
+  const DEFAULT_MANAGER_FILTERS = editTrackerId || createTrackerMode
+    ? Filters.DEFAULT_FILTERS
+    : Object.freeze({ ...Filters.DEFAULT_FILTERS, photosOnly: true });
+  // Background checks apply Photos only to every match, so a tracker with it skips videos too.
+  const TRACKER_PHOTOS_ONLY_HELP = t("Tracks photos only: videos and images that look like icons, logos, avatars, or tracking pixels are skipped.");
+  const LOAD_ENTIRE_PAGE_TITLE = t("Scroll the page to its end, click its Load more buttons, and follow Next links to collect everything. You can stop at any time.");
+  // A YouTube address that plays one video; scanPage gives it to the YouTube collector.
+  const YOUTUBE_VIDEO_URL = /(?:[?&]v=[A-Za-z0-9_-]{11}(?:[&#]|$)|\/(?:embed|live|shorts|v)\/[A-Za-z0-9_-]{11}(?:[/?#]|$)|youtu\.be\/[A-Za-z0-9_-]{11}(?:[/?#]|$))/i;
 
   if (sidebarMode) {
     document.documentElement.classList.add("sidebar-panel");
@@ -935,7 +964,7 @@
     sidebarHasBroadAccess: false,
     sidebarPermissionNeeded: false,
     sidebarWindowId: null,
-    smartFilters: Filters.normalizeFilters(),
+    smartFilters: Filters.normalizeFilters(DEFAULT_MANAGER_FILTERS),
     sourceWindowId: null,
     sourceTabId: launchSourceTabId,
     tracker: null,
@@ -1011,6 +1040,15 @@
   let mediaActionTarget = null;
   let mediaActionsOpener = null;
   let activeFilterChipSignature = "";
+  let activeFilterChipKeys = "";
+  // Images that only Photos only keeps out of the current view.
+  let photosOnlyHiddenCount = 0;
+  let relaxedFiltersSource = null;
+  let relaxedFilters = null;
+  // Media the user selected by hand; an automatic selection is dropped when
+  // the file turns out to be an icon, a hand-made one is not.
+  const handSelectedUrls = new Set();
+  const MAX_HAND_SELECTED_URLS = 5000;
 
   function markFilenamePreviewsDirty() {
     filenamePreviewsDirty = true;
@@ -1081,6 +1119,7 @@
       "clear-ignored-button",
       "clear-gallery-button",
       "refresh-media-button",
+      "load-entire-page-button",
       "stop-gallery-button",
       "gallery-status",
       "download-button",
@@ -1111,6 +1150,7 @@
       "notice-dismiss-button",
       "page-label",
       "photos-only-input",
+      "photos-only-help",
       "queue-badge",
       "reset-filters-button",
       "select-all-button",
@@ -1158,20 +1198,30 @@
   }
 
   // Success toasts clear themselves; errors and guidance stay until replaced.
+  // A message another context wrote in English (a background reply, a caught
+  // error, a validation result) is translated here; translated text passes
+  // through unchanged. Returns the text shown.
   function setNotice(message, type) {
     if (noticeTimer !== null) {
       clearTimeout(noticeTimer);
       noticeTimer = null;
     }
-    elements["notice-text"].textContent = message || "";
+    const text = localize(message || "");
+    elements["notice-text"].textContent = text;
     elements.notice.className = `notice${type ? ` ${type}` : ""}`;
     elements.notice.hidden = !message;
     if (message && type === "success") {
       noticeTimer = setTimeout(() => {
         noticeTimer = null;
-        if (elements["notice-text"].textContent === message) elements.notice.hidden = true;
+        if (elements["notice-text"].textContent === text) elements.notice.hidden = true;
       }, SUCCESS_NOTICE_MS);
     }
+    return text;
+  }
+
+  // The text of a caught error or a failed reply, translated for display.
+  function errorText(error) {
+    return localize(String(error && error.message || error));
   }
 
   // Every notice can be closed by hand; the next message shows it again.
@@ -1197,7 +1247,7 @@
   function formatTrackerTime(value) {
     const time = Number(value);
     if (!Number.isFinite(time) || time <= 0) {
-      return "not checked yet";
+      return t("not checked yet");
     }
     return new Intl.DateTimeFormat(undefined, {
       month: "short",
@@ -1293,10 +1343,10 @@
     elements["tracking-dashboard-button"].disabled = state.incognito;
     elements["tracker-page-input"].disabled = state.trackerBusy || state.incognito;
     elements["tracker-button"].classList.toggle("active", Boolean(tracker));
-    elements["tracker-button"].textContent = tracker ? "Tracking" : "Track page";
+    elements["tracker-button"].textContent = tracker ? t("Tracking") : t("Track page");
     elements["tracker-button"].title = state.incognito
-      ? "Background trackers are unavailable in private windows"
-      : "Check this URL regularly and notify, review, or download newly discovered matches";
+      ? t("Background trackers are unavailable in private windows")
+      : t("Check this URL regularly and notify, review, or download newly discovered matches");
     for (const id of [
       "tracker-save-button",
       "tracker-run-button",
@@ -1320,13 +1370,13 @@
     }
 
     elements["tracker-state-label"].textContent = tracker
-      ? tracker.enabled ? "Active" : "Paused"
-      : state.incognito ? "Unavailable in private windows" : "Not active";
-    elements["tracker-save-button"].textContent = tracker ? "Update tracker" : "Start tracking";
+      ? tracker.enabled ? t("Active") : t("Paused")
+      : state.incognito ? t("Unavailable in private windows") : t("Not active");
+    elements["tracker-save-button"].textContent = tracker ? t("Update tracker") : t("Start tracking");
     elements["tracker-run-button"].hidden = !tracker;
     elements["tracker-pause-button"].hidden = !tracker;
     elements["tracker-delete-button"].hidden = !tracker;
-    elements["tracker-pause-button"].textContent = tracker && tracker.enabled ? "Pause" : "Resume";
+    elements["tracker-pause-button"].textContent = tracker && tracker.enabled ? t("Pause") : t("Resume");
     updateTrackerActionFields();
 
     if (tracker) {
@@ -1338,34 +1388,45 @@
       elements["tracker-download-initial-input"].disabled = state.trackerBusy || !available || Boolean(tracker.initialized);
       elements["tracker-status"].classList.toggle("error", Boolean(tracker.lastError));
       if (tracker.lastError) {
-        const reliability = tracker.autoPausedReason
-          ? " · Automatically paused"
+        const error = localize(tracker.lastError);
+        elements["tracker-status"].textContent = tracker.autoPausedReason
+          ? t("Last check reported an issue: {error} · Automatically paused", { error })
           : tracker.backoffUntil > Date.now()
-            ? ` · Retry after ${formatTrackerTime(tracker.backoffUntil)}`
-            : "";
-        elements["tracker-status"].textContent = `Last check reported an issue: ${tracker.lastError}${reliability}`;
+            ? t("Last check reported an issue: {error} · Retry after {time}",
+              { error, time: formatTrackerTime(tracker.backoffUntil) })
+            : t("Last check reported an issue: {error}", { error });
       } else if (tracker.lastSuccessAt) {
+        const number = (value) => Number(value || 0).toLocaleString();
         const actionResult = tracker.action === "review"
-          ? `${Number(tracker.lastReviewed || 0).toLocaleString()} added to review · ${Number(tracker.pendingReviewCount || 0).toLocaleString()} pending`
+          ? t("{reviewed} added to review · {pending} pending",
+            { reviewed: number(tracker.lastReviewed), pending: number(tracker.pendingReviewCount) })
           : tracker.action === "notify"
-            ? `${Number(tracker.lastDiscovered || 0).toLocaleString()} notified · nothing queued`
-            : `${Number(tracker.lastQueued || 0).toLocaleString()} queued`;
-        elements["tracker-status"].textContent =
-          `Checked ${formatTrackerTime(tracker.lastSuccessAt)} · ${Number(tracker.lastPagesChecked || 1).toLocaleString()} page${tracker.lastPagesChecked === 1 ? "" : "s"} · ${Number(tracker.lastFound || 0).toLocaleString()} matched · ${actionResult}.`;
+            ? t("{count} notified · nothing queued", { count: number(tracker.lastDiscovered) })
+            : t("{count} queued", { count: number(tracker.lastQueued) });
+        const pagesChecked = Number(tracker.lastPagesChecked || 1);
+        elements["tracker-status"].textContent = t("Checked {time} · {pages} · {matched} matched · {result}.", {
+          time: formatTrackerTime(tracker.lastSuccessAt),
+          pages: tn(pagesChecked, "{count} page", "{count} pages", { count: pagesChecked.toLocaleString() }),
+          matched: number(tracker.lastFound),
+          result: actionResult
+        });
       } else {
-        elements["tracker-status"].textContent = "Waiting for the first check.";
+        elements["tracker-status"].textContent = t("Waiting for the first check.");
       }
     } else {
       elements["tracker-download-initial-input"].disabled = state.trackerBusy || !available;
       elements["tracker-status"].classList.remove("error");
       elements["tracker-status"].textContent = state.incognito
-        ? "Open this page in a regular window to create a background tracker."
-        : "Start tracking to create a baseline. Current matches are skipped unless you opt in above.";
+        ? t("Open this page in a regular window to create a background tracker.")
+        // The manager shows videos next to Photos only; a tracker does not.
+        : state.smartFilters.photosOnly && state.smartFilters.mediaType === "any" && !editTrackerId && !createTrackerMode
+          ? t("Start tracking to create a baseline. Current matches are skipped unless you opt in above. Photos only is on, so this tracker will skip videos.")
+          : t("Start tracking to create a baseline. Current matches are skipped unless you opt in above.");
     }
     if (createTrackerMode) {
       elements["tracker-save-button"].disabled = state.trackerBusy || !available || trackerCreatorLookup || state.trackerPageUrl !== state.pageUrl;
       elements["tracker-page-field"].setAttribute("aria-busy", String(trackerCreatorLookup));
-      if (trackerCreatorLookup) elements["tracker-status"].textContent = "Checking for an existing tracker…";
+      if (trackerCreatorLookup) elements["tracker-status"].textContent = t("Checking for an existing tracker…");
     }
   }
 
@@ -1391,7 +1452,7 @@
       return;
     }
     if (!response || !response.ok) {
-      throw new Error(response && response.error || "Firefox could not read the tracker state.");
+      throw new Error(response && response.error || t("Firefox could not read the tracker state."));
     }
     const nextTracker = response.tracker || null;
     const changedTarget = state.trackerPageUrl !== requestedUrl || state.tracker?.id !== nextTracker?.id;
@@ -1405,7 +1466,7 @@
       applySmartFiltersToControls(state.tracker.filters);
       updateFilenameTemplateUi();
       updateSmartFilterButton();
-      elements["action-detail"].textContent = `Downloads/${state.tracker.folder}`;
+      elements["action-detail"].textContent = t("Downloads/{folder}", { folder: state.tracker.folder });
     }
     if (!createTrackerMode || state.tracker && changedTarget) populateTrackerControls(state.tracker);
     updateTrackerUi();
@@ -1413,25 +1474,40 @@
 
   function trackerOutcomeNotice(tracker, saved) {
     if (!tracker) {
-      return saved ? "Tracker saved." : "Tracker is up to date.";
+      return saved ? t("Tracker saved.") : t("Tracker is up to date.");
     }
     if (tracker.action === "review" && Number(tracker.lastReviewed)) {
-      return `${saved ? "Tracker saved and added" : "Added"} ${Number(tracker.lastReviewed).toLocaleString()} new match${tracker.lastReviewed === 1 ? "" : "es"} to review.`;
+      const reviewed = Number(tracker.lastReviewed);
+      const count = reviewed.toLocaleString();
+      return saved
+        ? tn(reviewed, "Tracker saved and added {count} new match to review.",
+          "Tracker saved and added {count} new matches to review.", { count })
+        : tn(reviewed, "Added {count} new match to review.", "Added {count} new matches to review.", { count });
     }
     if (tracker.action === "notify" && Number(tracker.lastDiscovered)) {
-      return `${saved ? "Tracker saved and found" : "Found"} ${Number(tracker.lastDiscovered).toLocaleString()} new match${tracker.lastDiscovered === 1 ? "" : "es"}; nothing was downloaded.`;
+      const discovered = Number(tracker.lastDiscovered);
+      const count = discovered.toLocaleString();
+      return saved
+        ? tn(discovered, "Tracker saved and found {count} new match; nothing was downloaded.",
+          "Tracker saved and found {count} new matches; nothing was downloaded.", { count })
+        : tn(discovered, "Found {count} new match; nothing was downloaded.",
+          "Found {count} new matches; nothing was downloaded.", { count });
     }
     if (Number(tracker.lastQueued)) {
-      return `${saved ? "Tracker saved and queued" : "Queued"} ${Number(tracker.lastQueued).toLocaleString()} new match${tracker.lastQueued === 1 ? "" : "es"}.`;
+      const queued = Number(tracker.lastQueued);
+      const count = queued.toLocaleString();
+      return saved
+        ? tn(queued, "Tracker saved and queued {count} new match.", "Tracker saved and queued {count} new matches.", { count })
+        : tn(queued, "Queued {count} new match.", "Queued {count} new matches.", { count });
     }
     if (saved) {
       return tracker.action === "review"
-        ? "Tracker saved. New matches will wait in Tracking for review."
+        ? t("Tracker saved. New matches will wait in Tracking for review.")
         : tracker.action === "notify"
-          ? "Tracker saved. New matches will trigger a notification without downloading."
-          : "Tracker saved. New matches will be added to the download queue in the background.";
+          ? t("Tracker saved. New matches will trigger a notification without downloading.")
+          : t("Tracker saved. New matches will be added to the download queue in the background.");
     }
-    return "Tracker is up to date; no new matches required action.";
+    return t("Tracker is up to date; no new matches required action.");
   }
 
   async function saveTracker() {
@@ -1445,7 +1521,7 @@
     const template = requireValidFilenameTemplate();
     if (!pattern || !folder.ok || !template) {
       if (!pattern) {
-        setNotice("This page cannot be tracked in the background.", "error");
+        setNotice(t("This page cannot be tracked in the background."), "error");
       } else if (!folder.ok) {
         elements["download-settings-panel"].showPopover();
         elements["folder-input"].focus();
@@ -1459,13 +1535,13 @@
       try {
         document.querySelector(nextSelector);
       } catch (_error) {
-        setNotice("The custom Next-link selector is not valid CSS.", "error");
+        setNotice(t("The custom Next-link selector is not valid CSS."), "error");
         elements["tracker-next-selector-input"].focus();
         return;
       }
     }
     if (paginationMode === "url-template" && !paginationTemplate.includes("{page}")) {
-      setNotice("The pagination URL template must contain {page}.", "error");
+      setNotice(t("The pagination URL template must contain {page}."), "error");
       elements["tracker-url-template-input"].focus();
       return;
     }
@@ -1477,13 +1553,13 @@
           throw new Error("different origin");
         }
       } catch (_error) {
-        setNotice("The pagination URL template must be a valid URL on the same website.", "error");
+        setNotice(t("The pagination URL template must be a valid URL on the same website."), "error");
         elements["tracker-url-template-input"].focus();
         return;
       }
     }
     if (!browser.permissions || typeof browser.permissions.request !== "function") {
-      setNotice("This Firefox build cannot grant the site access needed by background trackers.", "error");
+      setNotice(t("This Firefox build cannot grant the site access needed by background trackers."), "error");
       return;
     }
 
@@ -1491,21 +1567,21 @@
     try {
       permissionPromise = browser.permissions.request({ origins: [pattern] });
     } catch (error) {
-      setNotice(`Firefox could not request access to this site. (${error.message || error})`, "error");
+      setNotice(t("Firefox could not request access to this site. ({error})", { error: errorText(error) }), "error");
       return;
     }
 
-    setTrackerBusy(true, state.tracker ? "Updating tracker…" : "Creating the first baseline…");
+    setTrackerBusy(true, state.tracker ? t("Updating tracker…") : t("Creating the first baseline…"));
     try {
       if (!await permissionPromise) {
-        throw new Error("Site access was not granted, so the tracker was not created.");
+        throw new Error(t("Site access was not granted, so the tracker was not created."));
       }
       if (state.incognito || state.pageUrl !== requestedPageUrl) {
-        throw new Error("The page changed while permission was requested. Review the page and start tracking again.");
+        throw new Error(t("The page changed while permission was requested. Review the page and start tracking again."));
       }
-      const filters = smartFiltersFromControls();
+      const filters = trackerFiltersFromControls();
       const includeText = elements["tracker-include-text-input"].value.trim();
-      state.smartFilters = filters;
+      state.smartFilters = smartFiltersFromControls();
       const response = await browser.runtime.sendMessage({
         type: "UPSERT_TRACKER",
         incognito: state.incognito,
@@ -1540,10 +1616,10 @@
         }
       });
       if (!response || !response.ok) {
-        throw new Error(response && response.error || "Firefox could not save the tracker.");
+        throw new Error(response && response.error || t("Firefox could not save the tracker."));
       }
       if (state.incognito || state.pageUrl !== requestedPageUrl) {
-        setNotice("Tracker saved for the previous page. Open Trackers to manage it.", "success");
+        setNotice(t("Tracker saved for the previous page. Open Trackers to manage it."), "success");
         return;
       }
       state.tracker = response.tracker || null;
@@ -1553,13 +1629,13 @@
       await persistSettings({
         destinationFolder: folder.value,
         filenameTemplate: template.value,
-        smartFilters: filters
+        smartFilters: state.smartFilters
       });
       setNotice(
         state.tracker && state.tracker.lastError
-          ? `Tracker saved, but its first check needs attention. (${state.tracker.lastError})`
+          ? t("Tracker saved, but its first check needs attention. ({error})", { error: localize(state.tracker.lastError) })
           : state.tracker && !state.tracker.enabled
-            ? "Tracker updated and remains paused."
+            ? t("Tracker updated and remains paused.")
           : trackerOutcomeNotice(state.tracker, true),
         state.tracker && state.tracker.lastError ? "error" : "success"
       );
@@ -1575,20 +1651,20 @@
     if (!state.tracker || state.trackerBusy) {
       return;
     }
-    setTrackerBusy(true, "Checking the tracked page…");
+    setTrackerBusy(true, t("Checking the tracked page…"));
     try {
       const response = await browser.runtime.sendMessage({
         type: "RUN_TRACKER",
         id: state.tracker.id
       });
       if (!response || !response.ok) {
-        throw new Error(response && response.error || "The tracker check failed.");
+        throw new Error(response && response.error || t("The tracker check failed."));
       }
       state.tracker = response.tracker;
       populateTrackerControls(state.tracker);
       setNotice(
         state.tracker.lastError
-          ? `Tracker check needs attention. (${state.tracker.lastError})`
+          ? t("Tracker check needs attention. ({error})", { error: localize(state.tracker.lastError) })
           : trackerOutcomeNotice(state.tracker, false),
         state.tracker.lastError ? "error" : "success"
       );
@@ -1605,7 +1681,7 @@
       return;
     }
     const enabled = !state.tracker.enabled;
-    setTrackerBusy(true, enabled ? "Resuming tracker…" : "Pausing tracker…");
+    setTrackerBusy(true, enabled ? t("Resuming tracker…") : t("Pausing tracker…"));
     try {
       const response = await browser.runtime.sendMessage({
         type: "SET_TRACKER_ENABLED",
@@ -1613,11 +1689,11 @@
         enabled
       });
       if (!response || !response.ok) {
-        throw new Error(response && response.error || "Firefox could not update the tracker.");
+        throw new Error(response && response.error || t("Firefox could not update the tracker."));
       }
       state.tracker = response.tracker;
       populateTrackerControls(state.tracker);
-      setNotice(enabled ? "Tracker resumed." : "Tracker paused.", "success");
+      setNotice(enabled ? t("Tracker resumed.") : t("Tracker paused."), "success");
     } catch (error) {
       setNotice(error && error.message ? error.message : String(error), "error");
     } finally {
@@ -1627,22 +1703,22 @@
   }
 
   async function deleteTracker() {
-    if (!state.tracker || state.trackerBusy || !window.confirm("Remove this background tracker? Its pending review items will be removed; download history will be kept.")) {
+    if (!state.tracker || state.trackerBusy || !window.confirm(t("Remove this background tracker? Its pending review items will be removed; download history will be kept."))) {
       return;
     }
-    setTrackerBusy(true, "Removing tracker…");
+    setTrackerBusy(true, t("Removing tracker…"));
     try {
       const response = await browser.runtime.sendMessage({
         type: "DELETE_TRACKER",
         id: state.tracker.id
       });
       if (!response || !response.ok) {
-        throw new Error(response && response.error || "Firefox could not remove the tracker.");
+        throw new Error(response && response.error || t("Firefox could not remove the tracker."));
       }
       state.tracker = null;
       state.trackerPageUrl = state.pageUrl;
       populateTrackerControls(null);
-      setNotice("Tracker removed.", "success");
+      setNotice(t("Tracker removed."), "success");
     } catch (error) {
       setNotice(error && error.message ? error.message : String(error), "error");
     } finally {
@@ -1775,14 +1851,14 @@
         filenameMetadata(sample, 0, date)
       );
     elements["filename-template-preview"].textContent = preview.ok
-      ? `Example: ${preview.value}`
-      : "Template needs attention";
-    elements["filename-template-preview"].title = preview.ok ? preview.value : preview.error;
+      ? t("Example: {filename}", { filename: preview.value })
+      : t("Template needs attention");
+    elements["filename-template-preview"].title = preview.ok ? preview.value : localize(preview.error);
     elements["filename-template-input"].setAttribute("aria-invalid", String(!result.ok));
     elements["filename-template-help"].classList.toggle("error", !result.ok);
     elements["filename-template-help"].textContent = result.ok
-      ? "Tokens: {filename}, {name}, {ext}, {index}, {hostname}, {page-title}, {width}, {height}, {date}. The zero-padded {index} follows selected page order."
-      : result.error;
+      ? t("Tokens: {filename}, {name}, {ext}, {index}, {hostname}, {page-title}, {width}, {height}, {date}. The zero-padded {index} follows selected page order.")
+      : localize(result.error);
     state.filenameTemplate = result.ok ? result.value : elements["filename-template-input"].value;
     return result;
   }
@@ -1831,14 +1907,16 @@
     setText(record.label, filename);
     setTitle(record.container, image.alt || filename);
     if (record.number) setText(record.number, selectionNumberText(image));
+    const named = { filename };
     setLabel(record.checkbox, downloadStatusFor(image) === "downloaded"
-      ? `Select ${filename} to download it again`
-      : `Select ${filename}`);
-    setLabel(record.previewButton, `Preview ${filename}`);
+      ? t("Select {filename} to download it again", named)
+      : t("Select {filename}", named));
+    setLabel(record.previewButton, t("Preview {filename}", named));
     updateRenderedCardActions(record);
     if (record.moreButton) {
-      setTitle(record.moreButton, `Actions for ${filename}`);
-      setLabel(record.moreButton, `Actions for ${filename}`);
+      const actions = t("Actions for {filename}", named);
+      setTitle(record.moreButton, actions);
+      setLabel(record.moreButton, actions);
     }
   }
 
@@ -1849,12 +1927,12 @@
   }
 
   const workspaces = {
-    media: ["media-button", "Media collection"],
-    history: ["history-button", "Downloads"],
-    tracking: ["tracking-dashboard-button", "Trackers"],
-    sync: ["sync-button", "Account"],
-    integrations: ["integrations-button", "Integrations"],
-    upload: ["integrations-button", "Uploads"]
+    media: ["media-button", t("Media collection")],
+    history: ["history-button", t("Downloads")],
+    tracking: ["tracking-dashboard-button", t("Trackers")],
+    sync: ["sync-button", t("Account")],
+    integrations: ["integrations-button", t("Integrations")],
+    upload: ["integrations-button", t("Uploads")]
   };
   const navigationWorkspaces = ["media", "history", "tracking", "sync", "integrations"];
   const UPLOAD_ROUTE_ID = /^[a-z0-9_-]{1,128}$/i;
@@ -1888,8 +1966,8 @@
     elements["skip-to-content"].href = view === "media" ? "#image-list" : "#workspace-frame";
     if (view === "media") frame.removeAttribute("src");
     else if (frame.src !== url.href) frame.src = url.href;
-    frame.title = createTracker ? "New tracker" : trackerId ? "Edit tracker" : workspaces[view][1];
-    document.title = `AnyDownload — ${createTracker ? "New tracker" : workspaces[view][1]}`;
+    frame.title = createTracker ? t("New tracker") : trackerId ? t("Edit tracker") : workspaces[view][1];
+    document.title = `AnyDownload — ${createTracker ? t("New tracker") : workspaces[view][1]}`;
     const navigationView = view === "upload"
       ? url.searchParams.has("request") ? "media" : "integrations"
       : view;
@@ -1922,7 +2000,7 @@
       // Keep transport failures free of account/session details.
     }
     if (!response || !response.ok) {
-      throw new Error("Firefox could not save these changes. Please try again.");
+      throw new Error(t("Firefox could not save these changes. Please try again."));
     }
   }
 
@@ -1936,7 +2014,7 @@
     let changed = false;
     for (const [key, id, normalize] of [
       ["askForSingle", "ask-single-input", Boolean],
-      ["includeBackgrounds", "backgrounds-input", (value) => value !== false]
+      ["includeBackgrounds", "backgrounds-input", (value) => value === true]
     ]) {
       const change = changes[key];
       const input = elements[id];
@@ -1962,8 +2040,8 @@
     const filters = changes.smartFilters;
     if (filters && !["photos-only-input", "media-type-filter-select", "format-filter-select", "min-width-input", "min-height-input", "orientation-filter-select"].some(
       (id) => document.activeElement === elements[id]
-    ) && JSON.stringify(state.smartFilters) === JSON.stringify(Filters.normalizeFilters(filters.oldValue))) {
-      applySmartFiltersToControls(filters.newValue);
+    ) && JSON.stringify(state.smartFilters) === JSON.stringify(Filters.normalizeFilters(storedSmartFilters(filters.oldValue)))) {
+      applySmartFiltersToControls(storedSmartFilters(filters.newValue));
       changed = true;
     }
     if (changes.mediaLayout) applyMediaView(changes.mediaLayout.newValue);
@@ -1999,13 +2077,14 @@
       elements["queue-badge"].textContent = pending > 99 ? "99+" : String(pending);
       elements["queue-badge"].hidden = pending < 1;
       const label = pending
-        ? `${pending.toLocaleString()} download${pending === 1 ? "" : "s"} queued or active`
-        : "Download queue and statistics";
+        ? tn(pending, "{count} download queued or active", "{count} downloads queued or active",
+          { count: pending.toLocaleString() })
+        : t("Download queue and statistics");
       elements["history-button"].title = label;
       // Keep the visible "Downloads" label first (WCAG 2.5.3) and announce the
       // badge count, which is hidden from assistive technology on its own.
       if (pending) {
-        elements["history-button"].setAttribute("aria-label", `Downloads, ${label}`);
+        elements["history-button"].setAttribute("aria-label", t("Downloads, {label}", { label }));
       } else {
         elements["history-button"].removeAttribute("aria-label");
       }
@@ -2014,7 +2093,7 @@
         return;
       }
       elements["queue-badge"].hidden = true;
-      elements["history-button"].title = "Download queue and statistics";
+      elements["history-button"].title = t("Download queue and statistics");
       elements["history-button"].removeAttribute("aria-label");
     }
   }
@@ -2046,8 +2125,8 @@
     const nextValue = Boolean(value || browser.extension && browser.extension.inIncognitoContext);
     elements["sync-button"].disabled = nextValue;
     elements["integrations-button"].disabled = nextValue;
-    elements["sync-button"].title = nextValue ? "Account is unavailable in private windows" : "Account and sync";
-    elements["integrations-button"].title = nextValue ? "Integrations are unavailable in private windows" : "External connections";
+    elements["sync-button"].title = nextValue ? t("Account is unavailable in private windows") : t("Account and sync");
+    elements["integrations-button"].title = nextValue ? t("Integrations are unavailable in private windows") : t("External connections");
     if (state.incognito === nextValue) {
       return;
     }
@@ -2063,6 +2142,13 @@
     } catch (_error) {
       return "this page";
     }
+  }
+
+  // hostFromUrl also names a page without a title, and that name is saved
+  // with its media and trackers. Messages use this translated form instead.
+  function hostLabel(value) {
+    const host = hostFromUrl(value);
+    return host === "this page" ? t("this page") : host;
   }
 
   function pageScopeKeyForUrl(value) {
@@ -2146,8 +2232,8 @@
     state.sidebarPermissionNeeded = !state.sidebarHasBroadAccess;
     updateSidebarFollowButton();
     resetSidebarPageState(
-      tab && tab.title ? tab.title : "Loading the active page…",
-      "Waiting for the active page to finish loading…"
+      tab && tab.title ? tab.title : t("Loading the active page…"),
+      t("Waiting for the active page to finish loading…")
     );
   }
 
@@ -2155,8 +2241,8 @@
     state.sidebarPermissionNeeded = false;
     updateSidebarFollowButton();
     resetSidebarPageState(
-      tab && tab.title ? tab.title : "This page cannot be scanned",
-      "Firefox does not allow extensions to inspect this page. Switch to a normal website and the sidebar will update automatically."
+      tab && tab.title ? tab.title : t("This page cannot be scanned"),
+      t("Firefox does not allow extensions to inspect this page. Switch to a normal website and the sidebar will update automatically.")
     );
   }
 
@@ -2354,7 +2440,7 @@
     const siteKey = state.siteKey;
     const incognito = state.incognito;
     if (!siteKey || !validIgnoredKey(imageKey)) {
-      return Promise.reject(new Error("The ignore rule is invalid."));
+      return Promise.reject(new Error(t("The ignore rule is invalid.")));
     }
 
     const storageKey = `${ignoreStoragePrefix(siteKey)}${imageKey}`;
@@ -2399,11 +2485,11 @@
   async function ignoreImage(image) {
     const key = ignoredKey(image);
     if (!state.siteKey || !key) {
-      setNotice("This media item cannot be added to the ignore list.", "error");
+      setNotice(t("This media item cannot be added to the ignore list."), "error");
       return;
     }
     if (!state.ignoredKeys.has(key) && state.ignoredKeys.size >= MAX_IGNORED_PER_SITE) {
-      setNotice(`This website already has the maximum of ${MAX_IGNORED_PER_SITE} ignored media rules.`, "error");
+      setNotice(t("This website already has the maximum of {count} ignored media rules.", { count: MAX_IGNORED_PER_SITE }), "error");
       return;
     }
 
@@ -2413,14 +2499,16 @@
         state.selected.delete(candidate.url);
       }
     }
-    const privateNote = state.incognito ? " for this private session" : " on this website";
-    setNotice(`Ignored ${friendlyFilename(image)}${privateNote}. Use the Ignored view to restore it.`);
+    const ignored = { filename: friendlyFilename(image) };
+    setNotice(state.incognito
+      ? t("Ignored {filename} for this private session. Use the Ignored view to restore it.", ignored)
+      : t("Ignored {filename} on this website. Use the Ignored view to restore it.", ignored));
     renderImages();
     focusIgnoredToggle();
     try {
       await persistIgnoredMutation("add", key);
     } catch (error) {
-      setNotice(`The media item is hidden for now, but Firefox could not remember it: ${error.message || error}`, "error");
+      setNotice(t("The media item is hidden for now, but Firefox could not remember it: {error}", { error: errorText(error) }), "error");
     }
   }
 
@@ -2435,13 +2523,13 @@
         state.selected.delete(candidate.url);
       }
     }
-    setNotice(`Restored ${friendlyFilename(image)}. It remains unselected.`);
+    setNotice(t("Restored {filename}. It remains unselected.", { filename: friendlyFilename(image) }));
     renderImages();
     focusIgnoredToggle();
     try {
       await persistIgnoredMutation("remove", key);
     } catch (error) {
-      setNotice(`The media item is restored for now, but Firefox could not remember it: ${error.message || error}`, "error");
+      setNotice(t("The media item is restored for now, but Firefox could not remember it: {error}", { error: errorText(error) }), "error");
     }
   }
 
@@ -2449,7 +2537,8 @@
     if (
       state.ignoredKeys.size > 1 &&
       !window.confirm(
-        `Restore all ${state.ignoredKeys.size.toLocaleString()} ignored-media rules for this website? Restored items will remain unselected.`
+        t("Restore all {count} ignored-media rules for this website? Restored items will remain unselected.",
+          { count: state.ignoredKeys.size.toLocaleString() })
       )
     ) {
       return;
@@ -2461,13 +2550,13 @@
       }
     }
     state.ignoredKeys.clear();
-    setNotice("Restored all ignored-media rules for this website. Restored items remain unselected.");
+    setNotice(t("Restored all ignored-media rules for this website. Restored items remain unselected."));
     renderImages();
     focusIgnoredToggle();
     try {
       await clearPersistedIgnoredRules();
     } catch (error) {
-      setNotice(`The media items are restored for now, but Firefox could not clear the stored rules: ${error.message || error}`, "error");
+      setNotice(t("The media items are restored for now, but Firefox could not clear the stored rules: {error}", { error: errorText(error) }), "error");
     }
   }
 
@@ -2512,8 +2601,8 @@
     const status = downloadStatusFor(image);
     elements["preview-selected-input"].checked = state.selected.has(image.url) && imageCanBeSelected(image);
     elements["preview-selected-input"].disabled = state.busy || isImageIgnored(image) || status === "queued";
-    elements["preview-selected-text"].textContent = status === "downloaded" ? "Select to download again" : "Selected for download";
-    elements["preview-download-button"].textContent = status === "downloaded" ? "Download again" : status === "queued" ? "Queued" : "Download";
+    elements["preview-selected-text"].textContent = status === "downloaded" ? t("Select to download again") : t("Selected for download");
+    elements["preview-download-button"].textContent = status === "downloaded" ? t("Download again") : status === "queued" ? t("Queued") : t("Download");
     elements["preview-download-button"].disabled = state.busy || Boolean(galleryCollection) || isImageIgnored(image) || status === "queued";
   }
 
@@ -2543,8 +2632,8 @@
       const loading = document.createElement("p");
       loading.className = "field-help preview-loading";
       loading.textContent = telegram
-        ? `Loading original ${video ? "video" : "photo"} from Telegram…`
-        : `Loading ${video ? "video" : "image"} preview…`;
+        ? video ? t("Loading original video from Telegram…") : t("Loading original photo from Telegram…")
+        : video ? t("Loading video preview…") : t("Loading image preview…");
       loading.setAttribute("role", "status");
       stage.setAttribute("aria-busy", "true");
       const finishLoading = () => {
@@ -2584,7 +2673,7 @@
             media.src = telegramPreviewUrl;
           } catch (error) {
             if (!controller.signal.aborted) {
-              loading.textContent = error.message || "Telegram preview unavailable.";
+              loading.textContent = error.message ? localize(error.message) : t("Telegram preview unavailable.");
               stage.setAttribute("aria-busy", "false");
             }
           }
@@ -2596,8 +2685,11 @@
       elements["media-preview-error"].hidden = false;
     }
     elements["media-preview-title"].textContent = friendlyFilename(image);
-    elements["media-preview-meta"].textContent = `${imageMetaText(image)}${youtube ? " · Open in new tab to play on YouTube" : ""}`;
-    elements["media-preview-position"].textContent = `${previewIndex + 1} of ${previewItems.length}`;
+    elements["media-preview-meta"].textContent = youtube
+      ? t("{details} · Open in new tab to play on YouTube", { details: imageMetaText(image) })
+      : imageMetaText(image);
+    elements["media-preview-position"].textContent = t("{position} of {total}",
+      { position: previewIndex + 1, total: previewItems.length });
     elements["preview-previous-button"].disabled = previewIndex <= 0;
     elements["preview-next-button"].disabled = previewIndex >= previewItems.length - 1;
     const sourceUrl = Gallery.pageUrl(image.pageUrl || state.pageUrl);
@@ -2635,13 +2727,26 @@
     stage.setAttribute("aria-busy", "false");
   }
 
+  function noteHandSelection(url, selected) {
+    if (!selected) {
+      handSelectedUrls.delete(url);
+      return;
+    }
+    if (handSelectedUrls.size >= MAX_HAND_SELECTED_URLS) {
+      handSelectedUrls.clear();
+    }
+    handSelectedUrls.add(url);
+  }
+
   function selectImage(image, selected) {
     if (!image || (state.busy && !state.liveScanning) || downloadStatusFor(image) === "queued" || isImageIgnored(image)) return false;
     if (selected) {
       if (downloadStatusFor(image) === "downloaded" && image.downloadFingerprint) state.explicitRedownloads.add(image.downloadFingerprint);
       state.selected.add(image.url);
+      noteHandSelection(image.url, true);
     } else {
       state.selected.delete(image.url);
+      noteHandSelection(image.url, false);
       if (image.downloadFingerprint) state.explicitRedownloads.delete(image.downloadFingerprint);
     }
     refreshRenderedFilenamePreviews();
@@ -2665,12 +2770,14 @@
       if (isImageIgnored(image) || status === "queued") continue;
       if (!selected) {
         state.selected.delete(image.url);
+        noteHandSelection(image.url, false);
         if (image.downloadFingerprint) state.explicitRedownloads.delete(image.downloadFingerprint);
       } else if (status !== "downloaded" || image === target) {
         // Like Select all, a range skips media that already completed; click
         // one directly to download it again.
         if (status === "downloaded" && image.downloadFingerprint) state.explicitRedownloads.add(image.downloadFingerprint);
         state.selected.add(image.url);
+        noteHandSelection(image.url, true);
       }
     }
     selectionAnchorUrl = target.url;
@@ -2690,7 +2797,7 @@
     const validateMediaUrl = Core.validateMediaUrl || Core.validateDownloadUrl;
     const urlResult = validateMediaUrl(image && image.url);
     if (!urlResult.ok) {
-      setNotice(`Cannot preview this media file: ${urlResult.error}`, "error");
+      setNotice(t("Cannot preview this media file: {error}", { error: localize(urlResult.error) }), "error");
       return;
     }
 
@@ -2715,7 +2822,7 @@
     try {
       await browser.storage.session.set({ [key]: payload });
     } catch (error) {
-      setNotice(`Firefox could not prepare the in-memory media preview: ${error.message || error}`, "error");
+      setNotice(t("Firefox could not prepare the in-memory media preview: {error}", { error: errorText(error) }), "error");
       return;
     }
 
@@ -2728,7 +2835,7 @@
       await browser.tabs.create(createProperties);
     } catch (error) {
       await browser.storage.session.remove(key).catch(() => undefined);
-      setNotice(`Firefox could not open the preview tab: ${error.message || error}`, "error");
+      setNotice(t("Firefox could not open the preview tab: {error}", { error: errorText(error) }), "error");
     }
   }
 
@@ -2743,7 +2850,7 @@
 
     for (const injection of injectionResults) {
       if (injection && injection.error) {
-        warnings.add("At least one embedded frame could not be inspected.");
+        warnings.add(t("At least one embedded frame could not be inspected."));
         continue;
       }
       const scan = injection && injection.result;
@@ -2887,10 +2994,11 @@
     }
 
     if (aggregateLimitReached) {
-      warnings.add(`Combined frame results were trimmed to the ${MAX_DISCOVERED_IMAGES.toLocaleString()}-item and 2 MB safety limits.`);
+      warnings.add(t("Combined frame results were trimmed to the {count}-item and 2 MB safety limits.",
+        { count: MAX_DISCOVERED_IMAGES.toLocaleString() }));
     }
     if (primaryPage && primaryPage.embeddedFrameCount > scannedChildFrames) {
-      warnings.add("Some embedded frames could not be inspected with temporary page access.");
+      warnings.add(t("Some embedded frames could not be inspected with temporary page access."));
     }
 
     return {
@@ -2903,7 +3011,7 @@
   function folderStatus() {
     const result = Core.validateFolderPath(elements["folder-input"].value);
     if (!result.ok) {
-      elements["folder-help"].textContent = result.error;
+      elements["folder-help"].textContent = localize(result.error);
       elements["folder-help"].classList.add("error");
       elements["folder-help"].hidden = false;
       elements["folder-input"].setAttribute("aria-invalid", "true");
@@ -2917,6 +3025,35 @@
     return result;
   }
 
+  // Saved filters, or the manager's own defaults when nothing was saved yet.
+  function storedSmartFilters(value) {
+    return value && typeof value === "object" ? value : DEFAULT_MANAGER_FILTERS;
+  }
+
+  function filtersWithoutPhotosOnly() {
+    if (relaxedFiltersSource !== state.smartFilters) {
+      relaxedFiltersSource = state.smartFilters;
+      relaxedFilters = Filters.normalizeFilters({ ...state.smartFilters, photosOnly: false });
+    }
+    return relaxedFilters;
+  }
+
+  // In the manager Photos only hides images that do not look like photos.
+  // Videos are shown or hidden by the All / Images / Videos tabs alone;
+  // otherwise the filter would empty every video page.
+  function matchesManagerFilters(image) {
+    return Filters.matchesSmartFilters(image, state.smartFilters.photosOnly && mediaTypeFor(image) === "video"
+      ? filtersWithoutPhotosOnly()
+      : state.smartFilters);
+  }
+
+  // One click away from every list that Photos only shortened.
+  function showPhotosOnlyHidden() {
+    state.showSelected = false;
+    applySmartFiltersToControls({ ...state.smartFilters, photosOnly: false });
+    handleSmartFilterChange();
+  }
+
   function smartFiltersFromControls() {
     return Filters.normalizeFilters({
       photosOnly: elements["photos-only-input"].checked,
@@ -2926,6 +3063,16 @@
       minHeight: elements["min-height-input"].value,
       orientation: elements["orientation-filter-select"].value
     });
+  }
+
+  // The filters a tracker saved from here will use. A background check
+  // applies Photos only to videos as well, so the manager's "Videos" view,
+  // where that filter does nothing, is saved without it.
+  function trackerFiltersFromControls() {
+    const filters = smartFiltersFromControls();
+    return filters.photosOnly && filters.mediaType === "video" && !editTrackerId && !createTrackerMode
+      ? Filters.normalizeFilters({ ...filters, photosOnly: false })
+      : filters;
   }
 
   function applySmartFiltersToControls(filters) {
@@ -2950,7 +3097,7 @@
     const count = smartFilterCount(state.smartFilters) +
       Number(state.instagramCollectionFilter !== "all");
     const button = elements["smart-filters-button"];
-    button.textContent = count ? `Filters (${count})` : "Filters";
+    button.textContent = count ? t("Filters ({count})", { count }) : t("Filters");
     button.classList.toggle("active", count > 0 || elements["smart-filter-panel"].matches(":popover-open"));
   }
 
@@ -2961,40 +3108,69 @@
       counts.any += 1;
       counts[mediaTypeFor(image)] += 1;
     }
-    for (const [type, label] of [["any", "All"], ["image", "Images"], ["video", "Videos"]]) {
+    for (const [type, label] of [["any", t("All")], ["image", t("Images")], ["video", t("Videos")]]) {
       const button = elements[`media-type-${type}-button`];
       button.textContent = `${label} (${counts[type].toLocaleString()})`;
       button.setAttribute("aria-pressed", String(state.smartFilters.mediaType === type));
     }
   }
 
+  // The chip text for a saved orientation value.
+  function orientationLabel(value) {
+    return value === "landscape" ? t("landscape")
+      : value === "portrait" ? t("portrait")
+        : value === "square" ? t("square") : value;
+  }
+
   function renderActiveFilterChips() {
     const filters = state.smartFilters;
     const chips = [];
-    if (filters.photosOnly) chips.push(["photosOnly", "Photos only"]);
+    if (filters.photosOnly) {
+      // The chip says how much the filter hides, and removing it shows them.
+      const hidden = { count: photosOnlyHiddenCount.toLocaleString() };
+      chips.push(photosOnlyHiddenCount
+        ? ["photosOnly", t("Photos only · {count} hidden", hidden),
+          tn(photosOnlyHiddenCount,
+            "Show {count} image that looks like icons, logos, or other small graphics",
+            "Show {count} images that look like icons, logos, or other small graphics", hidden)]
+        : ["photosOnly", t("Photos only")]);
+    }
     if (filters.format !== "any") chips.push(["format", filters.format.toUpperCase()]);
-    if (filters.minWidth) chips.push(["minWidth", `Width ≥ ${filters.minWidth.toLocaleString()} px`]);
-    if (filters.minHeight) chips.push(["minHeight", `Height ≥ ${filters.minHeight.toLocaleString()} px`]);
-    if (filters.orientation !== "any") chips.push(["orientation", filters.orientation]);
+    if (filters.minWidth) chips.push(["minWidth", t("Width ≥ {width} px", { width: filters.minWidth.toLocaleString() })]);
+    if (filters.minHeight) chips.push(["minHeight", t("Height ≥ {height} px", { height: filters.minHeight.toLocaleString() })]);
+    if (filters.orientation !== "any") chips.push(["orientation", orientationLabel(filters.orientation)]);
     if (state.instagramCollectionFilter !== "all") {
       const option = Array.from(elements["instagram-collection-filter-select"].options)
         .find((item) => item.value === state.instagramCollectionFilter);
-      chips.push(["instagramCollection", option?.textContent || "Instagram collection"]);
+      chips.push(["instagramCollection", option?.textContent || t("Instagram collection")]);
     }
-    if (state.hideDownloaded) chips.push(["hideDownloaded", "Not downloaded"]);
-    if (state.showIgnored) chips.push(["showIgnored", "Ignored"]);
+    if (state.hideDownloaded) chips.push(["hideDownloaded", t("Not downloaded")]);
+    if (state.showIgnored) chips.push(["showIgnored", t("Ignored")]);
     const container = elements["active-filter-chips"];
     container.hidden = chips.length === 0 || state.showSelected;
     const signature = JSON.stringify(chips);
     if (signature === activeFilterChipSignature) return;
+    const labelChip = (button, [, label, title]) => {
+      button.textContent = `${label} ×`;
+      button.setAttribute("aria-label", t("Remove filter: {label}", { label }));
+      button.title = title || "";
+    };
+    const keys = chips.map(([key]) => key).join("\n");
+    const sameChips = activeFilterChipKeys === keys && container.children.length === chips.length;
     activeFilterChipSignature = signature;
-    container.replaceChildren(...chips.map(([key, label]) => {
+    activeFilterChipKeys = keys;
+    if (sameChips) {
+      // Only a label changed (a hidden count); a focused chip keeps its focus.
+      chips.forEach((chip, index) => labelChip(container.children[index], chip));
+      return;
+    }
+    container.replaceChildren(...chips.map((chip) => {
+      const key = chip[0];
       const button = document.createElement("button");
       button.type = "button";
       button.className = "text-button filter-chip";
       button.dataset.filterKey = key;
-      button.textContent = `${label} ×`;
-      button.setAttribute("aria-label", `Remove filter: ${label}`);
+      labelChip(button, chip);
       button.addEventListener("click", () => {
         state.showSelected = false;
         if (key === "instagramCollection") {
@@ -3016,7 +3192,7 @@
   }
 
   function imageMatchesSmartFilters(image) {
-    return state.showIgnored || Filters.matchesSmartFilters(image, state.smartFilters);
+    return state.showIgnored || matchesManagerFilters(image);
   }
 
   function imageMatchesInstagramCollectionFilter(image) {
@@ -3040,7 +3216,7 @@
     return username ? `@${username}` : title;
   }
 
-  const INSTAGRAM_COLLECTION_TABS = [["all", "All"], ["posts", "Posts"], ["story", "Story"], ["highlights", "Highlights"]];
+  const INSTAGRAM_COLLECTION_TABS = [["all", t("All")], ["posts", t("Posts")], ["story", t("Story")], ["highlights", t("Highlights")]];
 
   function selectInstagramCollection(value) {
     const select = elements["instagram-collection-filter-select"];
@@ -3086,10 +3262,10 @@
     const collections = normalizedInstagramCollections(image.instagramCollections);
     const story = collections.find((collection) => collection.type === "story");
     if (story) {
-      return { key: `story:${story.id}`, title: "Story" };
+      return { key: `story:${story.id}`, title: t("Story") };
     }
     const highlight = collections.find((collection) => collection.type === "highlight");
-    return highlight ? { key: `highlight:${highlight.id}`, title: highlight.title || "Highlight" } : null;
+    return highlight ? { key: `highlight:${highlight.id}`, title: highlight.title || t("Highlight") } : null;
   }
 
   function groupSelectableImages(images) {
@@ -3121,7 +3297,11 @@
       group.tick.className = `ig-tick${all ? " all" : selected ? " some" : ""}`;
       group.button.disabled = !selectable.length || (state.busy && !state.liveScanning);
       group.button.setAttribute("aria-pressed", all ? "true" : selected ? "mixed" : "false");
-      const label = `${all ? "Deselect" : "Select"} ${group.title}, ${group.images.length.toLocaleString()} file${group.images.length === 1 ? "" : "s"}`;
+      const named = {
+        title: group.title,
+        files: tn(group.images.length, "{count} file", "{count} files", { count: group.images.length.toLocaleString() })
+      };
+      const label = all ? t("Deselect {title}, {files}", named) : t("Select {title}, {files}", named);
       group.button.setAttribute("aria-label", label);
       group.button.title = label;
     }
@@ -3214,7 +3394,7 @@
       return images.map((image) => rowFor(image));
     }
     if (!instagramLayout || instagramLayout.username !== username) {
-      const collections = instagramSectionHeading("Story and highlights");
+      const collections = instagramSectionHeading(t("Story and highlights"));
       const toggleAll = document.createElement("button");
       toggleAll.type = "button";
       toggleAll.className = "text-button ig-expand-all";
@@ -3228,7 +3408,7 @@
         collections,
         toggleAll,
         strip,
-        posts: instagramSectionHeading("Posts and reels"),
+        posts: instagramSectionHeading(t("Posts and reels")),
         groups: new Map()
       };
       instagramGroupExpansion.clear();
@@ -3268,7 +3448,9 @@
         record.countNode.textContent = group.images.length.toLocaleString();
         record.wrapper.classList.toggle("expanded", record.expanded);
         record.expand.setAttribute("aria-expanded", String(record.expanded));
-        record.expand.title = `${record.expanded ? "Hide" : "Show"} ${group.title}`;
+        record.expand.title = record.expanded
+          ? t("Hide {title}", { title: group.title })
+          : t("Show {title}", { title: group.title });
         record.tiles.hidden = !record.expanded;
         // A closed group keeps its cards unbuilt, so many highlights stay cheap.
         syncChildren(record.tiles, record.expanded ? group.images.map((image) => rowFor(image)) : []);
@@ -3282,7 +3464,7 @@
       layout.collections.note.textContent = groups.size.toLocaleString();
       layout.toggleAll.hidden = groups.size < 2;
       layout.toggleAll.dataset.expand = String(anyCollapsed);
-      layout.toggleAll.textContent = anyCollapsed ? "Show all" : "Hide all";
+      layout.toggleAll.textContent = anyCollapsed ? t("Show all") : t("Hide all");
       target.push(layout.collections.node, layout.strip);
       if (posts.length) {
         layout.posts.note.textContent = posts.length.toLocaleString();
@@ -3341,15 +3523,15 @@
     for (const image of state.images) {
       for (const collection of normalizedInstagramCollections(image.instagramCollections)) {
         if (collection.type === "highlight" && !highlights.has(collection.id)) {
-          highlights.set(collection.id, collection.title || `Highlight ${highlights.size + 1}`);
+          highlights.set(collection.id, collection.title || t("Highlight {number}", { number: highlights.size + 1 }));
         }
       }
     }
     const optionDefinitions = [
-      ["all", "All profile media"],
-      ["posts", "Posts only"],
-      ["story", "Current story only"],
-      ["highlights", "All highlights"],
+      ["all", t("All profile media")],
+      ["posts", t("Posts only")],
+      ["story", t("Current story only")],
+      ["highlights", t("All highlights")],
       ...Array.from(highlights, ([id, title]) => [`highlight:${id}`, title])
     ];
     const previous = state.instagramCollectionFilter;
@@ -3428,7 +3610,7 @@
       });
       if (generation !== downloadStatusGeneration || requestedPageUrl !== state.pageUrl) return false;
       if (!part || !part.ok || !Array.isArray(part.statuses)) {
-        if (part && part.ok === false) throw new Error(part.error || "Firefox could not read completed-download status.");
+        if (part && part.ok === false) throw new Error(part.error || t("Firefox could not read completed-download status."));
         return false;
       }
       response.statuses.push(...part.statuses);
@@ -3441,7 +3623,7 @@
       !Array.isArray(response.statuses)
     ) {
       if (response && response.ok === false) {
-        throw new Error(response.error || "Firefox could not read completed-download status.");
+        throw new Error(response.error || t("Firefox could not read completed-download status."));
       }
       return false;
     }
@@ -3538,18 +3720,33 @@
   }
 
   function filteredImages() {
-    if (state.showSelected) return sortImages(selectedDownloadableImages());
-    const query = elements["filter-input"].value.trim().toLocaleLowerCase();
-    const inCurrentView = state.images.filter((image) =>
-      isImageIgnored(image) === state.showIgnored &&
-      (!state.hideDownloaded || state.showIgnored || downloadStatusFor(image) !== "downloaded") &&
-      imageMatchesSmartFilters(image) &&
-      imageMatchesInstagramCollectionFilter(image)
-    );
-    if (!query) {
-      return sortImages(inCurrentView);
+    if (state.showSelected) {
+      photosOnlyHiddenCount = 0;
+      return sortImages(selectedDownloadableImages());
     }
-    return sortImages(inCurrentView.filter((image) => searchTextFor(image).includes(query)));
+    const query = elements["filter-input"].value.trim().toLocaleLowerCase();
+    const countHidden = state.smartFilters.photosOnly && !state.showIgnored;
+    const inCurrentView = [];
+    let hidden = 0;
+    for (const image of state.images) {
+      if (
+        isImageIgnored(image) !== state.showIgnored ||
+        (state.hideDownloaded && !state.showIgnored && downloadStatusFor(image) === "downloaded") ||
+        !imageMatchesInstagramCollectionFilter(image) ||
+        (query && !searchTextFor(image).includes(query))
+      ) {
+        continue;
+      }
+      if (imageMatchesSmartFilters(image)) {
+        inCurrentView.push(image);
+      } else if (countHidden && mediaTypeFor(image) === "image" &&
+        Filters.matchesSmartFilters(image, filtersWithoutPhotosOnly())) {
+        // Would be listed if Photos only were off.
+        hidden += 1;
+      }
+    }
+    photosOnlyHiddenCount = hidden;
+    return sortImages(inCurrentView);
   }
 
   function sortImages(images) {
@@ -3561,6 +3758,15 @@
   function hasCollectionFilter() {
     return Boolean(elements["filter-input"].value.trim()) || state.showSelected ||
       (!state.showIgnored && (state.hideDownloaded || Filters.hasActiveSmartFilters(state.smartFilters) || state.instagramCollectionFilter !== "all"));
+  }
+
+  // Clear filters is offered next to the Photos only shortcut only when
+  // another filter also narrows the view.
+  function hasOtherCollectionFilter(ignorePhotosOnly) {
+    return ignorePhotosOnly
+      ? Boolean(elements["filter-input"].value.trim()) || state.hideDownloaded ||
+        Filters.hasActiveSmartFilters(filtersWithoutPhotosOnly()) || state.instagramCollectionFilter !== "all"
+      : hasCollectionFilter();
   }
 
   function resetGalleryPage() {
@@ -3577,11 +3783,57 @@
     if (elements["media-preview-dialog"].open) elements["media-preview-dialog"].close();
   }
 
+  // Drops the smaller size variants of one picture (shared/variants.js). The
+  // saved gallery only ever gains records, so a dropped one stays in storage;
+  // its key is remembered so applySavedGallery does not bring it back.
+  function collapseVariantRecords(images) {
+    const result = Variants.collapseVariants(images);
+    const context = galleryContext;
+    if (context && result.replaced.length) {
+      if (context.collapsed.size > Gallery.MAX_ITEMS * 2) {
+        context.collapsed.clear();
+      }
+      for (const { dropped } of result.replaced) {
+        context.collapsed.add(Gallery.recordKey(dropped));
+      }
+    }
+    return result;
+  }
+
+  // A larger variant that replaces a known record inherits its deselection:
+  // the user already turned that picture down.
+  function carryVariantSelection(replaced, previousImages, selectedBefore) {
+    if (!replaced.length) {
+      return;
+    }
+    const previousUrls = new Set(previousImages.map((image) => image.url));
+    for (const { dropped, kept } of replaced) {
+      if (previousUrls.has(dropped.url) && !previousUrls.has(kept.url) && !selectedBefore.has(dropped.url) &&
+        !isImageIgnored(dropped) && imageCanBeSelected(dropped) && matchesManagerFilters(dropped)) {
+        state.selected.delete(kept.url);
+      }
+    }
+  }
+
   function reconcileGallerySelection(previousImages, preserve) {
     const known = new Set(previousImages.map(mediaIdentityKey));
     return new TrackedSelectionSet(reconcileScanSelection(state.images, previousImages, state.selected, preserve,
       (image) => !isImageIgnored(image) && imageCanBeSelected(image) && (preserve && known.has(mediaIdentityKey(image)) ||
-        Filters.matchesSmartFilters(image, state.smartFilters) && matchesInstagramCollectionFilter(image, state.instagramCollectionFilter))));
+        matchesManagerFilters(image) && matchesInstagramCollectionFilter(image, state.instagramCollectionFilter))));
+  }
+
+  // Runs after a measurement changed whether a file passes the filters. An
+  // icon whose real size was unknown when it was selected automatically must
+  // not stay selected once Photos only hides it.
+  function handleMeasuredFilterChange(image, matchedBefore) {
+    const matches = matchesManagerFilters(image);
+    if (matches === matchedBefore) {
+      return;
+    }
+    if (!matches && !handSelectedUrls.has(image.url) && state.selected.delete(image.url)) {
+      refreshRenderedFilenamePreviews();
+    }
+    scheduleSmartFilterRefresh();
   }
 
   function selectedDownloadableImages() {
@@ -3670,21 +3922,41 @@
   // The video chip on a tile: its length, or "Video" until the length is known,
   // so a video never looks like a photo.
   function videoFactText(image) {
-    return formatMediaDuration(image.duration) || "Video";
+    return formatMediaDuration(image.duration) || t("Video");
+  }
+
+  // Collectors label where a file was found ("Lazy image", "Video poster") in
+  // English, and those labels are also search text and saved data. Each
+  // distinct label is translated once, so a card costs one map lookup per label.
+  const kindLabels = new Map();
+  const MAX_KIND_LABELS = 2000;
+
+  function kindLabel(kind) {
+    let label = kindLabels.get(kind);
+    if (label === undefined) {
+      if (kindLabels.size >= MAX_KIND_LABELS) {
+        kindLabels.clear();
+      }
+      label = localize(String(kind));
+      kindLabels.set(kind, label);
+    }
+    return label;
   }
 
   function imageMetaText(image) {
     const video = mediaTypeFor(image) === "video";
-    let dimensions = video ? "resolution unknown" : "size unknown";
-    if (image.width && image.height) {
-      dimensions = `${Math.round(image.width).toLocaleString()} × ${Math.round(image.height).toLocaleString()}`;
-    } else if (image.dimensionStatus === "loading") {
-      dimensions = video ? "checking video…" : "checking full size…";
-    } else if (!video && image.dimensionStatus === "unavailable") {
-      dimensions = "full size unavailable";
-    }
+    const dimensions = image.width && image.height
+      ? `${Math.round(image.width).toLocaleString()} × ${Math.round(image.height).toLocaleString()}`
+      : image.dimensionStatus === "loading"
+        ? video ? t("checking video…") : t("checking full size…")
+        : !video && image.dimensionStatus === "unavailable"
+          ? t("full size unavailable")
+          : video ? t("resolution unknown") : t("size unknown");
     const duration = video ? formatMediaDuration(image.duration) : "";
-    return [dimensions, duration, (image.kinds || [video ? "Video" : "Image"]).join(", ")]
+    const kinds = image.kinds
+      ? image.kinds.map(kindLabel).join(", ")
+      : video ? t("Video") : t("Image");
+    return [dimensions, duration, kinds]
       .filter(Boolean)
       .join(" · ");
   }
@@ -3748,15 +4020,13 @@
     if (!image) {
       return false;
     }
-    const matchedBefore = Filters.matchesSmartFilters(image, state.smartFilters);
+    const matchedBefore = matchesManagerFilters(image);
     const applied = applyMeasuredDimensions(image, result.width, result.height);
     updateImageMetas(url);
     if (applied && filenamePreviewsDirty) {
       refreshRenderedFilenamePreviews();
     }
-    if (matchedBefore !== Filters.matchesSmartFilters(image, state.smartFilters)) {
-      scheduleSmartFilterRefresh();
-    }
+    handleMeasuredFilterChange(image, matchedBefore);
     return applied;
   }
 
@@ -3789,7 +4059,7 @@
     if (!image) {
       return false;
     }
-    const matchedBefore = Filters.matchesSmartFilters(image, state.smartFilters);
+    const matchedBefore = matchesManagerFilters(image);
     const width = validPixelDimension(result.width);
     const height = validPixelDimension(result.height);
     const duration = Number(result.duration) > 0 ? Number(result.duration) : 0;
@@ -3812,7 +4082,7 @@
     if (changed && filenamePreviewsDirty) {
       refreshRenderedFilenamePreviews();
     }
-    if (matchedBefore !== Filters.matchesSmartFilters(image, state.smartFilters)) {
+    if (matchedBefore !== matchesManagerFilters(image)) {
       scheduleSmartFilterRefresh();
     }
     if (changed) {
@@ -3878,14 +4148,12 @@
         thumbnail.addEventListener("load", () => {
           const current = currentImageForUrl(image.url);
           if (current && (!current.width || !current.height)) {
-            const matchedBefore = Filters.matchesSmartFilters(current, state.smartFilters);
+            const matchedBefore = matchesManagerFilters(current);
             const applied = applyMeasuredDimensions(current, thumbnail.naturalWidth, thumbnail.naturalHeight);
             if (applied && filenamePreviewsDirty) {
               refreshRenderedFilenamePreviews();
             }
-            if (matchedBefore !== Filters.matchesSmartFilters(current, state.smartFilters)) {
-              scheduleSmartFilterRefresh();
-            }
+            handleMeasuredFilterChange(current, matchedBefore);
           }
           updateImageMetas(image.url);
         }, { once: true });
@@ -3903,6 +4171,8 @@
   }
 
   function updateSummary(visibleImages) {
+    // Listing the view also counts what Photos only hides, which the chips show.
+    const visible = Array.isArray(visibleImages) ? visibleImages : filteredImages();
     updateGalleryControls();
     updateMediaTypeTabs();
     updateInstagramCollectionTabs();
@@ -3941,21 +4211,38 @@
     const selectedHasVideo = selectedVideos > 0;
     // A mixed selection names its videos, so photos and videos are told apart before downloading.
     const mixedSelection = selectedHasVideo && selectedVideos < selected;
-    const visible = Array.isArray(visibleImages) ? visibleImages : filteredImages();
     const visibleUrls = new Set(visible.map((image) => image.url));
     const hiddenSelected = selectedItems.filter((image) => !visibleUrls.has(image.url)).length;
     const hasFilter = hasCollectionFilter();
     const folder = folderStatus();
     const template = filenameTemplateStatus();
     const viewTotal = state.showIgnored ? ignoredCount : availableCount;
-    elements["summary-label"].textContent = state.showSelected ? `${visible.length.toLocaleString()} selected file${visible.length === 1 ? "" : "s"}` : hasFilter
-      ? `${visible.length.toLocaleString()} of ${viewTotal.toLocaleString()} ${state.showIgnored ? "ignored" : "available"} shown`
-      : state.showIgnored
-        ? storedIgnoredCount === ignoredCount
-          ? `${ignoredCount.toLocaleString()} ignored item${ignoredCount === 1 ? "" : "s"}`
-          : `${ignoredCount.toLocaleString()} on this page · ${storedIgnoredCount.toLocaleString()} site rules`
-        : `${availableCount.toLocaleString()} media item${availableCount === 1 ? "" : "s"}`;
-    elements["ignored-button"].textContent = state.showIgnored ? "Show media" : `Ignored (${storedIgnoredCount.toLocaleString()})`;
+    let summary;
+    if (state.showSelected) {
+      summary = tn(visible.length, "{count} selected file", "{count} selected files",
+        { count: visible.length.toLocaleString() });
+    } else if (hasFilter) {
+      const shown = { shown: visible.length.toLocaleString(), total: viewTotal.toLocaleString() };
+      summary = state.showIgnored
+        ? t("{shown} of {total} ignored shown", shown)
+        : t("{shown} of {total} available shown", shown);
+      if (photosOnlyHiddenCount) {
+        summary = t("{summary} · {hidden} hidden by Photos only",
+          { summary, hidden: photosOnlyHiddenCount.toLocaleString() });
+      }
+    } else if (state.showIgnored) {
+      summary = storedIgnoredCount === ignoredCount
+        ? tn(ignoredCount, "{count} ignored item", "{count} ignored items", { count: ignoredCount.toLocaleString() })
+        : t("{ignored} on this page · {rules} site rules",
+          { ignored: ignoredCount.toLocaleString(), rules: storedIgnoredCount.toLocaleString() });
+    } else {
+      summary = tn(availableCount, "{count} media item", "{count} media items",
+        { count: availableCount.toLocaleString() });
+    }
+    elements["summary-label"].textContent = summary;
+    elements["ignored-button"].textContent = state.showIgnored
+      ? t("Show media")
+      : t("Ignored ({count})", { count: storedIgnoredCount.toLocaleString() });
     elements["ignored-button"].disabled = state.busy || (!storedIgnoredCount && !state.showIgnored);
     elements["ignored-button"].classList.toggle("active", state.showIgnored);
     elements["ignored-button"].setAttribute("aria-pressed", String(state.showIgnored));
@@ -3964,8 +4251,8 @@
     elements["downloaded-button"].hidden = state.showIgnored;
     elements["downloaded-button"].disabled = state.busy || downloadedCount === 0;
     elements["downloaded-button"].textContent = state.hideDownloaded
-      ? `Show downloaded (${downloadedCount.toLocaleString()})`
-      : `Hide downloaded (${downloadedCount.toLocaleString()})`;
+      ? t("Show downloaded ({count})", { count: downloadedCount.toLocaleString() })
+      : t("Hide downloaded ({count})", { count: downloadedCount.toLocaleString() });
     elements["downloaded-button"].classList.toggle("active", state.hideDownloaded);
     elements["downloaded-button"].setAttribute("aria-pressed", String(state.hideDownloaded));
     elements["select-all-button"].hidden = state.showIgnored || state.showSelected;
@@ -3974,48 +4261,84 @@
       downloadStatusFor(image) !== "downloaded" && imageCanBeSelected(image)
     );
     elements["select-none-button"].disabled = selectionBusy || selected === 0;
-    elements["select-all-button"].textContent = hasFilter ? "Select matches only" : "Select all";
-    elements["select-all-button"].title = `${hasFilter ? "Select every matching file" : "Select every file"} (${shortcutModifier}+A). Shift+click a card to select a range.`;
-    elements["select-none-button"].textContent = "Deselect";
+    elements["select-all-button"].textContent = hasFilter ? t("Select matches only") : t("Select all");
+    elements["select-all-button"].title = hasFilter
+      ? t("Select every matching file ({shortcut}+A). Shift+click a card to select a range.", { shortcut: shortcutModifier })
+      : t("Select every file ({shortcut}+A). Shift+click a card to select a range.", { shortcut: shortcutModifier });
+    elements["select-none-button"].textContent = t("Deselect");
     elements["download-button"].hidden = state.showIgnored;
     elements["archive-footer-button"].hidden = state.showIgnored;
     elements["upload-button"].hidden = state.showIgnored || state.incognito;
+    const videosText = mixedSelection
+      ? tn(selectedVideos, "{count} video", "{count} videos", { count: selectedVideos.toLocaleString() })
+      : "";
     elements["selected-label"].textContent = state.showIgnored
-      ? `${ignoredCount.toLocaleString()} ignored here`
-      : `${selected.toLocaleString()} selected${mixedSelection ? ` · ${countLabel(selectedVideos, "video")}` : ""}${hiddenSelected ? ` · ${hiddenSelected.toLocaleString()} hidden` : ""}`;
+      ? t("{count} ignored here", { count: ignoredCount.toLocaleString() })
+      : [
+        t("{count} selected", { count: selected.toLocaleString() }),
+        videosText,
+        hiddenSelected ? t("{count} hidden", { count: hiddenSelected.toLocaleString() }) : ""
+      ].filter(Boolean).join(" · ");
     elements["selected-label"].setAttribute("aria-pressed", String(state.showSelected));
-    elements["selected-label"].setAttribute("aria-label", state.showSelected ? "Back to collection"
-      : `Review ${selected.toLocaleString()} selected file${selected === 1 ? "" : "s"}${mixedSelection ? `: ${countLabel(selected - selectedVideos, "image")} and ${countLabel(selectedVideos, "video")}` : ""}${hiddenSelected ? `, including ${hiddenSelected.toLocaleString()} hidden by filters` : ""}`);
+    let reviewLabel = t("Back to collection");
+    if (!state.showSelected) {
+      reviewLabel = tn(selected, "Review {count} selected file", "Review {count} selected files",
+        { count: selected.toLocaleString() });
+      if (mixedSelection) {
+        const selectedPhotos = selected - selectedVideos;
+        reviewLabel = t("{review}: {images} and {videos}", {
+          review: reviewLabel,
+          images: tn(selectedPhotos, "{count} image", "{count} images", { count: selectedPhotos.toLocaleString() }),
+          videos: videosText
+        });
+      }
+      if (hiddenSelected) {
+        reviewLabel = t("{review}, including {count} hidden by filters",
+          { review: reviewLabel, count: hiddenSelected.toLocaleString() });
+      }
+    }
+    elements["selected-label"].setAttribute("aria-label", reviewLabel);
     elements["selected-label"].disabled = state.showIgnored || (!selected && !state.showSelected);
     elements["back-to-collection-button"].hidden = !state.showSelected;
-    elements["action-detail"].textContent = editTrackerId || createTrackerMode ? `Downloads/${folder.value || ""}` : state.showIgnored
-      ? storedIgnoredCount === ignoredCount
-        ? "Restore media to make it downloadable again"
-        : `${storedIgnoredCount.toLocaleString()} rules saved for this site`
-      : selected
-        ? !folder.ok
-          ? folder.error
-          : !template.ok
-            ? template.error
-            : `Downloads/${folder.value}`
-        : queuedCount
-          ? `${queuedCount.toLocaleString()} item${queuedCount === 1 ? " is" : "s are"} already queued`
-          : downloadedCount
-            ? `${downloadedCount.toLocaleString()} previously downloaded · check one to download again`
-            : "Choose files to download";
-    const warning = hiddenSelected ? `Download includes ${hiddenSelected.toLocaleString()} file${hiddenSelected === 1 ? "" : "s"} hidden by your filters. Review selected before downloading.` : "";
+    elements["action-detail"].textContent = editTrackerId || createTrackerMode
+      ? t("Downloads/{folder}", { folder: folder.value || "" })
+      : state.showIgnored
+        ? storedIgnoredCount === ignoredCount
+          ? t("Restore media to make it downloadable again")
+          : t("{count} rules saved for this site", { count: storedIgnoredCount.toLocaleString() })
+        : selected
+          ? !folder.ok
+            ? localize(folder.error)
+            : !template.ok
+              ? localize(template.error)
+              : t("Downloads/{folder}", { folder: folder.value })
+          : queuedCount
+            ? tn(queuedCount, "{count} item is already queued", "{count} items are already queued",
+              { count: queuedCount.toLocaleString() })
+            : downloadedCount
+              ? t("{count} previously downloaded · check one to download again", { count: downloadedCount.toLocaleString() })
+              : t("Choose files to download");
+    const warning = hiddenSelected
+      ? tn(hiddenSelected,
+        "Download includes {count} file hidden by your filters. Review selected before downloading.",
+        "Download includes {count} files hidden by your filters. Review selected before downloading.",
+        { count: hiddenSelected.toLocaleString() })
+      : "";
     elements["selection-warning"].textContent = warning;
     elements["selection-warning"].hidden = state.showIgnored || !warning;
+    const selectedCount = { count: selected.toLocaleString() };
     elements["download-button"].textContent = selected === 1
-      ? `Download ${mediaTypeFor(selectedItems[0])}`
-      : !selected ? "Download selected"
-        : mixedSelection ? `Download ${selected.toLocaleString()} files`
-          : `Download ${countLabel(selected, selectedHasVideo ? "video" : "image")}`;
+      ? mediaTypeFor(selectedItems[0]) === "video" ? t("Download video") : t("Download image")
+      : !selected ? t("Download selected")
+        : mixedSelection ? tn(selected, "Download {count} file", "Download {count} files", selectedCount)
+          : selectedHasVideo
+            ? tn(selected, "Download {count} video", "Download {count} videos", selectedCount)
+            : tn(selected, "Download {count} image", "Download {count} images", selectedCount);
     elements["action-detail"].title = elements["action-detail"].textContent;
     elements["download-settings-button"].classList.toggle("active", !folder.ok || !template.ok);
     elements["download-settings-button"].title = folder.ok
-      ? `Download settings · Downloads/${folder.value}`
-      : `Fix destination folder: ${folder.error}`;
+      ? t("Download settings · Downloads/{folder}", { folder: folder.value })
+      : t("Fix destination folder: {error}", { error: localize(folder.error) });
     elements["download-button"].disabled = state.busy || Boolean(galleryCollection) || selected === 0 || !folder.ok || !template.ok;
     elements["download-options-button"].hidden = state.showIgnored;
     elements["download-options-button"].disabled = state.busy || Boolean(galleryCollection) || selected === 0;
@@ -4023,15 +4346,15 @@
     elements["archive-footer-button"].disabled = state.busy || Boolean(galleryCollection) || selected === 0 ||
       selectedHasVideo || !folder.ok || !template.ok;
     elements["archive-footer-button"].title = selectedHasVideo
-      ? "ZIP archives currently support image-only selections"
-      : "Download selected images as ZIP archives";
+      ? t("ZIP archives currently support image-only selections")
+      : t("Download selected images as ZIP archives");
     elements["upload-button"].disabled = state.incognito || state.busy || Boolean(galleryCollection) ||
       selected === 0 || selected > 500 || !template.ok;
-    elements["upload-button"].title = "Upload up to 500 selected images and videos to Immich";
+    elements["upload-button"].title = t("Upload up to 500 selected images and videos to Immich");
     updateInstagramCollectionsButton();
     elements["image-list"].setAttribute(
       "aria-label",
-      state.showSelected ? "Selected media" : state.showIgnored ? "Ignored media" : "Saved media from this website"
+      state.showSelected ? t("Selected media") : state.showIgnored ? t("Ignored media") : t("Saved media from this website")
     );
     if (elements["media-preview-dialog"].open) {
       const image = currentPreviewImage();
@@ -4071,10 +4394,10 @@
     elements["media-action-preview-button"].disabled = state.busy;
     elements["media-action-download-button"].hidden = ignored;
     elements["media-action-download-button"].disabled = state.busy || Boolean(galleryCollection) || status === "queued";
-    elements["media-action-download-button"].textContent = status === "downloaded" ? "Download again"
-      : status === "queued" ? "Already queued" : status === "failed" ? "Retry download" : "Download file";
+    elements["media-action-download-button"].textContent = status === "downloaded" ? t("Download again")
+      : status === "queued" ? t("Already queued") : status === "failed" ? t("Retry download") : t("Download file");
     elements["media-action-ignore-button"].disabled = state.busy;
-    elements["media-action-ignore-button"].textContent = ignored ? "Restore media" : "Ignore on this website";
+    elements["media-action-ignore-button"].textContent = ignored ? t("Restore media") : t("Ignore on this website");
   }
 
   function openMediaActions(image, opener) {
@@ -4091,19 +4414,19 @@
   }
 
   function downloadStatusBadgeText(status) {
-    return status === "downloaded" ? "Downloaded" : status === "queued" ? "Queued" : status === "failed" ? "Failed" : "New";
+    return status === "downloaded" ? t("Downloaded") : status === "queued" ? t("Queued") : status === "failed" ? t("Failed") : t("New");
   }
 
   function downloadStatusBadgeTitle(image, status) {
     return status === "downloaded" && image.downloadedAt
-      ? `Completed ${new Date(image.downloadedAt).toLocaleString()}`
+      ? t("Completed {time}", { time: new Date(image.downloadedAt).toLocaleString() })
       : status === "downloaded"
-        ? "This media has already completed through AnyDownload on this website"
+        ? t("This media has already completed through AnyDownload on this website")
         : status === "queued"
-          ? "This media is already in the download queue"
+          ? t("This media is already in the download queue")
           : status === "failed"
-            ? "The latest queued attempt failed"
-            : "This media has not completed through AnyDownload on this website";
+            ? t("The latest queued attempt failed")
+            : t("This media has not completed through AnyDownload on this website");
   }
 
   // "selected" mirrors the checkbox as a class: :has(input:checked) made
@@ -4165,8 +4488,8 @@
     const previewButton = document.createElement("button");
     previewButton.type = "button";
     previewButton.className = "row-action-button preview";
-    previewButton.textContent = "Preview";
-    previewButton.title = `Preview ${video ? "video" : "image"}`;
+    previewButton.textContent = t("Preview");
+    previewButton.title = video ? t("Preview video") : t("Preview image");
     previewButton.addEventListener("click", () => openGalleryPreview(row.anydownloadImage, previewButton));
 
     const thumbnailFrame = document.createElement("div");
@@ -4225,8 +4548,8 @@
     if (video) {
       const mediaBadge = document.createElement("span");
       mediaBadge.className = "media-type-badge";
-      mediaBadge.textContent = "Video";
-      mediaBadge.title = "Direct video file";
+      mediaBadge.textContent = t("Video");
+      mediaBadge.title = t("Direct video file");
       name.append(mediaBadge);
     }
     const statusBadge = document.createElement("span");
@@ -4244,7 +4567,7 @@
     const more = document.createElement("button");
     more.type = "button";
     more.className = "row-action-button row-more-button";
-    more.textContent = "More";
+    more.textContent = t("More");
     more.setAttribute("aria-expanded", "false");
     more.setAttribute("aria-controls", "media-actions-panel");
     more.addEventListener("click", () => openMediaActions(row.anydownloadImage, more));
@@ -4492,7 +4815,11 @@
     state.galleryPage = Math.max(0, Math.min(state.galleryPage, Math.ceil(visible.length / MAX_RENDERED_ROWS) - 1));
     const first = state.galleryPage * MAX_RENDERED_ROWS;
     elements["gallery-pagination"].hidden = visible.length <= MAX_RENDERED_ROWS;
-    elements["pagination-label"].textContent = `${first + 1}–${Math.min(first + MAX_RENDERED_ROWS, visible.length)} of ${visible.length.toLocaleString()}`;
+    elements["pagination-label"].textContent = t("{first}–{last} of {total}", {
+      first: first + 1,
+      last: Math.min(first + MAX_RENDERED_ROWS, visible.length),
+      total: visible.length.toLocaleString()
+    });
     elements["previous-page-button"].disabled = state.galleryPage === 0;
     elements["next-page-button"].disabled = first + MAX_RENDERED_ROWS >= visible.length;
     if (!visible.length) {
@@ -4500,32 +4827,53 @@
       empty.className = "empty-state";
       const title = document.createElement("strong");
       const scanning = state.busy && !state.images.length && !state.showSelected && !state.showIgnored;
-      title.textContent = state.showSelected ? "No files selected" : state.showIgnored ? "Nothing ignored here" : state.images.length ? "No matching media" : scanning ? "Looking for media…" : "No media found yet";
+      title.textContent = state.showSelected ? t("No files selected") : state.showIgnored ? t("Nothing ignored here") : state.images.length ? t("No matching media") : scanning ? t("Looking for media…") : t("No media found yet");
       const detail = document.createElement("p");
       const ignoredCount = state.images.filter(isImageIgnored).length;
-      if (state.showSelected) {
-        detail.textContent = "Go back to your collection to select files.";
+      // Media was found, but Photos only keeps all of it out of this view.
+      const hiddenByPhotosOnly = !state.showSelected && !state.showIgnored ? photosOnlyHiddenCount : 0;
+      if (hiddenByPhotosOnly) {
+        title.textContent = tn(hiddenByPhotosOnly, "Photos only is hiding {count} image", "Photos only is hiding {count} images",
+          { count: hiddenByPhotosOnly.toLocaleString() });
+        detail.textContent = hiddenByPhotosOnly === 1
+          ? t("It looks like an icon, a logo, or another small graphic. Show it to choose what to download.")
+          : t("They look like icons, logos, or other small graphics. Show them to choose what to download.");
+      } else if (state.showSelected) {
+        detail.textContent = t("Go back to your collection to select files.");
       } else if (state.showIgnored) {
         detail.textContent = ignoredCount
-          ? "No ignored media match this filter."
+          ? t("No ignored media match this filter.")
           : state.ignoredKeys.size
-            ? `No ignored media are present on this page. Use Restore all to clear the ${state.ignoredKeys.size.toLocaleString()} stored site rule${state.ignoredKeys.size === 1 ? "" : "s"}.`
-            : "No ignored media are present on this page.";
+            ? tn(state.ignoredKeys.size,
+              "No ignored media are present on this page. Use Restore all to clear the {count} stored site rule.",
+              "No ignored media are present on this page. Use Restore all to clear the {count} stored site rules.",
+              { count: state.ignoredKeys.size.toLocaleString() })
+            : t("No ignored media are present on this page.");
       } else if (state.images.length && ignoredCount === state.images.length) {
-        detail.textContent = `All ${ignoredCount.toLocaleString()} media items on this page are ignored. Open Filters, then Ignored to restore them.`;
+        detail.textContent = t("All {count} media items on this page are ignored. Open Filters, then Ignored to restore them.",
+          { count: ignoredCount.toLocaleString() });
       } else if (scanning) {
-        detail.textContent = "Media appears here as soon as it is found.";
+        detail.textContent = t("Media appears here as soon as it is found.");
       } else {
         detail.textContent = state.images.length
-          ? "Try a different search or clear your filters to see more of your collection."
-          : "Scroll or expand the source page to load more images and videos; this collection updates automatically.";
+          ? t("Try a different search or clear your filters to see more of your collection.")
+          : t("Scroll or expand the source page to load more images and videos; this collection updates automatically.");
       }
       empty.append(title, detail);
-      if (hasCollectionFilter() && !state.showSelected) {
+      if (hiddenByPhotosOnly) {
+        const show = document.createElement("button");
+        show.type = "button";
+        show.className = "secondary-button";
+        show.textContent = tn(hiddenByPhotosOnly, "Show {count} hidden image", "Show {count} hidden images",
+          { count: hiddenByPhotosOnly.toLocaleString() });
+        show.addEventListener("click", showPhotosOnlyHidden);
+        empty.appendChild(show);
+      }
+      if (hasOtherCollectionFilter(Boolean(hiddenByPhotosOnly)) && !state.showSelected) {
         const reset = document.createElement("button");
         reset.type = "button";
         reset.className = "secondary-button";
-        reset.textContent = "Clear filters";
+        reset.textContent = t("Clear filters");
         reset.addEventListener("click", resetMediaFilters);
         empty.appendChild(reset);
       }
@@ -4558,6 +4906,49 @@
     }
   }
 
+  // The page kinds scanPage hands to their own collector.
+  function siteCollectorName(url) {
+    const value = String(url || "");
+    try {
+      if (Instagram && typeof Instagram.isInstagramUrl === "function" && Instagram.isInstagramUrl(value)) {
+        return "Instagram";
+      }
+      if (FapFolder && typeof FapFolder.isSupportedUrl === "function" && FapFolder.isSupportedUrl(value)) {
+        return "FapFolder";
+      }
+      if (YouTube && typeof YouTube.isYouTubeUrl === "function" && YouTube.isYouTubeUrl(value) &&
+        YOUTUBE_VIDEO_URL.test(value)) {
+        return "YouTube";
+      }
+    } catch (_error) {
+      return "";
+    }
+    return /^https:\/\/web\.telegram\.org\//i.test(value) ? "Telegram" : "";
+  }
+
+  // Why Load entire page cannot start right now, or "" when it can. Only one
+  // long scan runs at a time: on a page with its own collector every scan
+  // step would start that collector's long run inside this one.
+  function loadEntirePageBlocker() {
+    if (editTrackerId || createTrackerMode) {
+      return t("Not available while setting up a tracker.");
+    }
+    if (galleryCollection) {
+      return t("The entire page is already being loaded. Use Stop scanning to end it.");
+    }
+    if (!state.siteKey || !galleryContext || !Number.isInteger(state.sourceTabId)) {
+      return t("Open AnyDownload on a normal web page to load all of it.");
+    }
+    const collector = siteCollectorName(state.pageUrl);
+    if (collector) {
+      return t("Not available on this page: AnyDownload collects it with its own {collector} collector.", { collector });
+    }
+    if (state.busy || (progressiveScan && !progressiveScan.closed)) {
+      return t("Wait for the current scan to finish.");
+    }
+    return "";
+  }
+
   function updateGalleryControls() {
     if (editTrackerId) {
       elements["gallery-status"].textContent = state.pageUrl;
@@ -4565,6 +4956,9 @@
     }
     const collecting = Boolean(galleryCollection);
     const run = progressiveScan && !progressiveScan.closed ? progressiveScan : null;
+    const loadBlocker = loadEntirePageBlocker();
+    elements["load-entire-page-button"].disabled = Boolean(loadBlocker);
+    setTitle(elements["load-entire-page-button"], loadBlocker || LOAD_ENTIRE_PAGE_TITLE);
     elements["refresh-media-button"].hidden = collecting;
     elements["refresh-media-button"].disabled = state.busy || !galleryContext || !Number.isInteger(state.sourceTabId);
     elements["stop-gallery-button"].hidden = !collecting && !run;
@@ -4574,18 +4968,23 @@
     elements["undo-clear-button"].disabled = collecting || state.busy;
     if (run) {
       const status = run.stopRequested
-        ? "Stopping; media found so far will be kept…"
+        ? t("Stopping; media found so far will be kept…")
         : run.found
-          ? `Still collecting · ${countLabel(run.found, "item")} found so far`
-          : "Collecting media…";
+          ? tn(run.found, "Still collecting · {count} item found so far", "Still collecting · {count} items found so far",
+            { count: run.found.toLocaleString() })
+          : t("Collecting media…");
       setText(elements["gallery-status"], status);
       setTitle(elements["gallery-status"], status);
     } else if (!collecting) {
+      const host = state.siteKey ? hostLabel(state.siteKey) : "";
       elements["gallery-status"].textContent = state.siteKey
-        ? `${hostFromUrl(state.siteKey)}${state.incognito ? ", private window" : ""}`
-        : "Galleries are saved separately for each website.";
+        ? state.incognito ? t("{host}, private window", { host }) : host
+        : t("Galleries are saved separately for each website.");
+      const collected = { count: state.images.length.toLocaleString(), host };
       elements["gallery-status"].title = state.siteKey
-        ? `${state.images.length.toLocaleString()} collected from ${hostFromUrl(state.siteKey)}, ${state.incognito ? "kept for this private session only" : "saved on this device"}`
+        ? state.incognito
+          ? t("{count} collected from {host}, kept for this private session only", collected)
+          : t("{count} collected from {host}, saved on this device", collected)
         : elements["gallery-status"].textContent;
     }
   }
@@ -4652,13 +5051,13 @@
       incognito: context.incognito, epoch: context.epoch, profileKey: context.profileKey, records
     }).then((result) => {
       if (!result || !result.ok) {
-        throw new Error(result && result.error || "Firefox could not save the gallery.");
+        throw new Error(result && result.error || t("Firefox could not save the gallery."));
       }
       if (galleryContext === context && result.stale) {
         applySavedGallery(result.gallery);
       } else if (galleryContext === context && result.gallery.trimmed) {
         stopGalleryCollection();
-        setNotice("This site's saved gallery reached its item or storage limit. Clear the saved gallery to make room.", "error");
+        setNotice(t("This site's saved gallery reached its item or storage limit. Clear the saved gallery to make room."), "error");
       }
     }).catch((error) => {
       for (const [key, value] of changed) {
@@ -4667,7 +5066,7 @@
         }
       }
       if (galleryContext === context) {
-        setNotice(`Gallery changes are still visible but could not be saved. (${error.message || error})`, "error");
+        setNotice(t("Gallery changes are still visible but could not be saved. ({error})", { error: errorText(error) }), "error");
       }
     }).finally(() => { context.pending -= 1; });
     return galleryWritePromise;
@@ -4686,6 +5085,7 @@
       state.images = [];
       state.selected.clear();
       context.sent.clear();
+      context.collapsed.clear();
       context.epoch = gallery.epoch;
       changed = true;
     }
@@ -4693,6 +5093,11 @@
     for (const record of gallery.records) {
       const key = Gallery.recordKey(record);
       const existing = current.get(key);
+      if (!existing && context.collapsed.has(key)) {
+        // A smaller variant this view dropped; storage still holds it.
+        context.sent.set(key, JSON.stringify(record));
+        continue;
+      }
       const local = existing && savedRecord(existing);
       const localJson = local ? JSON.stringify(local) : "";
       const recordJson = JSON.stringify(record);
@@ -4717,9 +5122,13 @@
     if (!changed) {
       return;
     }
-    state.images = accumulateLiveImages([], Array.from(current.values()), {
+    const collapsed = collapseVariantRecords(accumulateLiveImages([], Array.from(current.values()), {
       maxImages: MAX_DISCOVERED_IMAGES
-    }).images;
+    }).images);
+    state.images = collapsed.images;
+    for (const { dropped } of collapsed.replaced) {
+      state.selected.delete(dropped.url);
+    }
     markFilenamePreviewsDirty();
     renderImages();
     refreshDownloadStatuses().catch(() => undefined);
@@ -4749,7 +5158,7 @@
       return;
     }
     if (!result || !result.ok) {
-      throw new Error(result && result.error || "Firefox could not restore this website's gallery.");
+      throw new Error(result && result.error || t("Firefox could not restore this website's gallery."));
     }
     let gallery = Gallery.normalizedSite(result.gallery, siteKey);
     let profileCleared = false;
@@ -4766,7 +5175,7 @@
         return;
       }
       if (!cleared || !cleared.ok) {
-        throw new Error(cleared && cleared.error || "Firefox could not clear the previous profile's media.");
+        throw new Error(cleared && cleared.error || t("Firefox could not clear the previous profile's media."));
       }
       gallery = Gallery.normalizedSite(cleared.gallery, siteKey);
       profileCleared = true;
@@ -4774,14 +5183,18 @@
     galleryContext = {
       siteKey, incognito, epoch: gallery.epoch, pending: 0,
       profileKey: profileKey || Gallery.galleryProfileKey(gallery),
-      sent: new Map(gallery.records.map((record) => [Gallery.recordKey(record), JSON.stringify(record)]))
+      sent: new Map(gallery.records.map((record) => [Gallery.recordKey(record), JSON.stringify(record)])),
+      // Keys of saved records dropped as smaller size variants.
+      collapsed: new Set()
     };
+    // Galleries saved before variants were collapsed still hold every size.
+    const restored = collapseVariantRecords(gallery.records).images;
     state.siteKey = siteKey;
     state.pageUrl = tab.url;
     state.pageTitle = tab.title || hostFromUrl(tab.url);
     state.pageScopeKey = pageScopeKeyForUrl(tab.url);
-    state.images = gallery.records;
-    state.selected = new TrackedSelectionSet(gallery.records.filter((record) => record.selected).map((record) => record.url));
+    state.images = restored;
+    state.selected = new TrackedSelectionSet(restored.filter((record) => record.selected).map((record) => record.url));
     state.ignoredKeys = sameContext ? state.ignoredKeys : new Set();
     if (!sameContext) ignoredKeysLoadedFor = "";
     state.explicitRedownloads.clear();
@@ -4790,7 +5203,7 @@
     state.instagramCollectionMode = state.images.some((image) => image.instagramCollections.length);
     elements["page-label"].textContent = displayPageTitle(state.pageTitle, state.pageUrl);
     if (profileCleared) {
-      setNotice("Opened another profile. The previous profile's media were cleared; downloaded files and history are kept.");
+      setNotice(t("Opened another profile. The previous profile's media were cleared; downloaded files and history are kept."));
     }
     markFilenamePreviewsDirty();
     renderImages();
@@ -4813,13 +5226,13 @@
         profileKey: context.profileKey
       });
       if (!result || !result.ok) {
-        throw new Error(result && result.error || "Firefox could not clear this gallery.");
+        throw new Error(result && result.error || t("Firefox could not clear this gallery."));
       }
       if (galleryContext === context) {
         applySavedGallery(result.gallery);
         clearedGallery = { context, epoch: result.gallery.epoch, records, explicitRedownloads };
         closeMediaFilters();
-        setNotice(`Saved media for ${hostFromUrl(context.siteKey)} cleared. Downloaded files and history are kept.`);
+        setNotice(t("Saved media for {host} cleared. Downloaded files and history are kept.", { host: hostLabel(context.siteKey) }));
         return true;
       }
     } catch (error) {
@@ -4847,7 +5260,10 @@
     const scanned = await scanPage({ pinnedSource: true });
     if (scanned && generation === sourcePageGeneration) {
       if (!state.scanWarnings.length) {
-        setNotice(`Media refreshed. Found ${state.images.length.toLocaleString()} item${state.images.length === 1 ? "" : "s"} on the current page.`, "success");
+        setNotice(tn(state.images.length,
+          "Media refreshed. Found {count} item on the current page.",
+          "Media refreshed. Found {count} items on the current page.",
+          { count: state.images.length.toLocaleString() }), "success");
       }
       await startLiveCapture({ skipInitialScan: true, quiet: true });
     }
@@ -4862,17 +5278,17 @@
       const result = await browser.runtime.sendMessage({ type: "SITE_GALLERY", action: "save",
         siteKey: undo.context.siteKey, incognito: undo.context.incognito, epoch: undo.epoch,
         profileKey: undo.context.profileKey, records: undo.records });
-      if (!result || !result.ok) throw new Error(result && result.error || "Firefox could not restore this collection.");
+      if (!result || !result.ok) throw new Error(result && result.error || t("Firefox could not restore this collection."));
       if (galleryContext !== undo.context) return;
       if (result.stale) {
         clearedGallery = null;
         applySavedGallery(result.gallery);
-        throw new Error("This collection was cleared again in another window. The older collection was not restored.");
+        throw new Error(t("This collection was cleared again in another window. The older collection was not restored."));
       }
       state.explicitRedownloads = new Set(undo.explicitRedownloads);
       applySavedGallery(result.gallery);
       clearedGallery = null;
-      setNotice("Website collection and selections restored.", "success");
+      setNotice(t("Website collection and selections restored."), "success");
     } catch (error) {
       setNotice(error.message || String(error), "error");
     } finally {
@@ -4883,12 +5299,19 @@
   }
 
   function handleGalleryStorageChanges(changes, areaName) {
-    if (!galleryContext || areaName !== (state.incognito ? "session" : "local") || !changes[Gallery.STORAGE_KEY]) {
+    // Every website has its own record, so saves for other sites end here.
+    const change = galleryContext && areaName === (state.incognito ? "session" : "local")
+      ? changes[Gallery.storageKeyForSite(state.siteKey)]
+      : null;
+    if (!change) {
       return;
     }
-    const sites = changes[Gallery.STORAGE_KEY].newValue;
-    const stored = Array.isArray(sites) && sites.find((site) => site && site.siteKey === state.siteKey);
-    const gallery = stored ? Gallery.normalizedSite(stored, state.siteKey) : Gallery.getSite(sites, state.siteKey);
+    // A removed record (evicted to make room for other sites) reads as an
+    // empty gallery, like a site that was dropped from the old shared record.
+    const stored = change.newValue;
+    const gallery = stored && stored.siteKey === state.siteKey
+      ? Gallery.normalizedSite(stored, state.siteKey)
+      : Gallery.storedSite(null, state.siteKey);
     if (gallery && ((!state.busy && !galleryContext.pending) || gallery.epoch !== galleryContext.epoch)) {
       applySavedGallery(gallery);
     }
@@ -4902,7 +5325,7 @@
     if (galleryCollection) {
       galleryCollection.stopped = true;
       galleryCollection.wake?.();
-      elements["gallery-status"].textContent = "Stopping scan; media already found will be kept…";
+      elements["gallery-status"].textContent = t("Stopping scan; media already found will be kept…");
     }
   }
 
@@ -5155,8 +5578,10 @@
     }
   }
 
+  // "Load entire page": scrolls the source page, clicks its Load more
+  // buttons and follows Next links, within the limits in shared/gallery.js.
   async function collectGallery() {
-    if (state.busy || galleryCollection || !state.siteKey) {
+    if (loadEntirePageBlocker()) {
       return;
     }
     if (!responsiveSurface) {
@@ -5165,7 +5590,7 @@
         type: "OPEN_MANAGER_TAB", sourceTabId: state.sourceTabId, collectGallery: true
       });
       if (!result || !result.ok) {
-        setNotice(result && result.error || "Firefox could not open the media tab.", "error");
+        setNotice(result && result.error || t("Firefox could not open the media tab."), "error");
       }
       return;
     }
@@ -5176,6 +5601,7 @@
     galleryCollection = run;
     stopLiveCapture();
     updateGalleryControls();
+    setText(elements["gallery-status"], t("Loading the entire page on {host}…", { host: hostLabel(run.url) }));
     const current = () => !run.stopped && galleryCollection === run &&
       run.generation === sourcePageGeneration && run.tabId === state.sourceTabId;
     const fapelloProfile = Gallery.fapelloProfileUrl(run.url);
@@ -5183,7 +5609,8 @@
     const limitReached = () => state.images.length >= maxItems ||
       state.images.reduce((total, image) => total + image.url.length + String(image.previewUrl || "").length, 0) >= Core.MAX_BATCH_TOTAL_URL_LENGTH ||
       Date.now() - run.startedAt >= Gallery.MAX_DURATION_MS;
-    let reason = "No more media or Next pages were exposed.";
+    // Shown in the closing notice; an error from the page is translated there.
+    let reason = t("No more media or Next pages were exposed.");
     let nextLinks = [];
     try {
       let stable = 0;
@@ -5192,7 +5619,7 @@
       let moreClicks = 0;
       for (let step = 0; current() && step < Gallery.MAX_STEPS; step += 1) {
         if (limitReached()) {
-          reason = "The collection reached its item, URL, or time limit.";
+          reason = t("The collection reached its item, URL, or time limit.");
           break;
         }
         const before = state.images.length;
@@ -5201,7 +5628,7 @@
           break;
         }
         if (!scanned) {
-          throw new Error("The source page could not be scanned. Collected media has been kept.");
+          throw new Error(t("The source page could not be scanned. Collected media has been kept."));
         }
         const results = await browser.scripting.executeScript({
           target: { tabId: run.tabId }, func: Gallery.scrollPage,
@@ -5212,14 +5639,15 @@
         }
         const position = results && results[0] && results[0].result;
         if (!position) {
-          throw new Error("Firefox could not scroll the source page.");
+          throw new Error(t("Firefox could not scroll the source page."));
         }
         nextLinks = position.nextLinks || [];
         const marker = `${position.top}:${position.height}:${state.images.length}`;
         moreClicks += Number(Boolean(position.clickedMore));
         stable = !position.clickedMore && position.bottom && marker === lastPosition && state.images.length === before ? stable + 1 : 0;
         lastPosition = marker;
-        elements["gallery-status"].textContent = `Scanning ${hostFromUrl(run.url)} · ${state.images.length.toLocaleString()} media · scrolling page 1`;
+        elements["gallery-status"].textContent = t("Scanning {host} · {count} media · scrolling page 1",
+          { host: hostLabel(run.url), count: state.images.length.toLocaleString() });
         if (stable >= 4) {
           exhaustedSteps = false;
           break;
@@ -5230,7 +5658,7 @@
         });
       }
       if (exhaustedSteps && current()) {
-        reason = "Scrolling stopped at the collection safety limit.";
+        reason = t("Scrolling stopped at the collection safety limit.");
       }
       const visited = new Set([Gallery.pageUrl(run.url)]);
       const sourceNextUrl = fapelloProfile ? Gallery.fapelloNextPageUrl(nextLinks, run.url) : nextLinks.filter((value) => typeof value === "string" && value.trim()).map((value) => {
@@ -5241,7 +5669,8 @@
       let fetchedBytes = 0;
       while (current() && nextUrl && run.pages < maxPages && !limitReached()) {
         visited.add(nextUrl);
-        elements["gallery-status"].textContent = `Scanning page ${run.pages + 1} · ${state.images.length.toLocaleString()} media`;
+        elements["gallery-status"].textContent = t("Scanning page {page} · {count} media",
+          { page: run.pages + 1, count: state.images.length.toLocaleString() });
         const results = await browser.scripting.executeScript({
           target: { tabId: run.tabId }, func: Gallery.fetchPage, args: [nextUrl, run.url]
         });
@@ -5250,11 +5679,11 @@
         }
         const page = results && results[0] && results[0].result;
         if (!page || typeof page.html !== "string") {
-          throw new Error("Firefox could not read the next gallery page.");
+          throw new Error(t("Firefox could not read the next gallery page."));
         }
         fetchedBytes += page.bytes;
         if (fetchedBytes > 16 * 1024 * 1024) {
-          reason = "Pagination reached the 16 MB total page limit.";
+          reason = t("Pagination reached the 16 MB total page limit.");
           break;
         }
         const parsed = new DOMParser().parseFromString(page.html, "text/html");
@@ -5266,19 +5695,22 @@
         }, parsed);
         const merged = mergeScanResults([{ frameId: 0, result: scan }]);
         const previous = state.images;
+        const selectedBefore = state.selected;
         const accumulated = accumulateLiveImages(previous, merged.images, { maxImages: maxItems });
-        state.images = accumulated.images;
+        const collapsed = collapseVariantRecords(accumulated.images);
+        state.images = collapsed.images;
         state.selected = reconcileGallerySelection(previous, true);
+        carryVariantSelection(collapsed.replaced, previous, selectedBefore);
         run.pages += 1;
         markFilenamePreviewsDirty();
         renderImages();
         await saveCurrentGallery();
         if (accumulated.trimmed) {
-          reason = "The gallery reached its item or URL limit.";
+          reason = t("The gallery reached its item or URL limit.");
           break;
         }
         if (!merged.images.length) {
-          reason = "The next page exposed no media in its HTML; collection stopped there.";
+          reason = t("The next page exposed no media in its HTML; collection stopped there.");
           break;
         }
         nextUrl = fapelloProfile ? Gallery.fapelloNextPageUrl(
@@ -5287,14 +5719,14 @@
         ) : Tracker.extractNextPageUrl(parsed, nextUrl);
         if (fapelloProfile && nextUrl === Gallery.pageUrl(run.url)) nextUrl = sourceNextUrl;
         if (visited.has(nextUrl)) {
-          reason = "The Next link repeated an already collected page.";
+          reason = t("The Next link repeated an already collected page.");
           break;
         }
       }
       if (nextUrl && run.pages >= maxPages) {
-        reason = `Stopped at the ${maxPages}-page limit.`;
+        reason = t("Stopped at the {pages}-page limit.", { pages: maxPages });
       } else if (current() && nextUrl && limitReached()) {
-        reason = "The collection reached its item, URL, or time limit.";
+        reason = t("The collection reached its item, URL, or time limit.");
       }
     } catch (error) {
       reason = error.message || String(error);
@@ -5304,7 +5736,11 @@
         updateGalleryControls();
         if (run.generation === sourcePageGeneration && run.tabId === state.sourceTabId) {
           await saveCurrentGallery();
-          setNotice(`${run.stopped ? "Scan stopped." : reason} Kept ${state.images.length.toLocaleString()} media from ${run.pages} page${run.pages === 1 ? "" : "s"}. Review the selection, then download.`);
+          setNotice(t("{reason} Kept {count} media {pages}. Review the selection, then download.", {
+            reason: run.stopped ? t("Scan stopped.") : localize(reason),
+            count: state.images.length.toLocaleString(),
+            pages: tn(run.pages, "from {count} page", "from {count} pages")
+          }));
           await refreshDownloadStatuses().catch(() => undefined);
           await startLiveCapture({ skipInitialScan: true, quiet: true });
         }
@@ -5342,22 +5778,32 @@
     instagramRateLimitedUntil = now + Math.max(INSTAGRAM_RATE_LIMIT_COOLDOWN_MS, retryAfterMs);
   }
 
-  function countLabel(count, singular, plural) {
-    const value = Math.max(0, Number(count) || 0);
-    return `${value.toLocaleString()} ${value === 1 ? singular : plural || `${singular}s`}`;
+  function wholeCount(value) {
+    return Math.max(0, Number(value) || 0);
+  }
+
+  function filesText(count) {
+    const value = wholeCount(count);
+    return tn(value, "{count} file", "{count} files", { count: value.toLocaleString() });
+  }
+
+  function fromPostsText(count) {
+    const value = wholeCount(count);
+    return tn(value, "from {count} post", "from {count} posts", { count: value.toLocaleString() });
   }
 
   function instagramResultSummary(run) {
     if (!run || !run.network || !run.found) {
       return "";
     }
-    const files = countLabel(run.found, "file");
-    const posts = run.profile && Number(run.profile.posts) > 0
-      ? ` from ${countLabel(run.profile.posts, "post")}`
-      : "";
-    return run.failure
-      ? `Kept ${files}${posts} collected before Instagram stopped the requests.`
-      : `Collected ${files}${posts}.`;
+    const files = filesText(run.found);
+    const posts = run.profile && Number(run.profile.posts) > 0 ? fromPostsText(run.profile.posts) : "";
+    if (run.failure) {
+      return posts
+        ? t("Kept {files} {posts} collected before Instagram stopped the requests.", { files, posts })
+        : t("Kept {files} collected before Instagram stopped the requests.", { files });
+    }
+    return posts ? t("Collected {files} {posts}.", { files, posts }) : t("Collected {files}.", { files });
   }
 
   async function scanPage(options) {
@@ -5389,7 +5835,7 @@
     state.liveScanning = Boolean(settings.live);
     state.busy = true;
     if (!settings.preserveSelection && !state.images.length) {
-      elements["page-label"].textContent = "Scanning the current page…";
+      elements["page-label"].textContent = t("Scanning the current page…");
     }
     if (!settings.quiet) {
       setNotice("");
@@ -5399,7 +5845,7 @@
     try {
       const tab = await sourceTabForScan(settings);
       if (!tab || typeof tab.id !== "number") {
-        throw new Error("No active page was found.");
+        throw new Error(t("No active page was found."));
       }
       scanTab = tab;
       if (!scanSourceStillCurrent(settings, scanSourceGeneration)) {
@@ -5505,9 +5951,9 @@
         // Without network access the run only adds what the page already shows.
         instagramRun.network = Boolean(instagramClaimKey);
         if (instagramRun.network && settings.instagramCollections) {
-          elements["page-label"].textContent = "Collecting Instagram stories and highlights…";
+          elements["page-label"].textContent = t("Collecting Instagram stories and highlights…");
         } else if (instagramRun.network && Instagram.canCollectRelated(tab.url)) {
-          elements["page-label"].textContent = "Collecting all profile posts, carousel slides, and reels…";
+          elements["page-label"].textContent = t("Collecting all profile posts, carousel slides, and reels…");
         }
         try {
           const instagramOptions = {
@@ -5550,22 +5996,25 @@
             const frame = injected && typeof injected.stack === "string"
               ? (injected.stack.split("\n").find(Boolean) || "").replace(/@.*?(:\d+:\d+)$/, "$1")
               : "";
+            const injectedMessage = injected ? localize(String(injected.message || injected)) : "";
             const detail = injected
-              ? `${String(injected.message || injected)}${frame ? ` at ${frame}` : ""}`.slice(0, 300)
-              : !firstInstagramResult ? "Firefox did not run the collector in this tab." : "";
+              ? (frame ? t("{message} at {frame}", { message: injectedMessage, frame }) : injectedMessage).slice(0, 300)
+              : !firstInstagramResult ? t("Firefox did not run the collector in this tab.") : "";
             if (injected) console.error("AnyDownload Instagram collector failed.", injected);
             if (settings.instagramCollections) {
-              instagramWarning = `Instagram stories and highlights could not be collected; the existing results were kept.${detail ? ` (${detail})` : ""}`;
+              instagramWarning = detail
+                ? t("Instagram stories and highlights could not be collected; the existing results were kept. ({detail})", { detail })
+                : t("Instagram stories and highlights could not be collected; the existing results were kept.");
             } else if (detail) {
-              instagramWarning = `Instagram collection stopped with an error. Reload the Instagram tab and scan again. (${detail})`;
+              instagramWarning = t("Instagram collection stopped with an error. Reload the Instagram tab and scan again. ({detail})", { detail });
             }
             injectionResults = partialResults(instagramWarning);
             if (injectionResults) instagramWarning = "";
           }
         } catch (error) {
           instagramWarning = settings.instagramCollections
-            ? `Instagram stories and highlights could not be collected; the existing results were kept. (${error.message || error})`
-            : `Instagram-specific collection was unavailable. (${error.message || error})`;
+            ? t("Instagram stories and highlights could not be collected; the existing results were kept. ({detail})", { detail: errorText(error) })
+            : t("Instagram-specific collection was unavailable. ({detail})", { detail: errorText(error) });
           injectionResults = partialResults(instagramWarning);
           if (injectionResults) instagramWarning = "";
         }
@@ -5586,7 +6035,7 @@
             images: [],
             warnings: [
               instagramWarning ||
-              "Instagram did not expose media for this exact route to the current browser session."
+              t("Instagram did not expose media for this exact route to the current browser session.")
             ]
           }
         }];
@@ -5594,7 +6043,7 @@
       }
 
       if (fapFolderPage && !injectionResults) {
-        elements["page-label"].textContent = "Inspecting FapFolder video posts…";
+        elements["page-label"].textContent = t("Inspecting FapFolder video posts…");
         try {
           const fapFolderResults = await runWithProgress({
             func: collectFapFolderMediaFromPage,
@@ -5617,12 +6066,12 @@
               image && image.mediaType === "video"
             );
           } else {
-            injectionResults = partialResults("FapFolder post inspection stopped early; the videos found so far were kept.");
+            injectionResults = partialResults(t("FapFolder post inspection stopped early; the videos found so far were kept."));
           }
         } catch (error) {
-          injectionResults = partialResults(`FapFolder post inspection stopped early; the videos found so far were kept. (${error.message || error})`);
+          injectionResults = partialResults(t("FapFolder post inspection stopped early; the videos found so far were kept. ({detail})", { detail: errorText(error) }));
           if (!injectionResults) {
-            fapFolderWarning = `FapFolder post inspection was unavailable; the visible page was scanned instead. (${error.message || error})`;
+            fapFolderWarning = t("FapFolder post inspection was unavailable; the visible page was scanned instead. ({detail})", { detail: errorText(error) });
           }
         }
       }
@@ -5634,7 +6083,7 @@
         typeof YouTube.isYouTubeUrl === "function" &&
         typeof collectYouTubeMediaFromPage === "function" &&
         YouTube.isYouTubeUrl(tab.url) &&
-        /(?:[?&]v=[A-Za-z0-9_-]{11}(?:[&#]|$)|\/(?:embed|live|shorts|v)\/[A-Za-z0-9_-]{11}(?:[/?#]|$)|youtu\.be\/[A-Za-z0-9_-]{11}(?:[/?#]|$))/i.test(String(tab.url || ""))
+        YOUTUBE_VIDEO_URL.test(String(tab.url || ""))
       );
 
       const youtubeVideoIdMatch = String(tab.url || "").match(
@@ -5665,7 +6114,7 @@
       }
 
       if (youtubePage && !injectionResults) {
-        elements["page-label"].textContent = "Resolving a direct YouTube video file…";
+        elements["page-label"].textContent = t("Resolving a direct YouTube video file…");
         try {
           const youtubeResults = await browser.scripting.executeScript({
             target: { tabId: tab.id },
@@ -5690,7 +6139,7 @@
             );
           }
         } catch (error) {
-          youtubeWarning = `YouTube-specific collection was unavailable; the visible page was scanned instead. (${error.message || error})`;
+          youtubeWarning = t("YouTube-specific collection was unavailable; the visible page was scanned instead. ({detail})", { detail: errorText(error) });
         }
       }
 
@@ -5739,10 +6188,10 @@
 
       const merged = mergeScanResults(injectionResults);
       if (!merged.page) {
-        throw new Error("The page did not return scan results.");
+        throw new Error(t("The page did not return scan results."));
       }
       if (usedFrameFallback) {
-        merged.warnings.push("Some embedded frames could not be inspected; the main page was scanned.");
+        merged.warnings.push(t("Some embedded frames could not be inspected; the main page was scanned."));
       }
       if (instagramWarning) {
         merged.warnings.push(instagramWarning);
@@ -5770,7 +6219,7 @@
         }
       } catch (error) {
         state.ignoredKeys = preserveThisPage ? previousIgnoredKeys : new Set();
-        merged.warnings.push(`Firefox could not load ignored-media rules: ${error.message || error}`);
+        merged.warnings.push(t("Firefox could not load ignored-media rules: {error}", { error: errorText(error) }));
       }
       if (!scanSourceStillCurrent(settings, scanSourceGeneration)) {
         return false;
@@ -5780,14 +6229,14 @@
         inheritPreviousMetadata(merged.images, previousByIdentity);
       }
 
-      const discoveredImages = preservedInstagramFallback ? [] : merged.images;
       if (settings.instagramCollections && preserveThisPage) {
         const accumulated = accumulateLiveImages(previousImages, merged.images, {
           maxImages: MAX_DISCOVERED_IMAGES,
           maxPayloadLength: Core.MAX_BATCH_TOTAL_URL_LENGTH
         });
         if (accumulated.trimmed) {
-          merged.warnings.push(`Instagram collection results reached the ${MAX_DISCOVERED_IMAGES.toLocaleString()}-item or 2 MB safety limit.`);
+          merged.warnings.push(t("Instagram collection results reached the {count}-item or 2 MB safety limit.",
+            { count: MAX_DISCOVERED_IMAGES.toLocaleString() }));
         }
         merged.images = accumulated.images;
       } else if (preserveThisPage) {
@@ -5799,21 +6248,31 @@
           preferExisting: instagramPage && !instagramRun.network
         });
         if (accumulated.trimmed) {
-          merged.warnings.push(`Automatic live updates reached the ${MAX_DISCOVERED_IMAGES.toLocaleString()}-item or 2 MB safety limit.`);
+          merged.warnings.push(t("Automatic live updates reached the {count}-item or 2 MB safety limit.",
+            { count: MAX_DISCOVERED_IMAGES.toLocaleString() }));
         }
         merged.images = accumulated.images;
       }
 
+      // One picture exposed in several sizes is listed once, as its largest file.
+      const collapsed = collapseVariantRecords(merged.images);
+      merged.images = collapsed.images;
+
       // After a run that showed results while it worked, selection changes
       // made meanwhile are kept; new media is selected as usual.
       const shownImages = state.images;
+      const selectedBefore = state.selected;
       state.images = merged.images;
       markFilenamePreviewsDirty();
       if (progressContext.shown) {
         carryDownloadStatuses(state.images, shownImages);
         state.selected = reconcileGallerySelection(shownImages, true);
+        carryVariantSelection(collapsed.replaced, shownImages, selectedBefore);
       } else {
         state.selected = reconcileGallerySelection(previousImages, preserveThisPage);
+        if (preserveThisPage) {
+          carryVariantSelection(collapsed.replaced, previousImages, selectedBefore);
+        }
       }
       state.scanWarnings = merged.warnings;
       state.pageTitle = merged.page.pageTitle || "";
@@ -5835,7 +6294,7 @@
       try {
         await refreshDownloadStatuses({ render: false });
       } catch (error) {
-        merged.warnings.push(`Completed-download status is temporarily unavailable: ${error.message || error}`);
+        merged.warnings.push(t("Completed-download status is temporarily unavailable: {error}", { error: errorText(error) }));
       }
 
       if (!state.hasStoredFolder) {
@@ -5847,45 +6306,60 @@
         ? merged.images.filter((image) => !previousByIdentity.has(mediaIdentityKey(image))).length
         : 0;
       const instagramSummary = instagramResultSummary(instagramRun);
+      // Collector warnings arrive in English and are joined into one notice,
+      // so each one is translated on its own first.
+      const warnings = merged.warnings.map((warning) => localize(warning));
+      const foundCount = { count: merged.images.length.toLocaleString() };
       if (instagramRun.failure) {
         setNotice(
-          [...merged.warnings, instagramSummary].filter(Boolean).join(" "),
+          [...warnings, instagramSummary].filter(Boolean).join(" "),
           instagramRun.found ? "warning" : "error"
         );
       } else if (collectorStopped) {
         setNotice(
-          `Stopped scanning. Kept ${countLabel(merged.images.length, "media item")} found so far.${merged.warnings.length ? ` ${merged.warnings.join(" ")}` : ""}`,
-          merged.warnings.length ? "warning" : "success"
+          [tn(merged.images.length,
+            "Stopped scanning. Kept {count} media item found so far.",
+            "Stopped scanning. Kept {count} media items found so far.", foundCount), ...warnings].join(" "),
+          warnings.length ? "warning" : "success"
         );
-      } else if (merged.warnings.length) {
-        setNotice([instagramSummary, ...merged.warnings].filter(Boolean).join(" "), "warning");
+      } else if (warnings.length) {
+        setNotice([instagramSummary, ...warnings].filter(Boolean).join(" "), "warning");
       } else if (instagramProfileCollection && instagramProfileCollection.complete) {
         setNotice(
-          `Collected the account’s full post and reels history: ${countLabel(instagramRun.found, "file")} from ${countLabel(instagramProfileCollection.posts, "post")}, including carousel slides.`,
+          t("Collected the account’s full post and reels history: {files} {posts}, including carousel slides.",
+            { files: filesText(instagramRun.found), posts: fromPostsText(instagramProfileCollection.posts) }),
           "success"
         );
-      } else if (settings.live && addedCount) {
+      } else if (settings.live && addedCount && !galleryCollection) {
+        // Load entire page reports its progress in the status line instead.
         setNotice(
-          `Automatic live updates added ${addedCount.toLocaleString()} new media item${addedCount === 1 ? "" : "s"}. Keep scrolling to load more.`,
+          tn(addedCount,
+            "Automatic live updates added {count} new media item. Keep scrolling to load more.",
+            "Automatic live updates added {count} new media items. Keep scrolling to load more.",
+            { count: addedCount.toLocaleString() }),
           "success"
         );
       } else if (instagramCollectionSucceeded && merged.images.length && !merged.warnings.length) {
         setNotice(
-          "Collected the active story and available highlights with the current Instagram session.",
+          t("Collected the active story and available highlights with the current Instagram session."),
           "success"
         );
       } else if (fapFolderCollectionSucceeded && !merged.warnings.length) {
         setNotice(
-          `Found ${merged.images.length.toLocaleString()} direct video file${merged.images.length === 1 ? "" : "s"} inside the loaded FapFolder posts.`,
+          tn(merged.images.length,
+            "Found {count} direct video file inside the loaded FapFolder posts.",
+            "Found {count} direct video files inside the loaded FapFolder posts.", foundCount),
           "success"
         );
       } else if (youtubeCollectionSucceeded && !merged.warnings.length) {
         setNotice(
-          `Found ${merged.images.length.toLocaleString()} complete YouTube video file${merged.images.length === 1 ? "" : "s"} with audio.`,
+          tn(merged.images.length,
+            "Found {count} complete YouTube video file with audio.",
+            "Found {count} complete YouTube video files with audio.", foundCount),
           "success"
         );
       } else if (!merged.images.length) {
-        setNotice("No downloadable media is currently exposed on this page. Automatic live updates will keep watching for it.");
+        setNotice(t("No downloadable media is currently exposed on this page. Automatic live updates will keep watching for it."));
       }
       succeeded = true;
     } catch (error) {
@@ -5908,23 +6382,23 @@
         state.instagramCollectionFilter = "all";
         state.instagramCollectionMode = false;
         updateInstagramCollectionFilterUi();
-        elements["page-label"].textContent = "This page cannot be scanned";
+        elements["page-label"].textContent = t("This page cannot be scanned");
       }
-      const message = error && error.message ? error.message : String(error);
+      const message = errorText(error);
       if (sidebarMode && scanTab && !isNormalSidebarTab(scanTab)) {
         showProtectedSidebarPage(scanTab);
       } else if (sidebarMode && !state.sidebarHasBroadAccess) {
         revealSidebarFollowPermission();
         setNotice(
-          `AnyDownload needs site access to follow this tab automatically. Click Enable auto-follow, or reopen AnyDownload on this page for one-time access. (${message})`,
+          t("AnyDownload needs site access to follow this tab automatically. Click Enable auto-follow, or reopen AnyDownload on this page for one-time access. ({message})", { message }),
           "error"
         );
       } else {
         const guidance = Number.isInteger(state.sourceTabId)
           ? sidebarMode
-            ? "Firefox could not inspect the active page. Wait for it to finish loading; automatic updates will retry after the page changes."
-            : "The source tab is unavailable, navigated, or no longer grants temporary access. Return to the page and click AnyDownload again."
-          : "Firefox blocks scanning on internal pages, its PDF viewer, and protected Mozilla pages. Open a normal website and try again.";
+            ? t("Firefox could not inspect the active page. Wait for it to finish loading; automatic updates will retry after the page changes.")
+            : t("The source tab is unavailable, navigated, or no longer grants temporary access. Return to the page and click AnyDownload again.")
+          : t("Firefox blocks scanning on internal pages, its PDF viewer, and protected Mozilla pages. Open a normal website and try again.");
         setNotice(`${guidance} (${message})`, "error");
       }
     } finally {
@@ -5963,7 +6437,7 @@
     });
     if (state.busy || !images.length) {
       if (!state.busy) {
-        setNotice("No downloadable media files are selected.", "error");
+        setNotice(t("No downloadable media files are selected."), "error");
       }
       return;
     }
@@ -5982,7 +6456,7 @@
     let youtubePermissionPromise = Promise.resolve(true);
     if (images.some((image) => image && image.sourceProvider === "youtube")) {
       if (!browser.permissions || typeof browser.permissions.request !== "function") {
-        setNotice("This Firefox build cannot grant the YouTube access needed to refresh expiring video links.", "error");
+        setNotice(t("This Firefox build cannot grant the YouTube access needed to refresh expiring video links."), "error");
         return;
       }
       try {
@@ -5992,7 +6466,7 @@
           origins: ["https://www.youtube.com/*"]
         });
       } catch (error) {
-        setNotice(`Firefox could not request YouTube access. (${error.message || error})`, "error");
+        setNotice(t("Firefox could not request YouTube access. ({error})", { error: errorText(error) }), "error");
         return;
       }
     }
@@ -6000,14 +6474,15 @@
     state.busy = true;
     setNotice(
       images.some((image) => image && image.sourceProvider === "youtube")
-        ? "Allow access to YouTube so expiring video links can be refreshed when the queue starts or retries."
-        : `Adding ${images.length.toLocaleString()} download${images.length === 1 ? "" : "s"} to the queue…`
+        ? t("Allow access to YouTube so expiring video links can be refreshed when the queue starts or retries.")
+        : tn(images.length, "Adding {count} download to the queue…", "Adding {count} downloads to the queue…",
+          { count: images.length.toLocaleString() })
     );
     renderImages();
 
     try {
       if (!await youtubePermissionPromise) {
-        throw new Error("YouTube access was not granted, so no video was queued.");
+        throw new Error(t("YouTube access was not granted, so no video was queued."));
       }
       const storedSettings = {
         askForSingle: elements["ask-single-input"].checked,
@@ -6033,7 +6508,7 @@
           !isImageIgnored(image);
       });
       if (!images.length) {
-        setNotice("No downloadable media files are selected.", "error");
+        setNotice(t("No downloadable media files are selected."), "error");
         return;
       }
       state.hasStoredFolder = true;
@@ -6051,7 +6526,7 @@
           items
         });
         if (!part || !part.ok) {
-          const error = part && (part.error || part.errors?.[0]?.error) || "Firefox did not start the downloads.";
+          const error = part && (part.error || part.errors?.[0]?.error) || t("Firefox did not start the downloads.");
           if (!offset) throw new Error(error);
           result.failed += downloadItems.length - offset;
           result.errors.push({ index: offset, error });
@@ -6075,10 +6550,15 @@
       if (queueNotice) {
         setNotice(queueNotice.message, queueNotice.type);
       } else {
-        const firstError = result.errors && result.errors[0] ? ` First problem: ${result.errors[0].error}` : "";
+        const started = result.started.toLocaleString();
+        const counts = { started, total: result.total.toLocaleString(), failed: result.failed.toLocaleString() };
         const message = result.failed
-          ? `Started ${result.started.toLocaleString()} of ${result.total.toLocaleString()} downloads. ${result.failed.toLocaleString()} could not be started.${firstError}`
-          : `Started ${result.started.toLocaleString()} download${result.started === 1 ? "" : "s"} in Downloads/${result.folder}.`;
+          ? result.errors && result.errors[0]
+            ? t("Started {started} of {total} downloads. {failed} could not be started. First problem: {problem}",
+              { ...counts, problem: localize(String(result.errors[0].error)) })
+            : t("Started {started} of {total} downloads. {failed} could not be started.", counts)
+          : tn(result.started, "Started {count} download in Downloads/{folder}.", "Started {count} downloads in Downloads/{folder}.",
+            { count: started, folder: result.folder });
         setNotice(message, result.failed ? "error" : "success");
       }
       await refreshDownloadStatuses({ render: false }).catch(() => undefined);
@@ -6095,8 +6575,10 @@
     return requestDownloads(selectedDownloadableImages());
   }
 
+  // Like setNotice, this also shows errors that Immich and the integration
+  // client report in English.
   function uploadPickerError(message = "") {
-    elements["upload-destination-error"].textContent = message;
+    elements["upload-destination-error"].textContent = localize(message);
     elements["upload-destination-error"].hidden = !message;
   }
 
@@ -6108,13 +6590,13 @@
     const select = elements["upload-album-select"];
     const library = document.createElement("option");
     library.value = "";
-    library.textContent = "Library — no album";
+    library.textContent = t("Library — no album");
     select.replaceChildren(library);
     const savedId = preferredId || selectedUploadConnection()?.defaultAlbumId || "";
     if (savedId) {
       const saved = document.createElement("option");
       saved.value = savedId;
-      saved.textContent = preferredName || "Saved default album — refreshing…";
+      saved.textContent = preferredName || t("Saved default album — refreshing…");
       select.append(saved);
       select.value = savedId;
     } else {
@@ -6127,7 +6609,7 @@
     elements["upload-connection-select"].disabled = uploadPickerBusy || !uploadConnections.length;
     elements["upload-album-select"].disabled = uploadPickerBusy || !connection;
     elements["confirm-upload-destination-button"].disabled = uploadPickerBusy || !connection || !uploadPickerItems.length;
-    elements["confirm-upload-destination-button"].textContent = uploadPickerBusy ? "Preparing…" : "Upload selected";
+    elements["confirm-upload-destination-button"].textContent = uploadPickerBusy ? t("Preparing…") : t("Upload selected");
   }
 
   async function refreshUploadAlbumOptions(connection, preferredId = "") {
@@ -6153,15 +6635,15 @@
     if (state.incognito || state.busy || galleryCollection) return;
     const images = selectedDownloadableImages();
     if (/^https:\/\/web\.telegram\.org\//i.test(state.pageUrl)) {
-      setNotice("Download Telegram media first, then select the saved files in Uploads.", "error");
+      setNotice(t("Download Telegram media first, then select the saved files in Uploads."), "error");
       return;
     }
     if (!images.length || images.length > 500) {
-      setNotice("Choose between 1 and 500 images or videos to upload.", "error");
+      setNotice(t("Choose between 1 and 500 images or videos to upload."), "error");
       return;
     }
     if (images.some((item) => item && item.sourceProvider === "youtube")) {
-      setNotice("Download YouTube videos first, then choose the saved file from Uploads. Expiring YouTube provider links cannot be sent directly to Immich.", "error");
+      setNotice(t("Download YouTube videos first, then choose the saved file from Uploads. Expiring YouTube provider links cannot be sent directly to Immich."), "error");
       return;
     }
     const template = requireValidFilenameTemplate();
@@ -6172,20 +6654,25 @@
       result[item.mediaType] += 1;
       return result;
     }, { image: 0, video: 0 });
-    elements["upload-destination-summary"].textContent = [
-      counts.image ? `${counts.image.toLocaleString()} image${counts.image === 1 ? "" : "s"}` : "",
-      counts.video ? `${counts.video.toLocaleString()} video${counts.video === 1 ? "" : "s"}` : ""
-    ].filter(Boolean).join(" and ") + " ready to upload.";
+    const imagesReady = counts.image
+      ? tn(counts.image, "{count} image", "{count} images", { count: counts.image.toLocaleString() })
+      : "";
+    const videosReady = counts.video
+      ? tn(counts.video, "{count} video", "{count} videos", { count: counts.video.toLocaleString() })
+      : "";
+    elements["upload-destination-summary"].textContent = imagesReady && videosReady
+      ? t("{images} and {videos} ready to upload.", { images: imagesReady, videos: videosReady })
+      : t("{files} ready to upload.", { files: imagesReady || videosReady });
     elements["upload-destination-dialog"].showModal();
     elements["upload-destination-dialog"].focus({ preventScroll: true });
     uploadPickerError();
     uploadPickerBusy = true;
     renderUploadPicker();
     try {
-      if (!Integrations || !Immich) throw new Error("Immich uploads are unavailable. Reopen AnyDownload and try again.");
+      if (!Integrations || !Immich) throw new Error(t("Immich uploads are unavailable. Reopen AnyDownload and try again."));
       uploadClient ||= Integrations.create(browser);
       const account = await uploadClient.status();
-      if (!account.signedIn) throw new Error("Sign in on the Account page before uploading to Immich.");
+      if (!account.signedIn) throw new Error(t("Sign in on the Account page before uploading to Immich."));
       uploadConnections = await uploadClient.list();
       const select = elements["upload-connection-select"];
       select.replaceChildren(...uploadConnections.map((connection) => {
@@ -6197,10 +6684,10 @@
       if (!uploadConnections.length) {
         const option = document.createElement("option");
         option.value = "";
-        option.textContent = "No connected Immich servers";
+        option.textContent = t("No connected Immich servers");
         select.append(option);
         select.value = "";
-        throw new Error("Connect an Immich server in Integrations before uploading.");
+        throw new Error(t("Connect an Immich server in Integrations before uploading."));
       }
       select.value = uploadConnections[0].id;
       seedUploadAlbums();
@@ -6208,7 +6695,7 @@
         await refreshUploadAlbumOptions(uploadConnections[0]);
       } catch (error) {
         elements["upload-album-select"].value = "";
-        uploadPickerError(`Albums could not be refreshed. Library upload remains available. (${error && error.message ? error.message : error})`);
+        uploadPickerError(t("Albums could not be refreshed. Library upload remains available. ({error})", { error: errorText(error) }));
       }
     } catch (error) {
       uploadConnections = [];
@@ -6231,7 +6718,7 @@
       await refreshUploadAlbumOptions(connection);
     } catch (error) {
       elements["upload-album-select"].value = "";
-      uploadPickerError(`Albums could not be refreshed. Library upload remains available. (${error && error.message ? error.message : error})`);
+      uploadPickerError(t("Albums could not be refreshed. Library upload remains available. ({error})", { error: errorText(error) }));
     } finally {
       uploadPickerBusy = false;
       renderUploadPicker();
@@ -6248,14 +6735,14 @@
       ...hostPermissionPatternsForImages(uploadPickerItems)]);
     let permission;
     try { permission = browser.permissions.request({ origins: [...origins] }); }
-    catch (_error) { uploadPickerError("Firefox could not request access to the server and source media hosts."); return; }
+    catch (_error) { uploadPickerError(t("Firefox could not request access to the server and source media hosts.")); return; }
     const id = createPreviewId();
     const key = `uploadJobRequest:${id}`;
     uploadPickerBusy = true;
     uploadPickerError();
     renderUploadPicker();
     try {
-      if (!await permission) throw new Error("Server and source-media access is required to upload to Immich.");
+      if (!await permission) throw new Error(t("Server and source-media access is required to upload to Immich."));
       await browser.storage.session.set({ [key]: {
         createdAt: Date.now(), incognito: false, autoStart: true,
         connectionId: connection.id, albumId,
@@ -6266,7 +6753,7 @@
       showWorkspace("upload", `request=${encodeURIComponent(id)}`);
     } catch (error) {
       await browser.storage.session.remove(key).catch(() => undefined);
-      uploadPickerError(error && error.message ? error.message : "Firefox could not start the upload. Please try again.");
+      uploadPickerError(error && error.message ? error.message : t("Firefox could not start the upload. Please try again."));
     } finally {
       uploadPickerBusy = false;
       renderUploadPicker();
@@ -6277,11 +6764,14 @@
     try {
       const granted = await permissionPromise;
       if (!granted) {
-        throw new Error("Site access was not granted, so no archive was created.");
+        throw new Error(t("Site access was not granted, so no archive was created."));
       }
 
       setNotice(
-        `Preparing Archive Progress for ${images.length.toLocaleString()} original image${images.length === 1 ? "" : "s"}…`
+        tn(images.length,
+          "Preparing Archive Progress for {count} original image…",
+          "Preparing Archive Progress for {count} original images…",
+          { count: images.length.toLocaleString() })
       );
       const storedSettings = {
         askForSingle: elements["ask-single-input"].checked,
@@ -6303,7 +6793,7 @@
         !isImageIgnored(image)
       );
       if (!images.length) {
-        throw new Error("No non-ignored images are selected.");
+        throw new Error(t("No non-ignored images are selected."));
       }
 
       state.hasStoredFolder = true;
@@ -6335,7 +6825,10 @@
         throw error;
       }
       setNotice(
-        `Opened Archive Progress for ${images.length.toLocaleString()} selected image${images.length === 1 ? "" : "s"}.`,
+        tn(images.length,
+          "Opened Archive Progress for {count} selected image.",
+          "Opened Archive Progress for {count} selected images.",
+          { count: images.length.toLocaleString() }),
         "success"
       );
     } catch (error) {
@@ -6348,23 +6841,23 @@
 
   function downloadSelectedArchive() {
     if (/^https:\/\/web\.telegram\.org\//i.test(state.pageUrl)) {
-      setNotice("Download Telegram photos as individual files. Direct Telegram ZIP creation is not supported.", "error");
+      setNotice(t("Download Telegram photos as individual files. Direct Telegram ZIP creation is not supported."), "error");
       return undefined;
     }
     const selected = selectedDownloadableImages();
     if (state.busy || !selected.length) {
       if (!state.busy) {
-        setNotice("No non-ignored images are selected.", "error");
+        setNotice(t("No non-ignored images are selected."), "error");
       }
       return undefined;
     }
     if (selected.some((item) => mediaTypeFor(item) === "video")) {
-      setNotice("ZIP archives currently support images only. Clear the selected videos and try again.", "error");
+      setNotice(t("ZIP archives currently support images only. Clear the selected videos and try again."), "error");
       return undefined;
     }
     const images = selected;
     if (images.length > 2000) {
-      setNotice("Choose at most 2,000 images for one ZIP archive.", "error");
+      setNotice(t("Choose at most 2,000 images for one ZIP archive."), "error");
       return undefined;
     }
 
@@ -6384,7 +6877,7 @@
     let permissionPromise = Promise.resolve(true);
     if (origins.length) {
       if (!browser.permissions || typeof browser.permissions.request !== "function") {
-        setNotice("This Firefox build cannot grant the site access needed to create an archive.", "error");
+        setNotice(t("This Firefox build cannot grant the site access needed to create an archive."), "error");
         return undefined;
       }
       try {
@@ -6392,7 +6885,7 @@
         // host access only while handling an explicit user action.
         permissionPromise = browser.permissions.request({ origins });
       } catch (error) {
-        setNotice(`Firefox could not request access to the selected image sites. (${error.message || error})`, "error");
+        setNotice(t("Firefox could not request access to the selected image sites. ({error})", { error: errorText(error) }), "error");
         return undefined;
       }
     }
@@ -6400,8 +6893,8 @@
     state.busy = true;
     setNotice(
       origins.length
-        ? "Allow access to the selected image sites to build the ZIP locally."
-        : "Building the ZIP locally…"
+        ? t("Allow access to the selected image sites to build the ZIP locally.")
+        : t("Building the ZIP locally…")
     );
     renderImages();
     return finishArchiveDownload(images, folder, permissionPromise, template.value);
@@ -6425,8 +6918,8 @@
     button.hidden = !instagramPage;
     button.disabled = state.busy;
     button.textContent = state.instagramCollectionMode
-      ? "Refresh stories & highlights"
-      : "Stories & highlights";
+      ? t("Refresh stories & highlights")
+      : t("Stories & highlights");
   }
 
   function stopLiveCapture(message, type) {
@@ -6448,7 +6941,7 @@
 
   async function liveFingerprintForSource() {
     if (!Number.isInteger(state.sourceTabId)) {
-      throw new Error("No source tab is available for automatic updates.");
+      throw new Error(t("No source tab is available for automatic updates."));
     }
     const results = await browser.scripting.executeScript({
       target: { tabId: state.sourceTabId },
@@ -6457,7 +6950,7 @@
     });
     const value = results && results[0] && results[0].result;
     if (!value || typeof value.fingerprint !== "string") {
-      throw new Error("The page did not return a live-gallery fingerprint.");
+      throw new Error(t("The page did not return a live-gallery fingerprint."));
     }
     return value;
   }
@@ -6547,9 +7040,11 @@
       if (!state.liveCapture || generation !== liveCaptureGeneration) {
         return;
       }
-      liveRetryNoticeText =
-        `Automatic live updates are temporarily unavailable and will retry. (${error.message || error})`;
-      setNotice(liveRetryNoticeText, "error");
+      // Kept as shown, so the notice can be cleared once updates work again.
+      liveRetryNoticeText = setNotice(
+        t("Automatic live updates are temporarily unavailable and will retry. ({error})", { error: errorText(error) }),
+        "error"
+      );
       scheduleLiveCapturePoll(generation, LIVE_RETRY_INTERVAL_MS);
     }
   }
@@ -6569,7 +7064,7 @@
     liveCaptureGeneration += 1;
     const generation = liveCaptureGeneration;
     if (!options || !options.quiet) {
-      setNotice("Automatic live updates are on. Newly exposed media will appear here.", "success");
+      setNotice(t("Automatic live updates are on. Newly exposed media will appear here."), "success");
     }
 
     try {
@@ -6600,9 +7095,11 @@
       if (!state.liveCapture || generation !== liveCaptureGeneration) {
         return false;
       }
-      liveRetryNoticeText =
-        `Automatic live updates are temporarily unavailable and will retry. (${error.message || error})`;
-      setNotice(liveRetryNoticeText, "error");
+      // Kept as shown, so the notice can be cleared once updates work again.
+      liveRetryNoticeText = setNotice(
+        t("Automatic live updates are temporarily unavailable and will retry. ({error})", { error: errorText(error) }),
+        "error"
+      );
       scheduleLiveCapturePoll(generation, LIVE_RETRY_INTERVAL_MS);
       return true;
     }
@@ -6610,7 +7107,7 @@
 
   async function collectInstagramCollections() {
     if (!window.confirm(
-      "Collect the profile owner's active story and exposed highlights? Instagram may record story access as a view."
+      t("Collect the profile owner's active story and exposed highlights? Instagram may record story access as a view.")
     )) {
       return;
     }
@@ -6734,8 +7231,8 @@
         request.generation === sidebarFollowGeneration
       ) {
         resetSidebarPageState(
-          "The active tab is unavailable",
-          `Firefox could not read the active tab. The sidebar will retry when its page changes. (${error.message || error})`,
+          t("The active tab is unavailable"),
+          t("Firefox could not read the active tab. The sidebar will retry when its page changes. ({error})", { error: errorText(error) }),
           "error"
         );
       }
@@ -6779,8 +7276,8 @@
     } catch (error) {
       if (generation === sidebarFollowGeneration) {
         resetSidebarPageState(
-          "The active tab is unavailable",
-          `Firefox could not read the active tab. (${error.message || error})`,
+          t("The active tab is unavailable"),
+          t("Firefox could not read the active tab. ({error})", { error: errorText(error) }),
           "error"
         );
       }
@@ -6797,7 +7294,7 @@
     const tabs = await browser.tabs.query(query);
     const tab = tabs[0];
     if (!tab) {
-      resetSidebarPageState("No active page", "No active page was found in this Firefox window.", "error");
+      resetSidebarPageState(t("No active page"), t("No active page was found in this Firefox window."), "error");
       return;
     }
     if (!Number.isInteger(state.sidebarWindowId) && Number.isInteger(tab.windowId)) {
@@ -6828,17 +7325,17 @@
       updateSidebarFollowButton();
       if (!granted) {
         setNotice(
-          "Site access was not granted. The sidebar can still scan pages opened through AnyDownload, but it cannot follow every tab automatically.",
+          t("Site access was not granted. The sidebar can still scan pages opened through AnyDownload, but it cannot follow every tab automatically."),
           "error"
         );
         return;
       }
-      setNotice("Automatic sidebar updates are enabled for normal websites.", "success");
+      setNotice(t("Automatic sidebar updates are enabled for normal websites."), "success");
       await scanCurrentSidebarTab();
     } catch (error) {
       state.sidebarPermissionNeeded = true;
       updateSidebarFollowButton();
-      setNotice(`Firefox could not request site access. (${error.message || error})`, "error");
+      setNotice(t("Firefox could not request site access. ({error})", { error: errorText(error) }), "error");
     } finally {
       if (!button.hidden) {
         button.disabled = false;
@@ -6855,7 +7352,8 @@
       if (generation !== sourcePageGeneration) {
         return;
       }
-      if (state.busy) {
+      // Load entire page scans the page itself; a second scan would cut it short.
+      if (state.busy || galleryCollection) {
         scheduleSourceRescan(generation);
         return;
       }
@@ -6883,7 +7381,7 @@
           state.sourceTabId = null;
           state.sourceWindowId = null;
         } else if (state.liveCapture) {
-          stopLiveCapture("Automatic live updates stopped because the source tab was closed.", "error");
+          stopLiveCapture(t("Automatic live updates stopped because the source tab was closed."), "error");
         }
       });
     }
@@ -6936,8 +7434,8 @@
           if (galleryContext && galleryContext.siteKey === state.siteKey && nextProfileKey &&
             galleryContext.profileKey && nextProfileKey !== galleryContext.profileKey) {
             resetSidebarPageState(
-              tab && tab.title || "Loading another profile…",
-              "Opened another profile. The previous profile's media will be cleared from this collection."
+              tab && tab.title || t("Loading another profile…"),
+              t("Opened another profile. The previous profile's media will be cleared from this collection.")
             );
           } else if (state.siteKey && Core.siteKeyForUrl(nextUrl) === state.siteKey &&
             !/^https:\/\/web\.telegram\.org\//i.test(nextUrl)) {
@@ -6945,12 +7443,12 @@
             state.pageScopeKey = nextPageScopeKey;
             state.pageTitle = tab && tab.title || state.pageTitle;
             elements["page-label"].textContent = state.pageTitle;
-            setNotice("Saved gallery kept while the next page loads.");
+            setNotice(t("Saved gallery kept while the next page loads."));
             renderImages();
           } else {
             resetSidebarPageState(
-              tab && tab.title ? tab.title : "The source page changed",
-              "The source page changed. Its gallery was saved for this website. Open AnyDownload on the loaded page if Firefox needs site access."
+              tab && tab.title ? tab.title : t("The source page changed"),
+              t("The source page changed. Its gallery was saved for this website. Open AnyDownload on the loaded page if Firefox needs site access.")
             );
           }
         }
@@ -6963,7 +7461,7 @@
     if (sidebarMode && browser.tabs && browser.tabs.onActivated) {
       browser.tabs.onActivated.addListener((activeInfo) => {
         handleSidebarTabActivated(activeInfo).catch((error) => {
-          setNotice(`The sidebar could not follow the active tab. (${error.message || error})`, "error");
+          setNotice(t("The sidebar could not follow the active tab. ({error})", { error: errorText(error) }), "error");
         });
       });
     }
@@ -6985,7 +7483,7 @@
       updateSidebarFollowButton();
       if (showRemovalNotice && previouslyGranted && !state.sidebarHasBroadAccess) {
         setNotice(
-          "Automatic sidebar updates are off because site access was removed. Enable auto-follow to turn them back on.",
+          t("Automatic sidebar updates are off because site access was removed. Enable auto-follow to turn them back on."),
           "error"
         );
       }
@@ -7123,6 +7621,10 @@
       });
     }
     elements["stop-gallery-button"].addEventListener("click", stopGalleryCollection);
+    elements["load-entire-page-button"].addEventListener("click", () => {
+      hidePanel("collection-actions-panel");
+      return collectGallery().catch((error) => setNotice(error.message || String(error), "error"));
+    });
     elements["notice-dismiss-button"].addEventListener("click", dismissNotice);
     elements["refresh-media-button"].addEventListener("click", () => {
       hidePanel("collection-actions-panel");
@@ -7160,7 +7662,7 @@
       if (open) {
         elements["tracker-interval-select"].focus();
         refreshTrackerStatus(true).catch((error) => {
-          elements["tracker-status"].textContent = error && error.message ? error.message : String(error);
+          elements["tracker-status"].textContent = errorText(error);
           elements["tracker-status"].classList.add("error");
         });
       }
@@ -7266,11 +7768,13 @@
         .filter((image) => downloadStatusFor(image) !== "downloaded" && imageCanBeSelected(image))
         .map((image) => image.url));
       state.explicitRedownloads.clear();
+      handSelectedUrls.clear();
       renderImages();
     });
     elements["select-none-button"].addEventListener("click", () => {
       state.selected.clear();
       state.explicitRedownloads.clear();
+      handSelectedUrls.clear();
       renderImages();
     });
     elements["archive-footer-button"].addEventListener("click", () => {
@@ -7325,12 +7829,13 @@
   }
 
   async function initializeTrackerEditor() {
-    if (browser.extension && browser.extension.inIncognitoContext) throw new Error("Trackers cannot be edited in private windows.");
-    if (editTrackerId.length > 200) throw new Error("This tracker link is invalid.");
+    if (browser.extension && browser.extension.inIncognitoContext) throw new Error(t("Trackers cannot be edited in private windows."));
+    if (editTrackerId.length > 200) throw new Error(t("This tracker link is invalid."));
     const response = await browser.runtime.sendMessage({ type: "GET_TRACKERS" });
     const tracker = response && response.ok && Array.isArray(response.trackers) && response.trackers.find((item) => item.id === editTrackerId);
-    if (!tracker || !Gallery.pageUrl(tracker.url)) throw new Error("This tracker no longer exists. Open Trackers to choose another one.");
+    if (!tracker || !Gallery.pageUrl(tracker.url)) throw new Error(t("This tracker no longer exists. Open Trackers to choose another one."));
     document.documentElement.classList.add("tracker-editor");
+    elements["photos-only-help"].textContent = TRACKER_PHOTOS_ONLY_HELP;
     setIncognitoContext(false);
     state.tracker = tracker;
     state.pageUrl = tracker.url;
@@ -7338,7 +7843,7 @@
     state.pageTitle = tracker.pageTitle || hostFromUrl(tracker.url);
     state.trackerPageUrl = tracker.url;
     state.hasStoredFolder = true;
-    elements["page-label"].textContent = `Edit tracker · ${state.pageTitle}`;
+    elements["page-label"].textContent = t("Edit tracker · {title}", { title: state.pageTitle });
     elements["gallery-status"].textContent = tracker.url;
     elements["editor-source-link"].href = Gallery.pageUrl(tracker.url);
     elements["editor-source-link"].hidden = false;
@@ -7350,7 +7855,7 @@
     updateSmartFilterButton();
     elements["tracker-panel"].removeAttribute("popover");
     elements["tracker-button"].setAttribute("aria-expanded", "true");
-    elements["action-detail"].textContent = `Downloads/${tracker.folder}`;
+    elements["action-detail"].textContent = t("Downloads/{folder}", { folder: tracker.folder });
     updateFilenameTemplateUi();
     elements["tracker-interval-select"].focus();
   }
@@ -7377,7 +7882,7 @@
     } catch (_error) {
       if (revision === trackerCreatorRevision) {
         elements["tracker-page-retry"].hidden = false;
-        setNotice("Could not check saved trackers. Retry before saving this page.", "error");
+        setNotice(t("Could not check saved trackers. Retry before saving this page."), "error");
       }
     } finally {
       if (revision === trackerCreatorRevision) {
@@ -7390,20 +7895,21 @@
   async function initializeTrackerCreator() {
     const current = await browser.tabs.getCurrent();
     if (browser.extension?.inIncognitoContext || current?.incognito) {
-      throw new Error("Trackers are unavailable in private windows.");
+      throw new Error(t("Trackers are unavailable in private windows."));
     }
     let source;
     if (Number.isInteger(launchSourceTabId)) {
       try { source = await browser.tabs.get(launchSourceTabId); } catch (_error) { /* A URL can still be entered when the source tab has closed. */ }
-      if (source?.incognito) throw new Error("Trackers are unavailable in private windows.");
+      if (source?.incognito) throw new Error(t("Trackers are unavailable in private windows."));
     }
     document.documentElement.classList.add("tracker-editor", "tracker-creator");
+    elements["photos-only-help"].textContent = TRACKER_PHOTOS_ONLY_HELP;
     setIncognitoContext(false);
     elements["skip-to-content"].href = "#tracker-page-input";
     state.busy = false;
     state.tracker = null;
-    elements["page-label"].textContent = "Add tracker";
-    elements["gallery-status"].textContent = "Choose a page, check interval, and action for new media.";
+    elements["page-label"].textContent = t("Add tracker");
+    elements["gallery-status"].textContent = t("Choose a page, check interval, and action for new media.");
     elements["tracker-page-field"].hidden = false;
     elements["tracker-page-input"].value = Gallery.pageUrl(source?.url) || "";
     elements["tracker-panel"].removeAttribute("popover");
@@ -7427,14 +7933,14 @@
       const invalid = Boolean(elements["tracker-page-input"].value.trim()) && !state.pageUrl;
       elements["tracker-page-input"].setAttribute("aria-invalid", String(invalid));
       if (invalid) {
-        elements["tracker-status"].textContent = "Enter a full HTTP or HTTPS page URL without a username or password.";
+        elements["tracker-status"].textContent = t("Enter a full HTTP or HTTPS page URL without a username or password.");
         elements["tracker-status"].classList.add("error");
       }
     });
     await updateTrackerCreatorUrl();
     updateTrackerUi();
     updateFilenameTemplateUi();
-    elements["action-detail"].textContent = `Downloads/${folderStatus().value || ""}`;
+    elements["action-detail"].textContent = t("Downloads/{folder}", { folder: folderStatus().value || "" });
     for (const view of navigationWorkspaces) {
       const button = elements[workspaces[view][0]];
       button.classList.toggle("current", view === "tracking");
@@ -7446,7 +7952,7 @@
 
   async function initialize() {
     cacheElements();
-    applySmartFiltersToControls(Filters.DEFAULT_FILTERS);
+    applySmartFiltersToControls(DEFAULT_MANAGER_FILTERS);
     elements["filename-template-input"].value = Templates.DEFAULT_TEMPLATE;
     updateFilenameTemplateUi();
     updateSidebarFollowButton();
@@ -7486,14 +7992,16 @@
         state.hasStoredFolder = true;
       }
       elements["ask-single-input"].checked = Boolean(stored.askForSingle);
-      elements["backgrounds-input"].checked = stored.includeBackgrounds !== false;
+      // CSS backgrounds are mostly decoration, so they are scanned on request.
+      elements["backgrounds-input"].checked = stored.includeBackgrounds === true;
       const storedTemplate = Templates.validate(stored.filenameTemplate);
       elements["filename-template-input"].value = storedTemplate.ok
         ? storedTemplate.value
         : Templates.DEFAULT_TEMPLATE;
       state.filenameTemplate = elements["filename-template-input"].value;
       updateFilenameTemplateUi();
-      applySmartFiltersToControls(stored.smartFilters);
+      // A saved choice wins; only a manager that never saved filters gets the defaults.
+      applySmartFiltersToControls(storedSmartFilters(stored.smartFilters));
       applyMediaView(stored.mediaLayout);
       updateSmartFilterButton();
     } catch (_error) {
@@ -7504,7 +8012,7 @@
       if (platform.os === "android") {
         elements["ask-single-input"].checked = false;
         elements["ask-single-input"].disabled = true;
-        elements["ask-single-input"].closest("label").title = "Firefox for Android does not support the Save As option.";
+        elements["ask-single-input"].closest("label").title = t("Firefox for Android does not support the Save As option.");
       }
     } catch (_error) {
       // Platform detection only changes the optional Save As control.
@@ -7529,15 +8037,15 @@
   function handleInitializationError(error) {
     console.error("AnyDownload popup initialization failed.", error);
     state.busy = false;
-    const message = error && error.message ? error.message : String(error);
+    const message = localize(error && error.message ? error.message : String(error));
     const pageLabel = document.getElementById("page-label");
     const notice = document.getElementById("notice");
     const noticeText = document.getElementById("notice-text");
     if (pageLabel) {
-      pageLabel.textContent = "AnyDownload could not start";
+      pageLabel.textContent = t("AnyDownload could not start");
     }
     if (notice && noticeText) {
-      noticeText.textContent = `Reload the extension and try again. (${message})`;
+      noticeText.textContent = t("Reload the extension and try again. ({message})", { message });
       notice.className = "notice error";
       notice.hidden = false;
     }

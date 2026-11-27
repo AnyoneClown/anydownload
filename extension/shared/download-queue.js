@@ -17,6 +17,22 @@
   const MAX_ERROR_LENGTH = 500;
   const MAX_SOURCE_LENGTH = 500;
   const MAX_SITE_KEY_LENGTH = 300;
+  // Automatic retries are bounded per manual start: two more attempts, the
+  // first after a short pause and the second after a longer one.
+  const AUTO_RETRY_LIMIT = 2;
+  const AUTO_RETRY_DELAYS_MS = Object.freeze([5000, 30000]);
+  const MAX_AUTO_RETRY_DELAY_MS = 30000;
+  const COMPLETION_NOTICE_MIN_TASKS = 2;
+  // Interruptions that a later attempt can plausibly fix. User cancellation,
+  // file and disk errors and permanent server answers are never retried.
+  const TRANSIENT_ERRORS = new Set([
+    "NETWORK_FAILED",
+    "NETWORK_TIMEOUT",
+    "NETWORK_DISCONNECTED",
+    "NETWORK_SERVER_DOWN",
+    "SERVER_FAILED",
+    "CRASH"
+  ]);
   const TERMINAL_STATUSES = new Set(["complete", "interrupted", "cancelled"]);
   const TASK_STATUSES = new Set([
     "queued",
@@ -232,7 +248,27 @@
     return /^[a-f0-9]{16}$/.test(fingerprint) ? fingerprint : "";
   }
 
-  function normalizeTask(value, jobId, fallbackNow, usedTaskIds, recoverInFlight) {
+  function isTransientError(value) {
+    return typeof value === "string" && TRANSIENT_ERRORS.has(value);
+  }
+
+  function retryDelayRemaining(task, input) {
+    // Milliseconds a queued task still has to wait for its automatic retry.
+    // A retry time further away than the longest delay can only come from a
+    // clock change or damaged data, so it counts as due instead of stranding
+    // the task.
+    if (read(task, "status", "") !== "queued") {
+      return 0;
+    }
+    const retryAt = finiteInteger(read(task, "retryAt", 0), 0, Number.MAX_SAFE_INTEGER);
+    if (!retryAt) {
+      return 0;
+    }
+    const remaining = retryAt - resolveNow(input);
+    return remaining > 0 && remaining <= MAX_AUTO_RETRY_DELAY_MS ? remaining : 0;
+  }
+
+  function normalizeTask(value, jobId, fallbackNow, usedTaskIds, recoverInFlight, now) {
     if (!isRecord(value)) {
       return null;
     }
@@ -263,6 +299,12 @@
     }
     const bytesReceived = finiteInteger(read(value, "bytesReceived", 0), 0, Number.MAX_SAFE_INTEGER);
     const totalBytes = finiteInteger(read(value, "totalBytes", 0), 0, Number.MAX_SAFE_INTEGER);
+    let retryAt = status === "queued" || status === "paused"
+      ? finiteInteger(read(value, "retryAt", 0), 0, Number.MAX_SAFE_INTEGER)
+      : 0;
+    if (retryAt > timestamp(now, fallbackNow) + MAX_AUTO_RETRY_DELAY_MS) {
+      retryAt = 0;
+    }
     return {
       id,
       jobId,
@@ -278,6 +320,8 @@
       downloadId,
       attempt,
       recordedAttempt,
+      autoRetries: finiteInteger(read(value, "autoRetries", 0), 0, AUTO_RETRY_LIMIT),
+      retryAt,
       needsReconciliation: Boolean(read(value, "needsReconciliation", false)) &&
         TERMINAL_STATUSES.has(status) && downloadId !== null,
       bytesReceived: totalBytes > 0 ? Math.min(bytesReceived, totalBytes) : bytesReceived,
@@ -351,7 +395,14 @@
     const tasks = [];
     let totalUrlLength = 0;
     for (const rawTask of rawTasks.slice(0, remainingCapacity)) {
-      const task = normalizeTask(rawTask, id, createdAt, usedTaskIds, recoverInFlight);
+      const task = normalizeTask(
+        rawTask,
+        id,
+        createdAt,
+        usedTaskIds,
+        recoverInFlight,
+        fallbackNow
+      );
       if (!task || totalUrlLength + task.url.length > remainingUrlLength) {
         continue;
       }
@@ -366,6 +417,9 @@
     const taskFinishedAt = terminal
       ? tasks.reduce((latest, task) => Math.max(latest, task.completedAt || 0), 0)
       : 0;
+    // A finished job stored before completion notices existed has no flag.
+    // Treat it as announced so an update never reports old batches.
+    const storedNotice = read(value, "completionNotified", undefined);
     return {
       id,
       label: boundedString(read(value, "label", "Download"), MAX_LABEL_LENGTH, "Download"),
@@ -382,6 +436,7 @@
         )
         : 0,
       historyRecorded: Boolean(read(value, "historyRecorded", false)),
+      completionNotified: terminal && (typeof storedNotice === "boolean" ? storedNotice : true),
       tasks
     };
   }
@@ -652,6 +707,8 @@
       downloadId: null,
       attempt: 1,
       recordedAttempt: 0,
+      autoRetries: 0,
+      retryAt: 0,
       needsReconciliation: false,
       bytesReceived: 0,
       totalBytes: 0,
@@ -671,6 +728,7 @@
       updatedAt: now,
       finishedAt: 0,
       historyRecorded: false,
+      completionNotified: false,
       tasks
     });
     addStat(state, "enqueued", tasks.length, now);
@@ -735,6 +793,8 @@
       }
     } else {
       job.finishedAt = 0;
+      // Work resumed (a retry): the batch may be announced again when it ends.
+      job.completionNotified = false;
     }
   }
 
@@ -767,8 +827,10 @@
     }
     let available = Math.max(0, requested - active);
     let toClone = available;
+    // A task that waits for its automatic retry stays queued but is not due.
+    const claimable = (task) => task.status === "queued" && !retryDelayRemaining(task, now);
     const state = cloneState(source, now, (task) => {
-      if (toClone && task.status === "queued") {
+      if (toClone && claimable(task)) {
         toClone -= 1;
         return true;
       }
@@ -784,10 +846,12 @@
         if (!available) {
           break;
         }
-        if (task.status !== "queued") {
+        if (!claimable(task)) {
           continue;
         }
         task.status = "starting";
+        task.retryAt = 0;
+        task.error = "";
         task.updatedAt = now;
         job.updatedAt = now;
         jobChanged = true;
@@ -996,7 +1060,27 @@
     return true;
   }
 
-  function applySnapshotToTask(state, found, snapshot, now, reconciled) {
+  function scheduleAutomaticRetry(task, now) {
+    if (
+      task.status !== "interrupted"
+      || task.autoRetries >= AUTO_RETRY_LIMIT
+      || !isTransientError(task.error)
+    ) {
+      return false;
+    }
+    const reason = task.error;
+    const used = task.autoRetries;
+    if (!resetTaskForRetry(task, now)) {
+      return false;
+    }
+    task.autoRetries = used + 1;
+    task.retryAt = now + AUTO_RETRY_DELAYS_MS[Math.min(used, AUTO_RETRY_DELAYS_MS.length - 1)];
+    // Keep the reason visible while the task waits; claiming it clears it.
+    task.error = reason;
+    return true;
+  }
+
+  function applySnapshotToTask(state, found, snapshot, now, reconciled, autoRetry) {
     const task = found.task;
     if (TERMINAL_STATUSES.has(task.status)) {
       return enrichTerminalTask(state, found, snapshot, now, reconciled);
@@ -1036,12 +1120,19 @@
     task.needsReconciliation = TERMINAL_STATUSES.has(task.status) && !reconciled;
     task.updatedAt = now;
     recordOutcome(state, task, now);
+    if (autoRetry && task.status === "interrupted") {
+      // The failed attempt is already counted. A transient interruption puts
+      // the task back in the queue with a persisted retry time instead of
+      // leaving a failure the user has to retry by hand.
+      scheduleAutomaticRetry(task, now);
+    }
     return true;
   }
 
   function applyDownloadSnapshot(inputState, snapshot, options) {
     const now = resolveNow(read(options, "now", undefined));
     const reconciled = read(options, "reconciled", true) !== false;
+    const autoRetry = read(options, "autoRetry", false) === true;
     const downloadId = normalizeDownloadId(read(snapshot, "id", null));
     const state = cloneState(inputState, now, (task) => (
       downloadId !== null && task.downloadId === downloadId
@@ -1055,7 +1146,7 @@
     for (const job of state.jobs) {
       const task = job.tasks.find((candidate) => candidate.downloadId === downloadId);
       if (task) {
-        if (applySnapshotToTask(state, { job, task }, snapshot, now, reconciled)) {
+        if (applySnapshotToTask(state, { job, task }, snapshot, now, reconciled, autoRetry)) {
           refreshJob(state, job, now);
         }
         break;
@@ -1067,6 +1158,7 @@
   function applyDownloadSnapshots(inputState, snapshots, options) {
     const now = resolveNow(read(options, "now", undefined));
     const reconciled = read(options, "reconciled", true) !== false;
+    const autoRetry = read(options, "autoRetry", false) === true;
     const boundedSnapshots = Array.isArray(snapshots) ? snapshots.slice(0, MAX_STORED_TASKS) : [];
     const snapshotIds = new Set(boundedSnapshots.map((snapshot) => (
       normalizeDownloadId(read(snapshot, "id", null))
@@ -1115,7 +1207,7 @@
       if (found) {
         matchedDownloadIds.add(downloadId);
         const previouslyTerminal = TERMINAL_STATUSES.has(found.task.status);
-        if (applySnapshotToTask(state, found, snapshot, now, reconciled)) {
+        if (applySnapshotToTask(state, found, snapshot, now, reconciled, autoRetry)) {
           rememberChangedJob(found, previouslyTerminal);
         }
       }
@@ -1184,7 +1276,8 @@
     };
     return applyDownloadSnapshot(inputState, snapshot, {
       now: read(options, "now", undefined),
-      reconciled: false
+      reconciled: false,
+      autoRetry: read(options, "autoRetry", false) === true
     });
   }
 
@@ -1248,6 +1341,7 @@
       return state;
     }
     found.task.status = "cancelled";
+    found.task.retryAt = 0;
     found.task.needsReconciliation = false;
     found.task.error = boundedString(read(options, "reason", "Cancelled"), MAX_ERROR_LENGTH, "Cancelled");
     found.task.updatedAt = now;
@@ -1278,6 +1372,7 @@
           continue;
         }
         task.status = "cancelled";
+        task.retryAt = 0;
         task.needsReconciliation = false;
         task.error = reason;
         task.updatedAt = now;
@@ -1302,6 +1397,7 @@
       return state;
     }
     found.task.status = "interrupted";
+    found.task.retryAt = 0;
     found.task.needsReconciliation = false;
     found.task.error = boundedString(error, MAX_ERROR_LENGTH, "Download failed to start.");
     found.task.updatedAt = now;
@@ -1321,6 +1417,9 @@
     task.status = "queued";
     task.downloadId = null;
     task.attempt += 1;
+    // A manual retry starts a fresh budget of automatic retries.
+    task.autoRetries = 0;
+    task.retryAt = 0;
     task.needsReconciliation = false;
     task.bytesReceived = 0;
     task.totalBytes = 0;
@@ -1372,6 +1471,14 @@
     const state = cloneState(inputState, now, (task) => task.id === safeTaskId);
     const found = locateTask(state, safeTaskId);
     const includeCancelled = read(options, "includeCancelled", false) === true;
+    if (found && found.task.status === "queued" && found.task.retryAt > 0) {
+      // "Retry now" for a task that waits for its automatic retry: only the
+      // delay is dropped, the attempt and the retry budget stay as they are.
+      found.task.retryAt = 0;
+      found.task.updatedAt = now;
+      found.job.updatedAt = now;
+      return { state, retried: 1 };
+    }
     if (
       !found
       || (found.task.status !== "interrupted"
@@ -1410,7 +1517,88 @@
     const state = cloneState(inputState, now, () => false);
     const removed = state.history.length;
     state.history = [];
-    return { state, removed };
+    let removedJobs = 0;
+    if (read(options, "finishedJobs", false) === true) {
+      // Also drop the detailed records of finished batches. Anything that is
+      // queued, running, paused or waiting for a retry is not terminal and
+      // stays, as does a batch whose final Firefox metadata or completed-
+      // download ledger entry has not been written yet.
+      const keepLedgerPending = read(options, "keepLedgerPending", false) === true;
+      state.jobs = state.jobs.filter((job) => {
+        if (
+          !TERMINAL_STATUSES.has(job.status)
+          || job.tasks.some((task) => task.needsReconciliation || (
+            keepLedgerPending && task.status === "complete" && !task.ledgerRecorded
+          ))
+        ) {
+          return true;
+        }
+        removedJobs += 1;
+        return false;
+      });
+    }
+    return { state, removed, removedJobs };
+  }
+
+  function nextRetryAt(inputState, options) {
+    const now = resolveNow(read(options, "now", undefined));
+    const state = normalizedStates.has(inputState)
+      ? inputState
+      : hydrate(inputState, { now, recoverInFlight: false });
+    let earliest = 0;
+    for (const job of state.jobs) {
+      if (TERMINAL_STATUSES.has(job.status)) {
+        continue;
+      }
+      for (const task of job.tasks) {
+        const remaining = retryDelayRemaining(task, now);
+        if (remaining && (!earliest || now + remaining < earliest)) {
+          earliest = now + remaining;
+        }
+      }
+    }
+    return earliest;
+  }
+
+  function completionNoticeDue(job, minimumTasks) {
+    return !job.completionNotified
+      && job.tasks.length >= minimumTasks
+      && TERMINAL_STATUSES.has(job.status);
+  }
+
+  function claimCompletionNotices(inputState, options) {
+    const now = resolveNow(read(options, "now", undefined));
+    const minimumTasks = Math.max(1, finiteInteger(
+      read(options, "minimumTasks", COMPLETION_NOTICE_MIN_TASKS),
+      COMPLETION_NOTICE_MIN_TASKS,
+      MAX_STORED_TASKS
+    ));
+    if (
+      normalizedStates.has(inputState)
+      && !inputState.jobs.some((job) => completionNoticeDue(job, minimumTasks))
+    ) {
+      // Nothing to announce: hand back the same read-only state so callers on
+      // a hot path can tell that no durable write is needed.
+      return { state: inputState, notices: [] };
+    }
+    const state = cloneState(inputState, now, () => false);
+    const notices = [];
+    state.jobs = state.jobs.map((job) => {
+      if (!completionNoticeDue(job, minimumTasks)) {
+        return job;
+      }
+      const summary = progressSummaryForJob(job);
+      notices.push({
+        jobId: job.id,
+        total: summary.total,
+        completed: summary.complete,
+        failed: summary.interrupted,
+        cancelled: summary.cancelled
+      });
+      // Jobs are shared between states; mark a copy, never the original.
+      return { ...job, completionNotified: true };
+    });
+    return { state, notices };
   }
 
   function emptyProgressSummary() {
@@ -1423,6 +1611,7 @@
       complete: 0,
       interrupted: 0,
       cancelled: 0,
+      retrying: 0,
       active: 0,
       finished: 0,
       bytesReceived: 0,
@@ -1434,6 +1623,11 @@
   function addTaskProgress(summary, task) {
     summary.total += 1;
     summary[task.status] += 1;
+    if (task.status === "queued" && task.retryAt > 0) {
+      // A subset of "queued": scheduled automatic retries that have not
+      // started yet.
+      summary.retrying += 1;
+    }
     summary.bytesReceived += task.bytesReceived;
     summary.totalBytes += task.totalBytes;
   }
@@ -1486,6 +1680,9 @@
     MAX_HISTORY_ITEMS,
     MAX_BATCH_TOTAL_URL_LENGTH,
     MAX_CONCURRENCY,
+    AUTO_RETRY_LIMIT,
+    AUTO_RETRY_DELAYS_MS,
+    COMPLETION_NOTICE_MIN_TASKS,
     TASK_STATUSES: Object.freeze(Array.from(TASK_STATUSES)),
     emptyState,
     hydrate,
@@ -1505,6 +1702,10 @@
     retryFailures,
     clearCompleted,
     clearHistory,
+    isTransientError,
+    retryDelayRemaining,
+    nextRetryAt,
+    claimCompletionNotices,
     progressSummary,
     dayKey
   });

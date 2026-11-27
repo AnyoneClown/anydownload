@@ -18,10 +18,23 @@
   const DownloadLedger = globalThis.AnyDownloadLedger;
   const Gallery = globalThis.AnyDownloadGallery;
   const DownloadQueue = globalThis.ImageDownloaderDownloadQueue;
+  // Only text this background shows by itself (notifications, menu titles) is
+  // translated here. Text in message replies and stored records stays English
+  // and is translated by the page that shows it.
+  const { t, tn, localize } = globalThis.AnyDownloadI18n;
   const MAX_CONCURRENCY = 5;
-  const QUEUE_CONCURRENCY = 3;
+  const DEFAULT_QUEUE_CONCURRENCY = 3;
+  const MIN_QUEUE_CONCURRENCY = 1;
+  const MAX_QUEUE_CONCURRENCY = 6;
   const QUEUE_RECONCILE_CONCURRENCY = 8;
   const QUEUE_STORAGE_KEY = "downloadQueueState:v1";
+  // Preferences, not browsing data: one record in storage.local that also
+  // applies to private-window downloads.
+  const DOWNLOAD_SETTINGS_KEY = "downloadSettings:v1";
+  const CONFLICT_ACTIONS = Object.freeze(["uniquify", "overwrite"]);
+  const QUEUE_RETRY_ALARM_PREFIX = "anydownload-queue-retry:";
+  const QUEUE_RETRY_TIMER_MAX_MS = 60000;
+  const DOWNLOADS_NOTIFICATION_PREFIX = "anydownload-downloads:";
   const MAX_ARCHIVE_ITEMS = 2000;
   const MAX_ARCHIVE_ENTRY_BYTES = 64 * 1024 * 1024;
   const MAX_ARCHIVE_TOTAL_BYTES = 256 * 1024 * 1024;
@@ -54,6 +67,8 @@
   let galleryMutationQueue = Promise.resolve();
   let archiveInProgress = false;
   let cloudSync = null;
+  let downloadSettings = null;
+  let downloadSettingsWrites = Promise.resolve();
 
   function acknowledgeMenuCreation() {
     // Reading lastError prevents duplicate-ID errors from becoming uncaught when
@@ -71,19 +86,19 @@
       {
         id: MENU_IDS.download,
         parentId: MENU_IDS.root,
-        title: "Download media",
+        title: t("Download media"),
         ...common
       },
       {
         id: MENU_IDS.preview,
         parentId: MENU_IDS.root,
-        title: "Preview media",
+        title: t("Preview media"),
         ...common
       },
       {
         id: MENU_IDS.ignore,
         parentId: MENU_IDS.root,
-        title: "Ignore media on this site",
+        title: t("Ignore media on this site"),
         ...common
       },
       {
@@ -95,7 +110,7 @@
       {
         id: MENU_IDS.open,
         parentId: MENU_IDS.root,
-        title: "Open media list…",
+        title: t("Open media list…"),
         ...common
       }
     ];
@@ -1368,9 +1383,9 @@
       objectUrl = "";
       const terminal = await retainObjectUrlUntilFinished(downloadId, retainedUrl);
       if (terminal && terminal.state === "interrupted") {
-        throw new Error(
-          `The ZIP download was interrupted${terminal.error ? ` (${terminal.error})` : ""}.`
-        );
+        throw new Error(terminal.error
+          ? `The ZIP download was interrupted (${terminal.error}).`
+          : "The ZIP download was interrupted.");
       }
     } finally {
       if (objectUrl) {
@@ -1491,6 +1506,119 @@
     }
   }
 
+  function defaultDownloadSettings() {
+    return {
+      concurrency: DEFAULT_QUEUE_CONCURRENCY,
+      autoRetry: true,
+      conflictAction: "uniquify",
+      notifyOnComplete: true
+    };
+  }
+
+  function validQueueConcurrency(value) {
+    return Number.isInteger(value) &&
+      value >= MIN_QUEUE_CONCURRENCY &&
+      value <= MAX_QUEUE_CONCURRENCY;
+  }
+
+  function normalizeDownloadSettings(value) {
+    // Stored data is never trusted: every field must have exactly the
+    // expected type and range, otherwise its safe default applies.
+    const defaults = defaultDownloadSettings();
+    const stored = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    return {
+      concurrency: validQueueConcurrency(stored.concurrency)
+        ? stored.concurrency
+        : defaults.concurrency,
+      autoRetry: typeof stored.autoRetry === "boolean" ? stored.autoRetry : defaults.autoRetry,
+      conflictAction: CONFLICT_ACTIONS.includes(stored.conflictAction)
+        ? stored.conflictAction
+        : defaults.conflictAction,
+      notifyOnComplete: typeof stored.notifyOnComplete === "boolean"
+        ? stored.notifyOnComplete
+        : defaults.notifyOnComplete
+    };
+  }
+
+  async function loadDownloadSettings() {
+    if (downloadSettings) {
+      return downloadSettings;
+    }
+    let loaded;
+    try {
+      const stored = await browser.storage.local.get(DOWNLOAD_SETTINGS_KEY);
+      loaded = normalizeDownloadSettings(stored && stored[DOWNLOAD_SETTINGS_KEY]);
+    } catch (_error) {
+      // Downloads must keep working when the preference cannot be read. Do
+      // not cache the fallback, so a later read can still pick up the choice.
+      return defaultDownloadSettings();
+    }
+    // This background context is the only writer. A save that finished while
+    // the read was in flight is newer than what the read returned.
+    if (!downloadSettings) {
+      downloadSettings = loaded;
+    }
+    return downloadSettings;
+  }
+
+  function validateDownloadSettingsChange(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("Download settings must be an object.");
+    }
+    const change = {};
+    for (const key of Object.keys(value)) {
+      const candidate = value[key];
+      if (key === "concurrency") {
+        if (!validQueueConcurrency(candidate)) {
+          throw new Error(
+            `Simultaneous downloads must be a whole number from ${MIN_QUEUE_CONCURRENCY} to ${MAX_QUEUE_CONCURRENCY}.`
+          );
+        }
+      } else if (key === "autoRetry" || key === "notifyOnComplete") {
+        if (typeof candidate !== "boolean") {
+          throw new Error("This download setting must be on or off.");
+        }
+      } else if (key === "conflictAction") {
+        if (!CONFLICT_ACTIONS.includes(candidate)) {
+          throw new Error("Unknown choice for existing files.");
+        }
+      } else {
+        throw new Error("Unknown download setting.");
+      }
+      change[key] = candidate;
+    }
+    if (!Object.keys(change).length) {
+      throw new Error("No download setting was supplied.");
+    }
+    return change;
+  }
+
+  async function downloadSettingsMessage(message) {
+    const action = String(message.action || "");
+    if (action === "get") {
+      return { ok: true, settings: { ...await loadDownloadSettings() } };
+    }
+    if (action !== "set") {
+      throw new Error("Unknown download settings action.");
+    }
+    const change = validateDownloadSettingsChange(message.settings);
+    const write = downloadSettingsWrites.catch(() => undefined).then(async () => {
+      const next = normalizeDownloadSettings({ ...await loadDownloadSettings(), ...change });
+      await browser.storage.local.set({ [DOWNLOAD_SETTINGS_KEY]: next });
+      downloadSettings = next;
+      return next;
+    });
+    downloadSettingsWrites = write.then(() => undefined, () => undefined);
+    const settings = await write;
+    if (Object.prototype.hasOwnProperty.call(change, "concurrency")) {
+      // Apply the new limit to the running queues now. Raising it starts more
+      // queued files; lowering it never touches a download that is already
+      // running, fewer simply start as those finish.
+      await resumeStoredQueues();
+    }
+    return { ok: true, settings: { ...settings } };
+  }
+
   function queueContext(incognito) {
     const key = incognito ? "private" : "normal";
     if (!downloadQueueContexts.has(key)) {
@@ -1499,7 +1627,10 @@
         area: incognito ? browser.storage.session : browser.storage.local,
         state: null,
         dirty: false,
-        operation: Promise.resolve()
+        operation: Promise.resolve(),
+        completionNotices: [],
+        retryWakeAt: 0,
+        retryTimer: null
       });
     }
     return downloadQueueContexts.get(key);
@@ -1520,8 +1651,139 @@
   function queueOperation(incognito, callback) {
     return storageOperation(incognito, async (context) => {
       await loadQueueLocked(context);
-      return callback(context);
+      try {
+        return await callback(context);
+      } finally {
+        // Every queue mutation passes through here, so finished batches are
+        // announced and the retry wake-up follows the state no matter which
+        // operation changed it.
+        await settleQueueOperationLocked(context);
+      }
     });
+  }
+
+  function queueRetryAlarmName(incognito) {
+    return `${QUEUE_RETRY_ALARM_PREFIX}${incognito ? "private" : "normal"}`;
+  }
+
+  function wakeQueueRetries(incognito) {
+    return queueOperation(Boolean(incognito), async (context) => {
+      await pumpQueueLocked(context);
+    }).catch((error) => {
+      console.error("AnyDownload could not start a scheduled download retry.", error);
+    });
+  }
+
+  function scheduleQueueRetryWake(context) {
+    // The retry time itself is persisted on the task. The alarm is the wake-up
+    // that survives a suspended background; the timer only covers the short
+    // delay while this context is still alive. Both end in the same pump, and
+    // resuming the stored queue picks up anything that became due meanwhile.
+    const next = context.state ? DownloadQueue.nextRetryAt(context.state) : 0;
+    if (next === context.retryWakeAt && (!next || context.retryTimer !== null)) {
+      // Already armed for this time. A timer that fired early (the retry was
+      // not due yet) is gone and gets armed again below.
+      return;
+    }
+    context.retryWakeAt = next;
+    if (context.retryTimer !== null) {
+      clearTimeout(context.retryTimer);
+      context.retryTimer = null;
+    }
+    const alarmName = queueRetryAlarmName(context.incognito);
+    if (!next) {
+      if (browser.alarms && typeof browser.alarms.clear === "function") {
+        Promise.resolve()
+          .then(() => browser.alarms.clear(alarmName))
+          .catch(() => undefined);
+      }
+      return;
+    }
+    const delay = Math.min(QUEUE_RETRY_TIMER_MAX_MS, Math.max(0, next - Date.now()));
+    context.retryTimer = setTimeout(() => {
+      context.retryTimer = null;
+      wakeQueueRetries(context.incognito);
+    }, delay + 25);
+    if (browser.alarms && typeof browser.alarms.create === "function") {
+      try {
+        browser.alarms.create(alarmName, { when: next });
+      } catch (_error) {
+        // The in-memory timer and the next queue wake-up still cover it.
+      }
+    }
+  }
+
+  function claimCompletionNoticesLocked(context) {
+    const claimed = DownloadQueue.claimCompletionNotices(context.state);
+    if (claimed.state === context.state) {
+      return;
+    }
+    // Marking a batch as announced is durable state: it must reach storage
+    // before the notification is shown, so a restarted background that
+    // reconciles the same finished batch cannot announce it again.
+    context.state = claimed.state;
+    context.dirty = true;
+    context.completionNotices.push(...claimed.notices);
+  }
+
+  function completionNoticeMessage(notice) {
+    // Counts only. A batch can come from a private window, so no URL, page
+    // title or file name may reach the system notification centre.
+    const completed = Number(notice.completed) || 0;
+    const failed = Number(notice.failed) || 0;
+    const cancelled = Number(notice.cancelled) || 0;
+    return [
+      completed
+        ? tn(completed, "{count} file downloaded", "{count} files downloaded", {
+          count: completed.toLocaleString()
+        })
+        : t("No files downloaded"),
+      failed ? t("{count} failed", { count: failed.toLocaleString() }) : "",
+      cancelled ? t("{count} cancelled", { count: cancelled.toLocaleString() }) : ""
+    ].filter(Boolean).join(" · ");
+  }
+
+  async function showCompletionNotices(incognito, notices) {
+    if (!browser.notifications || typeof browser.notifications.create !== "function") {
+      return;
+    }
+    const settings = await loadDownloadSettings();
+    if (!settings.notifyOnComplete) {
+      return;
+    }
+    for (const notice of notices) {
+      if (!notice.completed && !notice.failed) {
+        // Everything was cancelled, which the user did on purpose.
+        continue;
+      }
+      const id = `${DOWNLOADS_NOTIFICATION_PREFIX}${incognito ? "private" : "normal"}:${notice.jobId}`;
+      await browser.notifications.create(id, {
+        type: "basic",
+        iconUrl: browser.runtime.getURL("icons/image-downloader-illustrated-v2-96.png"),
+        title: t("Downloads finished"),
+        message: completionNoticeMessage(notice)
+      });
+    }
+  }
+
+  async function settleQueueOperationLocked(context) {
+    if (!context.state) {
+      return;
+    }
+    try {
+      claimCompletionNoticesLocked(context);
+      if (context.completionNotices.length && context.dirty) {
+        await persistQueueLocked(context);
+      }
+      if (context.completionNotices.length && !context.dirty) {
+        const notices = context.completionNotices.splice(0);
+        showCompletionNotices(context.incognito, notices).catch(() => undefined);
+      }
+    } catch (error) {
+      // The dirty flag keeps the unannounced batch for the next operation.
+      console.error("AnyDownload could not record a finished batch.", error);
+    }
+    scheduleQueueRetryWake(context);
   }
 
   async function persistQueueLocked(context) {
@@ -1683,7 +1945,12 @@
       { length: Math.min(QUEUE_RECONCILE_CONCURRENCY, tasks.length) },
       () => searchWorker()
     ));
-    context.state = DownloadQueue.applyDownloadSnapshots(context.state, snapshots.filter(Boolean));
+    const settings = await loadDownloadSettings();
+    context.state = DownloadQueue.applyDownloadSnapshots(
+      context.state,
+      snapshots.filter(Boolean),
+      { autoRetry: settings.autoRetry }
+    );
     for (const job of context.state.jobs) {
       for (const task of job.tasks) {
         const previousSignature = taskSignatures.get(task.id);
@@ -1764,6 +2031,13 @@
     if (hasUnpersistedChanges === true) {
       context.dirty = true;
     }
+    // Read once per pump: a changed limit applies to the running queue from
+    // the next start, without touching the downloads that are already active.
+    const settings = await loadDownloadSettings();
+    const concurrency = settings.concurrency;
+    // Claim finished batches before the writes below so that marking them as
+    // announced does not need a storage write of its own.
+    claimCompletionNoticesLocked(context);
     while (true) {
       const pausedCount = context.state.jobs.reduce(
         (total, job) => total + job.tasks.filter((task) =>
@@ -1773,7 +2047,7 @@
       );
       // A paused Firefox download can resume at any time. Keep its slot
       // reserved so resuming cannot exceed the queue's concurrency limit.
-      if (pausedCount >= QUEUE_CONCURRENCY) {
+      if (pausedCount >= concurrency) {
         if (context.dirty) {
           await persistQueueLocked(context);
         }
@@ -1782,7 +2056,7 @@
       const stateBeforeClaim = context.state;
       const dirtyBeforeClaim = context.dirty;
       const claimed = DownloadQueue.claimNextTasks(context.state, {
-        concurrency: QUEUE_CONCURRENCY - pausedCount
+        concurrency: concurrency - pausedCount
       });
       context.state = claimed.state;
       if (!claimed.tasks.length) {
@@ -1818,7 +2092,7 @@
           const downloadOptions = {
             url: downloadUrl,
             filename: Core.buildDownloadPath(task.folder, task.filename),
-            conflictAction: "uniquify",
+            conflictAction: settings.conflictAction,
             saveAs: Boolean(task.saveAs),
             incognito: context.incognito
           };
@@ -1880,6 +2154,8 @@
       complete: Number(value && value.complete) || 0,
       failed: Number(value && value.interrupted) || 0,
       cancelled: Number(value && value.cancelled) || 0,
+      // Part of "queued": files that wait for an automatic retry.
+      retrying: Number(value && value.retrying) || 0,
       pending: (Number(value && value.queued) || 0) +
         (Number(value && value.starting) || 0) +
         (Number(value && value.in_progress) || 0) +
@@ -1894,6 +2170,7 @@
     const storedToday = stats.today || {};
     const currentDay = DownloadQueue.dayKey();
     const today = storedToday.date === currentDay ? storedToday : {};
+    const now = Date.now();
     const currentJobs = state.jobs
       .slice()
       .sort((left, right) => right.createdAt - left.createdAt)
@@ -1918,7 +2195,11 @@
             bytesReceived: task.bytesReceived,
             totalBytes: task.totalBytes,
             error: task.error,
-            attempt: task.attempt
+            attempt: task.attempt,
+            // Automatic retries used since the last manual start, and when
+            // the next one is due (0 unless the file is waiting for it).
+            autoRetries: Number(task.autoRetries) || 0,
+            retryAt: DownloadQueue.retryDelayRemaining(task, now) ? task.retryAt : 0
           }))
         };
       });
@@ -1944,12 +2225,14 @@
           complete: item.completed,
           failed: item.interrupted,
           cancelled: item.cancelled,
+          retrying: 0,
           pending: 0
         },
         tasks: []
       }));
     return {
       summary: totals,
+      autoRetryLimit: DownloadQueue.AUTO_RETRY_LIMIT,
       stats: {
         lifetime: {
           enqueued: Number(lifetime.enqueued) || 0,
@@ -1988,7 +2271,7 @@
     if (queueHasRoomFor(state, items)) {
       return state;
     }
-    let nextState = DownloadQueue.clearCompleted(state).state;
+    const nextState = DownloadQueue.clearCompleted(state).state;
     if (queueHasRoomFor(nextState, items)) {
       return nextState;
     }
@@ -2443,6 +2726,14 @@
     }));
   }
 
+  // English text that is stored or sent to a page, which translates it when
+  // it is shown. Both forms are whole sentences so the dictionary can match
+  // each of them.
+  function englishCount(count, singular, plural) {
+    return (count === 1 ? singular : plural).replace("{count}", String(count));
+  }
+
+  // `message` arrives translated: this background shows it by itself.
   async function notifyTracker(tracker, kind, message) {
     if (!tracker || !browser.notifications || typeof browser.notifications.create !== "function") {
       return;
@@ -2456,7 +2747,9 @@
     await browser.notifications.create(`anydownload-tracker:${tracker.id}:${kind}`, {
       type: "basic",
       iconUrl: browser.runtime.getURL("icons/image-downloader-illustrated-v2-96.png"),
-      title: kind === "matches" ? "AnyDownload found new media" : "AnyDownload tracker needs attention",
+      title: kind === "matches"
+        ? t("AnyDownload found new media")
+        : t("AnyDownload tracker needs attention"),
       message: String(message || "").slice(0, 500)
     });
   }
@@ -2687,7 +2980,11 @@
           discovered: 0,
           reviewed: 0,
           queued: 0,
-          message: `${downloadedFingerprints.length} unseen tracker match${downloadedFingerprints.length === 1 ? " was" : "es were"} already downloaded or queued.`
+          message: englishCount(
+            downloadedFingerprints.length,
+            "{count} unseen tracker match was already downloaded or queued.",
+            "{count} unseen tracker matches were already downloaded or queued."
+          )
         });
         return trackerPublicSnapshot(updated);
       }
@@ -2702,19 +2999,41 @@
 
       if (action === "notify") {
         acceptedFingerprints = actionable.map((entry) => entry.fingerprint);
-        successMessage = `Found ${acceptedFingerprints.length} new match${acceptedFingerprints.length === 1 ? "" : "es"}; notification-only mode queued nothing.`;
-        notificationMessage = `${acceptedFingerprints.length} new match${acceptedFingerprints.length === 1 ? " was" : "es were"} found on ${pageTitle}. Nothing was downloaded.`;
+        successMessage = englishCount(
+          acceptedFingerprints.length,
+          "Found {count} new match; notification-only mode queued nothing.",
+          "Found {count} new matches; notification-only mode queued nothing."
+        );
+        notificationMessage = tn(
+          acceptedFingerprints.length,
+          "{count} new match was found on {page}. Nothing was downloaded.",
+          "{count} new matches were found on {page}. Nothing was downloaded.",
+          { page: pageTitle }
+        );
       } else if (action === "review") {
         const reviewResult = await addTrackerReviewMatches(tracker, actionable, pageTitle);
         acceptedFingerprints = reviewResult.acceptedFingerprints;
         reviewed = acceptedFingerprints.length;
         const rejectedCount = actionable.length - acceptedFingerprints.length;
         partialError = rejectedCount
-          ? `${rejectedCount} new match${rejectedCount === 1 ? "" : "es"} could not fit in the review inbox and will be retried.`
+          ? englishCount(
+            rejectedCount,
+            "{count} new match could not fit in the review inbox and will be retried.",
+            "{count} new matches could not fit in the review inbox and will be retried."
+          )
           : "";
-        successMessage = partialError || `Added ${reviewed} new match${reviewed === 1 ? "" : "es"} to review.`;
+        successMessage = partialError || englishCount(
+          reviewed,
+          "Added {count} new match to review.",
+          "Added {count} new matches to review."
+        );
         if (reviewed) {
-          notificationMessage = `${reviewed} new match${reviewed === 1 ? " is" : "es are"} waiting for review from ${pageTitle}.`;
+          notificationMessage = tn(
+            reviewed,
+            "{count} new match is waiting for review from {page}.",
+            "{count} new matches are waiting for review from {page}.",
+            { page: pageTitle }
+          );
         }
       } else {
         const downloadItems = trackerDownloadItems(tracker, actionable.map((entry) => entry.item));
@@ -2741,10 +3060,23 @@
         }
         queued = acceptedFingerprints.length;
         partialError = queueResult.failed
-          ? `${queueResult.failed} new match${queueResult.failed === 1 ? "" : "es"} could not be queued and will be retried.`
+          ? englishCount(
+            queueResult.failed,
+            "{count} new match could not be queued and will be retried.",
+            "{count} new matches could not be queued and will be retried."
+          )
           : "";
-        successMessage = partialError || `Queued ${queued} new match${queued === 1 ? "" : "es"}.`;
-        notificationMessage = `${queued} new match${queued === 1 ? " was" : "es were"} added to Downloads from ${pageTitle}.`;
+        successMessage = partialError || englishCount(
+          queued,
+          "Queued {count} new match.",
+          "Queued {count} new matches."
+        );
+        notificationMessage = tn(
+          queued,
+          "{count} new match was added to Downloads from {page}.",
+          "{count} new matches were added to Downloads from {page}.",
+          { page: pageTitle }
+        );
       }
 
       const finishedAt = Date.now();
@@ -2801,9 +3133,13 @@
           ? "Site access was removed."
           : "Paused after three consecutive authorization failures."
         : "";
-      const displayMessage = autoPausedReason
-        ? `${message} ${autoPausedReason}`
-        : `${message} Next automatic retry is delayed for ${backoffMinutes} minutes.`;
+      // Each ending is written out with its leading space so the dictionary
+      // the pages use can match the stored sentence.
+      const displayMessage = !shouldAutoPause
+        ? `${message} Next automatic retry is delayed for ${backoffMinutes} minutes.`
+        : code === "permission"
+          ? `${message} Site access was removed.`
+          : `${message} Paused after three consecutive authorization failures.`;
       const updated = await finishTrackerRun(id, startedAt, reason, (current) => ({
         enabled: shouldAutoPause ? false : current.enabled,
         nextRunAt,
@@ -2827,7 +3163,7 @@
         message: displayMessage
       });
       if (updated && (consecutiveErrors === 1 || shouldAutoPause)) {
-        await notifyTracker(updated, "error", `${updated.pageTitle}: ${displayMessage}`)
+        await notifyTracker(updated, "error", `${updated.pageTitle}: ${localize(displayMessage)}`)
           .catch(() => undefined);
       }
       return trackerPublicSnapshot(updated);
@@ -3140,13 +3476,17 @@
         return false;
       }
       let appliedSnapshot = false;
+      // A transient interruption re-queues the file with a persisted retry
+      // time (see scheduleQueueRetryWake) instead of ending as a failure.
+      const retryOptions = { autoRetry: (await loadDownloadSettings()).autoRetry };
       if (change.state && ["complete", "interrupted"].includes(change.state.current)) {
         try {
           const matches = await browser.downloads.search({ id: downloadId });
           if (matches && matches[0] && ["complete", "interrupted"].includes(matches[0].state)) {
             context.state = DownloadQueue.applyDownloadSnapshot(
               context.state,
-              withoutLocalFilename(matches[0])
+              withoutLocalFilename(matches[0]),
+              retryOptions
             );
             appliedSnapshot = true;
           }
@@ -3158,7 +3498,8 @@
         context.state = DownloadQueue.applyDownloadChange(
           context.state,
           downloadId,
-          withoutLocalFilenameChange(change)
+          withoutLocalFilenameChange(change),
+          retryOptions
         );
       }
 
@@ -3201,7 +3542,14 @@
     const action = String(message.action || "");
     const targetType = String(message.targetType || "");
     const id = String(message.id || "");
-    if (!["pause", "resume", "cancel", "retry", "clear_completed"].includes(action)) {
+    if (![
+      "pause",
+      "resume",
+      "cancel",
+      "retry",
+      "clear_completed",
+      "clear_history"
+    ].includes(action)) {
       throw new Error("Unknown queue action.");
     }
     if (!["task", "job", "all"].includes(targetType)) {
@@ -3211,6 +3559,18 @@
       const controlErrors = [];
       if (action === "clear_completed") {
         context.state = DownloadQueue.clearCompleted(context.state).state;
+      } else if (action === "clear_history") {
+        // Removes finished batches and their summaries from this context's
+        // queue record only. Settle what Firefox still owes first, and write
+        // completed files to the ledger, so clearing never drops an "already
+        // downloaded" mark. Active, queued, paused and retry-pending work,
+        // the files on disk and the ledger itself are left alone.
+        await reconcileQueueLocked(context, true);
+        await recordCompletedLedgerTasksLocked(context);
+        context.state = DownloadQueue.clearHistory(context.state, {
+          finishedJobs: true,
+          keepLedgerPending: Boolean(DownloadLedger)
+        }).state;
       } else if (action === "retry") {
         if (targetType === "task") {
           context.state = DownloadQueue.retryTask(context.state, id, {
@@ -3541,6 +3901,7 @@
     });
     const failures = batch.validationErrors.slice();
     const retentionPromises = [];
+    const settings = await loadDownloadSettings();
     let started = 0;
     let cursor = 0;
 
@@ -3563,7 +3924,7 @@
           const downloadOptions = {
             url: downloadUrl,
             filename: entry.targetPath,
-            conflictAction: "uniquify",
+            conflictAction: settings.conflictAction,
             saveAs: batch.saveAs,
             incognito: batch.incognito
           };
@@ -3621,36 +3982,80 @@
       console.error("AnyDownload could not rebuild its media context menu.", error);
     }).finally(() => Promise.all([
       resumeStoredQueues(),
-      reconcileTrackerAlarms()
+      reconcileTrackerAlarms(),
+      migrateSiteGalleries()
     ]))
   );
 
   if (browser.runtime.onStartup && typeof browser.runtime.onStartup.addListener === "function") {
     browser.runtime.onStartup.addListener(() => Promise.all([
+      // Firefox keeps the menus of a non-persistent background between
+      // sessions with the titles they were created with. Recreate them so a
+      // changed Firefox language shows up after the restart it requires.
+      rebuildContextMenus().catch((error) => {
+        console.error("AnyDownload could not rebuild its media context menu.", error);
+      }),
       resumeStoredQueues(),
-      reconcileTrackerAlarms()
+      reconcileTrackerAlarms(),
+      migrateSiteGalleries()
     ]));
   }
 
-  if (Tracker && browser.alarms && browser.alarms.onAlarm) {
+  if (browser.alarms && browser.alarms.onAlarm) {
     browser.alarms.onAlarm.addListener((alarm) => {
-      if (!alarm || !String(alarm.name || "").startsWith(Tracker.ALARM_PREFIX)) {
+      const name = String(alarm && alarm.name || "");
+      if (DownloadQueue && name.startsWith(QUEUE_RETRY_ALARM_PREFIX)) {
+        const target = name.slice(QUEUE_RETRY_ALARM_PREFIX.length);
+        if (target !== "normal" && target !== "private") {
+          return undefined;
+        }
+        // Returning the promise keeps the woken background alive for the pump.
+        return wakeQueueRetries(target === "private");
+      }
+      if (!Tracker || !name.startsWith(Tracker.ALARM_PREFIX)) {
         return undefined;
       }
-      const id = String(alarm.name).slice(Tracker.ALARM_PREFIX.length);
+      const id = name.slice(Tracker.ALARM_PREFIX.length);
       return runTracker(id, "alarm").catch((error) => {
         console.error("AnyDownload tracker run failed.", error);
       });
     });
   }
 
-  if (Tracker && browser.notifications && browser.notifications.onClicked) {
+  async function openDownloadsPage(incognito) {
+    const details = { active: true, url: browser.runtime.getURL("history/history.html") };
+    if (incognito && typeof browser.tabs.query === "function") {
+      // A private batch lives in the private queue, which only a page in a
+      // private window shows. Without one, fall back to the current window.
+      try {
+        const tabs = await browser.tabs.query({ active: true });
+        const privateTab = (tabs || []).find((candidate) =>
+          candidate && candidate.incognito && Number.isInteger(candidate.windowId));
+        if (privateTab) {
+          details.windowId = privateTab.windowId;
+        }
+      } catch (_error) {
+        // Open in the current window instead.
+      }
+    }
+    await browser.tabs.create(details);
+  }
+
+  if (browser.notifications && browser.notifications.onClicked) {
     browser.notifications.onClicked.addListener((notificationId) => {
-      if (!String(notificationId || "").startsWith("anydownload-tracker:")) {
+      const id = String(notificationId || "");
+      let opened;
+      if (Tracker && id.startsWith("anydownload-tracker:")) {
+        const url = browser.runtime.getURL("tracking/tracking.html");
+        opened = browser.tabs.create({ active: true, url });
+      } else if (id.startsWith(DOWNLOADS_NOTIFICATION_PREFIX)) {
+        opened = openDownloadsPage(
+          id.startsWith(`${DOWNLOADS_NOTIFICATION_PREFIX}private:`)
+        );
+      } else {
         return undefined;
       }
-      const url = browser.runtime.getURL("tracking/tracking.html");
-      return browser.tabs.create({ active: true, url }).then(() =>
+      return opened.then(() =>
         browser.notifications.clear(notificationId).catch(() => undefined)
       ).catch(() => undefined);
     });
@@ -3708,7 +4113,8 @@
         return { updated: paused, paused };
       }).then(({ updated, paused }) => Promise.all([
         ...updated.map(syncTrackerAlarm),
-        ...paused.map((tracker) => notifyTracker(tracker, "error", `${tracker.pageTitle}: ${tracker.lastError}`))
+        ...paused.map((tracker) =>
+          notifyTracker(tracker, "error", `${tracker.pageTitle}: ${localize(tracker.lastError)}`))
       ])).catch((error) => {
         console.error("AnyDownload could not reconcile removed tracker permissions.", error);
       });
@@ -3735,6 +4141,135 @@
     });
   }
 
+  // Saved galleries: one storage record per website plus a small index of
+  // their sizes (see shared/gallery.js). Normal windows use storage.local and
+  // private windows storage.session. Everything below runs inside
+  // galleryMutationQueue. The sets only remember work done since this
+  // background context started; Firefox restarts it often.
+  const galleryAreasMigrated = new Set();
+  const galleryIndexesVerified = new Set();
+
+  function galleryStorage(incognito) {
+    return incognito
+      ? { name: "session", area: browser.storage.session }
+      : { name: "local", area: browser.storage.local };
+  }
+
+  // Moves an area's galleries out of the single record that versions up to
+  // 1.30 kept them in. Normally this is one small read that finds nothing.
+  // The old record is removed last, so a move that was interrupted is simply
+  // repeated: sites that already have their own record are left untouched.
+  async function migrateSiteGalleriesLocked(storage) {
+    const { area, name } = storage;
+    if (galleryAreasMigrated.has(name)) {
+      return;
+    }
+    const legacy = await area.get(Gallery.LEGACY_STORAGE_KEY);
+    if (legacy && Object.prototype.hasOwnProperty.call(legacy, Gallery.LEGACY_STORAGE_KEY)) {
+      let existing;
+      if (typeof area.getKeys === "function") {
+        const keys = (await area.getKeys())
+          .filter((key) => typeof key === "string" && key.startsWith(Gallery.SITE_KEY_PREFIX));
+        existing = keys.length ? await area.get(keys) : {};
+      } else {
+        existing = await area.get(null);
+      }
+      const plan = Gallery.planMigration(legacy[Gallery.LEGACY_STORAGE_KEY], existing);
+      if (plan.remove.length) {
+        await area.remove(plan.remove);
+      }
+      await area.set(plan.set);
+      await area.remove(Gallery.LEGACY_STORAGE_KEY);
+      galleryIndexesVerified.add(name);
+    }
+    galleryAreasMigrated.add(name);
+  }
+
+  // Runs the move at browser start and after an update instead of on the
+  // first gallery request. A failure is retried by that request.
+  function migrateSiteGalleries() {
+    if (!Gallery) {
+      return Promise.resolve();
+    }
+    const operation = galleryMutationQueue.catch(() => undefined).then(async () => {
+      for (const incognito of [false, true]) {
+        try {
+          await migrateSiteGalleriesLocked(galleryStorage(incognito));
+        } catch (error) {
+          console.error("AnyDownload could not move its saved galleries to per-site storage.", error);
+        }
+      }
+    });
+    galleryMutationQueue = operation;
+    return operation;
+  }
+
+  // The index a save is planned against, plus gallery keys to remove because
+  // their value cannot be read. The stored index is used as it is unless it
+  // is missing or damaged, does not list the stored gallery being saved, or
+  // (checked once per background start, and only where Firefox 143+ can list
+  // keys without reading values) names other sites than the keys that exist.
+  // Only then are other galleries read: the ones the index lacks, or the
+  // whole area on Firefox 140-142.
+  async function loadGalleryIndexLocked(storage, stored, storageKey, siteKey) {
+    const { area, name } = storage;
+    const index = Gallery.normalizeIndex(stored[Gallery.INDEX_KEY]);
+    const listsKeys = typeof area.getKeys === "function";
+    const tracksSite = Boolean(index) && (!Object.prototype.hasOwnProperty.call(stored, storageKey) ||
+      index.some((entry) => entry.siteKey === siteKey));
+    if (tracksSite && (!listsKeys || galleryIndexesVerified.has(name))) {
+      return { index, invalid: [] };
+    }
+    let known = [];
+    let unindexed;
+    if (listsKeys) {
+      const reconciled = Gallery.reconcileIndex(index, await area.getKeys());
+      known = reconciled.index;
+      unindexed = reconciled.untracked.length ? await area.get(reconciled.untracked) : {};
+    } else {
+      unindexed = await area.get(null);
+    }
+    const rebuilt = Gallery.rebuildIndex(unindexed);
+    return { index: known.concat(rebuilt.index), invalid: rebuilt.invalid };
+  }
+
+  async function siteGalleryMessageLocked(message) {
+    if (!Gallery || !["get", "save", "clear"].includes(message.action)) {
+      throw new Error("Unknown gallery action.");
+    }
+    const siteKey = Core.siteKeyForUrl(Gallery.pageUrl(message.siteKey));
+    if (!siteKey) {
+      throw new Error("A gallery must belong to an HTTP(S) website.");
+    }
+    const storage = galleryStorage(message.incognito);
+    const { area } = storage;
+    await migrateSiteGalleriesLocked(storage);
+    const storageKey = Gallery.storageKeyForSite(siteKey);
+    if (message.action === "get") {
+      const stored = await area.get(storageKey);
+      return { ok: true, gallery: Gallery.storedSite(stored[storageKey], siteKey) };
+    }
+    const stored = await area.get([storageKey, Gallery.INDEX_KEY]);
+    const result = Gallery.updateSite(stored[storageKey], { ...message, siteKey });
+    if (result.stale) {
+      return { ok: true, gallery: result.gallery, stale: true };
+    }
+    const { index, invalid } = await loadGalleryIndexLocked(storage, stored, storageKey, siteKey);
+    const plan = Gallery.planSave(index, result.gallery);
+    // Evicted galleries go first, so the area never holds more than its
+    // limits (storage.session has a quota). If the write below then fails,
+    // the index still lists them; such entries are dropped by the next save
+    // that needs their room or by the next check against the stored keys.
+    const obsolete = invalid.concat(plan.evicted.map((evicted) => Gallery.storageKeyForSite(evicted)));
+    if (obsolete.length) {
+      await area.remove(obsolete);
+    }
+    // One call for the gallery and the index, so they change together.
+    await area.set({ [storageKey]: result.gallery, [Gallery.INDEX_KEY]: plan.index });
+    galleryIndexesVerified.add(storage.name);
+    return { ok: true, gallery: result.gallery, stale: false };
+  }
+
   browser.runtime.onMessage.addListener((message) => {
     if (!message) {
       return undefined;
@@ -3757,27 +4292,7 @@
     }
 
     if (message.type === "SITE_GALLERY") {
-      // ponytail: one bounded storage record; split by site if writes contend.
-      const operation = galleryMutationQueue.catch(() => undefined).then(async () => {
-        if (!Gallery || !["get", "save", "clear"].includes(message.action)) {
-          throw new Error("Unknown gallery action.");
-        }
-        const siteKey = Core.siteKeyForUrl(Gallery.pageUrl(message.siteKey));
-        if (!siteKey) {
-          throw new Error("A gallery must belong to an HTTP(S) website.");
-        }
-        const area = message.incognito ? browser.storage.session : browser.storage.local;
-        const stored = await area.get(Gallery.STORAGE_KEY);
-        const sites = stored[Gallery.STORAGE_KEY];
-        if (message.action === "get") {
-          return { ok: true, gallery: Gallery.getSite(sites, siteKey) };
-        }
-        const result = Gallery.updateSites(sites, { ...message, siteKey });
-        if (!result.stale) {
-          await area.set({ [Gallery.STORAGE_KEY]: result.sites });
-        }
-        return { ok: true, gallery: result.gallery, stale: result.stale };
-      });
+      const operation = galleryMutationQueue.catch(() => undefined).then(() => siteGalleryMessageLocked(message));
       galleryMutationQueue = operation;
       return operation.catch((error) => ({ ok: false, error: error.message || String(error) }));
     }
@@ -3835,6 +4350,15 @@
         ok: false,
         error: error && error.message ? error.message : String(error)
       }));
+    }
+
+    if (message.type === "DOWNLOAD_SETTINGS") {
+      return Promise.resolve()
+        .then(() => downloadSettingsMessage(message))
+        .catch((error) => ({
+          ok: false,
+          error: error && error.message ? error.message : String(error)
+        }));
     }
 
     if (message.type !== "DOWNLOAD_BATCH") {

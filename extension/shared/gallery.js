@@ -8,7 +8,14 @@
 })(globalThis, function createGallery(Core, Ledger) {
   "use strict";
 
-  const STORAGE_KEY = "siteGalleries:v1";
+  // Each website's gallery is its own storage record, SITE_KEY_PREFIX followed
+  // by the site's origin, so saving one site neither reads nor rewrites the
+  // others. INDEX_KEY holds [{ siteKey, updatedAt, bytes }] and exists only to
+  // enforce MAX_SITES and MAX_BYTES without reading every gallery. Versions
+  // up to 1.30 kept all sites in one array under LEGACY_STORAGE_KEY.
+  const LEGACY_STORAGE_KEY = "siteGalleries:v1";
+  const SITE_KEY_PREFIX = "siteGallery:v2:";
+  const INDEX_KEY = "siteGalleryIndex:v2";
   const MAX_SITES = 20;
   const MAX_BYTES = 4 * 1024 * 1024;
   const MAX_SITE_BYTES = 3 * 1024 * 1024;
@@ -293,18 +300,39 @@
     return normalizeSite(value);
   }
 
-  function getSite(sites, siteKey) {
-    return normalizeSite((Array.isArray(sites) ? sites : []).find((site) => site && site.siteKey === siteKey) ||
-      { siteKey, records: [] });
+  function storageKeyForSite(siteKey) {
+    const url = typeof siteKey === "string" ? parsedPageUrl(siteKey) : null;
+    return url && url.origin === siteKey ? `${SITE_KEY_PREFIX}${siteKey}` : "";
   }
 
-  function updateSites(sites, message, now = Date.now()) {
-    const current = getSite(sites, message.siteKey);
+  function siteKeyFromStorageKey(storageKey) {
+    const siteKey = typeof storageKey === "string" && storageKey.startsWith(SITE_KEY_PREFIX)
+      ? storageKey.slice(SITE_KEY_PREFIX.length)
+      : "";
+    return storageKeyForSite(siteKey) ? siteKey : "";
+  }
+
+  // The gallery held by a site's own storage record. A missing record, or one
+  // that belongs to another site, reads as an empty gallery.
+  function storedSite(value, siteKey) {
+    return normalizeSite(value && typeof value === "object" && value.siteKey === siteKey
+      ? value
+      : { siteKey, records: [] });
+  }
+
+  function getSite(sites, siteKey) {
+    return storedSite((Array.isArray(sites) ? sites : []).find((site) => site && site.siteKey === siteKey), siteKey);
+  }
+
+  // Applies a save or clear to one site's stored gallery. Nothing may be
+  // written when the result is stale.
+  function updateSite(stored, message, now = Date.now()) {
+    const current = storedSite(stored, message.siteKey);
     if (!current) {
       throw new Error("A saved gallery must belong to an HTTP(S) website.");
     }
     if (message.action !== "clear" && message.epoch !== current.epoch) {
-      return { sites, gallery: current, stale: true };
+      return { gallery: current, stale: true };
     }
     const clearing = message.action === "clear";
     const gallery = normalizeSite({
@@ -320,6 +348,18 @@
         ...(Array.isArray(message.records) ? message.records.slice(0, MAX_ITEMS) : [])
       ]
     });
+    return { gallery, stale: false };
+  }
+
+  // The single-array (v1) form of updateSite plus planSave. Storage no longer
+  // uses it; it is the reference the per-site layout is tested against.
+  function updateSites(sites, message, now = Date.now()) {
+    const { gallery, stale } = updateSite(
+      (Array.isArray(sites) ? sites : []).find((site) => site && site.siteKey === message.siteKey), message, now
+    );
+    if (stale) {
+      return { sites, gallery, stale: true };
+    }
     const remaining = (Array.isArray(sites) ? sites : []).filter((site) => site && site.siteKey !== gallery.siteKey)
       .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
     const kept = [gallery];
@@ -333,6 +373,141 @@
       }
     }
     return { sites: kept, gallery, stale: false };
+  }
+
+  function indexEntry(gallery) {
+    return { siteKey: gallery.siteKey, updatedAt: gallery.updatedAt, bytes: byteLength(gallery) };
+  }
+
+  // The stored index as a list of entries, or null when it is missing or
+  // damaged and has to be rebuilt from the galleries that exist.
+  function normalizeIndex(value) {
+    if (!Array.isArray(value) || value.length > MAX_SITES) {
+      return null;
+    }
+    const seen = new Set();
+    const entries = [];
+    for (const entry of value) {
+      if (!entry || typeof entry !== "object" || !storageKeyForSite(entry.siteKey) || seen.has(entry.siteKey) ||
+        !Number.isFinite(entry.updatedAt) || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0) {
+        return null;
+      }
+      seen.add(entry.siteKey);
+      entries.push({ siteKey: entry.siteKey, updatedAt: entry.updatedAt, bytes: entry.bytes });
+    }
+    return entries;
+  }
+
+  // Applies the limits the way a save always has: `first` (the gallery being
+  // saved) stays, then the most recently updated candidates that fit MAX_SITES
+  // and MAX_BYTES. `measure` turns a candidate into its index entry and runs
+  // only for candidates that can still be kept.
+  function keepWithinLimits(first, candidates, measure) {
+    const kept = first ? [first] : [];
+    const evicted = [];
+    let bytes = first ? first.bytes : 0;
+    candidates.slice().sort((a, b) => b.updatedAt - a.updatedAt).forEach((candidate, position) => {
+      const entry = position < MAX_SITES && kept.length < MAX_SITES ? measure(candidate) : null;
+      if (entry && bytes + entry.bytes <= MAX_BYTES) {
+        kept.push(entry);
+        bytes += entry.bytes;
+      } else {
+        evicted.push(candidate.siteKey);
+      }
+    });
+    return { index: kept, evicted };
+  }
+
+  // The index after `gallery` is saved, and the sites that no longer fit;
+  // the caller removes their records from storage.
+  function planSave(index, gallery) {
+    const entry = indexEntry(gallery);
+    return keepWithinLimits(entry,
+      (Array.isArray(index) ? index : []).filter((item) => item.siteKey !== entry.siteKey), (item) => item);
+  }
+
+  // Index entries for the galleries in `stored`, a map of storage keys to
+  // values; keys of other features are ignored. A value under a gallery key
+  // that is not that site's gallery cannot be read, so its key is listed as
+  // `invalid` for the caller to remove.
+  function rebuildIndex(stored) {
+    const index = [];
+    const invalid = [];
+    for (const [storageKey, value] of Object.entries(stored && typeof stored === "object" ? stored : {})) {
+      if (!storageKey.startsWith(SITE_KEY_PREFIX)) {
+        continue;
+      }
+      const siteKey = siteKeyFromStorageKey(storageKey);
+      if (siteKey && value && typeof value === "object" && value.siteKey === siteKey && Array.isArray(value.records)) {
+        index.push({
+          siteKey, updatedAt: Number.isFinite(value.updatedAt) ? value.updatedAt : 0, bytes: byteLength(value)
+        });
+      } else {
+        invalid.push(storageKey);
+      }
+    }
+    index.sort((a, b) => b.updatedAt - a.updatedAt);
+    return { index, invalid };
+  }
+
+  // Compares the index with the storage keys that exist. `index` keeps the
+  // entries whose gallery is still stored; `untracked` lists gallery keys the
+  // index does not know, for the caller to read and pass to rebuildIndex.
+  function reconcileIndex(index, storageKeys) {
+    const present = new Set((Array.isArray(storageKeys) ? storageKeys : [])
+      .filter((key) => typeof key === "string" && key.startsWith(SITE_KEY_PREFIX)));
+    const kept = [];
+    for (const entry of Array.isArray(index) ? index : []) {
+      if (present.delete(storageKeyForSite(entry.siteKey))) {
+        kept.push(entry);
+      }
+    }
+    return { index: kept, untracked: Array.from(present) };
+  }
+
+  // Plans the move from the v1 array to per-site records. `stored` maps every
+  // gallery key that already exists to its value; a site that already has its
+  // own record keeps it, because that record is newer than the array. Returns
+  // the values to write in one call (the new site records and a fresh index)
+  // and the keys to remove. The caller removes LEGACY_STORAGE_KEY last, so a
+  // migration that was interrupted runs again and finds its own work done.
+  function planMigration(legacy, stored) {
+    const existing = rebuildIndex(stored);
+    const known = new Set(existing.index.map((entry) => entry.siteKey));
+    const legacySites = new Map();
+    for (const raw of Array.isArray(legacy) ? legacy : []) {
+      // As when the array was read: a site is its first entry with exactly that key.
+      const siteKey = raw && typeof raw === "object" && storageKeyForSite(raw.siteKey) ? raw.siteKey : "";
+      if (siteKey && !known.has(siteKey) && !legacySites.has(siteKey)) {
+        legacySites.set(siteKey, raw);
+      }
+    }
+    const migrated = new Map();
+    const plan = keepWithinLimits(null, [
+      ...existing.index,
+      ...Array.from(legacySites, ([siteKey, raw]) => ({
+        siteKey, updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0
+      }))
+    ], (candidate) => {
+      if (!legacySites.has(candidate.siteKey)) {
+        return candidate;
+      }
+      const site = normalizeSite(legacySites.get(candidate.siteKey));
+      migrated.set(candidate.siteKey, site);
+      return indexEntry(site);
+    });
+    const values = { [INDEX_KEY]: plan.index };
+    for (const entry of plan.index) {
+      if (migrated.has(entry.siteKey)) {
+        values[storageKeyForSite(entry.siteKey)] = migrated.get(entry.siteKey);
+      }
+    }
+    return {
+      set: values,
+      remove: existing.invalid.concat(
+        plan.evicted.filter((siteKey) => !legacySites.has(siteKey)).map(storageKeyForSite)
+      )
+    };
   }
 
   // This function is serialized into the source tab; keep it self-contained.
@@ -420,9 +595,12 @@
   }
 
   return {
-    STORAGE_KEY, MAX_SITES, MAX_BYTES, MAX_ITEMS, MAX_PAGES, MAX_FAPELLO_PAGES, MAX_STEPS, MAX_DURATION_MS,
+    LEGACY_STORAGE_KEY, SITE_KEY_PREFIX, INDEX_KEY,
+    MAX_SITES, MAX_BYTES, MAX_SITE_BYTES, MAX_ITEMS, MAX_PAGES, MAX_FAPELLO_PAGES, MAX_STEPS, MAX_DURATION_MS,
     pageUrl, isFapelloUrl, fapelloProfileUrl, fapelloNextPageUrl,
     profileKeyForUrl, galleryProfileKey, profileChanged,
-    youtubeUrl, normalizeRecord, recordKey, normalizeSite, normalizedSite, getSite, updateSites, scrollPage, fetchPage
+    youtubeUrl, normalizeRecord, recordKey, normalizeSite, normalizedSite,
+    storageKeyForSite, siteKeyFromStorageKey, storedSite, getSite, updateSite, updateSites,
+    normalizeIndex, planSave, rebuildIndex, reconcileIndex, planMigration, scrollPage, fetchPage
   };
 });

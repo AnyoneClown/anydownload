@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 const Core = require("../extension/shared/core.js");
+const I18n = require("../extension/shared/i18n.js");
 const YouTube = require("../extension/shared/youtube.js");
 
 function storageArea(initial = {}) {
@@ -380,6 +381,7 @@ function storageArea(initial = {}) {
 
   const sandbox = {
     AbortController: AbortControllerFixture,
+    AnyDownloadI18n: I18n,
     ImageDownloaderArchive: Archive,
     ImageDownloaderCore: Core,
     ImageDownloaderCollector: collector,
@@ -420,6 +422,10 @@ function storageArea(initial = {}) {
   await installed();
   assert.equal(menuEntries.length, 6);
   assert.equal(menuEntries[0].id, "anydownload-image-actions");
+  assert.deepEqual(
+    menuEntries.map((entry) => entry.title),
+    ["AnyDownload", "Download media", "Preview media", "Ignore media on this site", undefined, "Open media list…"]
+  );
   assert.ok(menuEntries.every((entry) => entry.contexts.includes("image")));
   assert.ok(menuEntries.every((entry) => entry.contexts.includes("video")));
   assert.equal(actionClicked, null, "A default popup suppresses action.onClicked, so the listener must not be registered");
@@ -794,6 +800,14 @@ function storageArea(initial = {}) {
       index === 3 ? { stream: true, contentLength: 65536 } : {}
     ));
   });
+  // The "replace the existing file" preference is for queue downloads only.
+  const replaceExisting = await runtimeMessage({
+    type: "DOWNLOAD_SETTINGS",
+    action: "set",
+    settings: { conflictAction: "overwrite" }
+  });
+  assert.equal(replaceExisting.ok, true);
+  assert.equal(local.data["downloadSettings:v1"].conflictAction, "overwrite");
   const downloadsBeforeArchive = downloadRequests.length;
   const successfulArchive = await runtimeMessage({
     type: "DOWNLOAD_ARCHIVE",
@@ -818,7 +832,12 @@ function storageArea(initial = {}) {
   const archiveDownload = downloadRequests[downloadRequests.length - 1];
   assert.match(archiveDownload.url, /^blob:anydownload-/);
   assert.equal(archiveDownload.filename, "Archive tests/gallery/gallery.zip");
-  assert.equal(archiveDownload.conflictAction, "uniquify");
+  assert.equal(archiveDownload.conflictAction, "uniquify", "A ZIP never replaces an existing archive");
+  await runtimeMessage({
+    type: "DOWNLOAD_SETTINGS",
+    action: "set",
+    settings: { conflictAction: "uniquify" }
+  });
   assert.equal(archiveDownload.saveAs, false);
   assert.equal(archiveDownload.incognito, true);
   assert.equal(fetchRequests.length, 4, "Embedded data images must be decoded without fetch");
@@ -1036,6 +1055,79 @@ function storageArea(initial = {}) {
   ));
   assert.equal(typeof androidInstalled, "function");
   await androidInstalled();
+
+  // The menu titles follow Firefox's language. Firefox keeps the menus of a
+  // non-persistent background between sessions, so they are rebuilt on every
+  // browser start: that is when a changed language takes effect.
+  const ukrainianMenus = [];
+  let ukrainianMenuRemovals = 0;
+  let ukrainianInstalled = null;
+  let ukrainianStartup = null;
+  const ukrainianBrowser = {
+    ...browser,
+    menus: {
+      ...browser.menus,
+      create(details, callback) {
+        ukrainianMenus.push(details);
+        if (callback) {
+          callback();
+        }
+        return details.id;
+      },
+      async removeAll() {
+        ukrainianMenuRemovals += 1;
+        ukrainianMenus.length = 0;
+      }
+    },
+    runtime: {
+      ...browser.runtime,
+      onInstalled: {
+        addListener(listener) {
+          ukrainianInstalled = listener;
+        }
+      },
+      onStartup: {
+        addListener(listener) {
+          ukrainianStartup = listener;
+        }
+      }
+    }
+  };
+  vm.runInNewContext(source, {
+    ...sandbox,
+    AnyDownloadI18n: I18n.create({
+      language: "uk",
+      locales: {
+        uk: {
+          strings: {
+            "Download media": "Завантажити медіа",
+            "Preview media": "Попередній перегляд медіа",
+            "Ignore media on this site": "Ігнорувати медіа на цьому сайті",
+            "Open media list…": "Відкрити список медіа…"
+          }
+        }
+      }
+    }),
+    browser: ukrainianBrowser
+  }, { filename: "background-ukrainian.js" });
+  const ukrainianTitles = [
+    "AnyDownload",
+    "Завантажити медіа",
+    "Попередній перегляд медіа",
+    "Ігнорувати медіа на цьому сайті",
+    undefined,
+    "Відкрити список медіа…"
+  ];
+  assert.equal(ukrainianMenus.length, 0, "Menus are still created from events only");
+  await ukrainianInstalled();
+  assert.deepEqual(ukrainianMenus.map((entry) => entry.title), ukrainianTitles);
+  assert.deepEqual(ukrainianMenus.map((entry) => entry.id), menuEntries.slice(0, 6).map((entry) => entry.id),
+    "Translating a title must not change the menu identifiers");
+  assert.equal(typeof ukrainianStartup, "function");
+  const removalsBeforeStartup = ukrainianMenuRemovals;
+  await ukrainianStartup();
+  assert.equal(ukrainianMenuRemovals, removalsBeforeStartup + 1, "A browser start replaces the stored menus");
+  assert.deepEqual(ukrainianMenus.map((entry) => entry.title), ukrainianTitles);
 
   console.log("All context-menu background checks passed.");
 })().catch((error) => {

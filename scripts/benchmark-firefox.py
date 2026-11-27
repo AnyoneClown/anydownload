@@ -65,6 +65,36 @@ HOOK = '''
   globalThis.__anydownloadBench = bench;
 '''
 
+# Saved galleries are one storage record per website plus an index
+# (extension/shared/gallery.js). A baseline built from an older commit still
+# keeps every site in one 'siteGalleries:v1' array, so these page-side helpers
+# read either layout and report galleries sorted by site.
+GALLERY_STORAGE = '''
+  const galleryStorageKeys = async area => (typeof area.getKeys === 'function'
+    ? await area.getKeys() : Object.keys(await area.get(null)))
+    .filter(key => key === 'siteGalleries:v1' || key === 'siteGalleryIndex:v2' || key.startsWith('siteGallery:v2:'));
+  const savedGalleries = async area => {
+    const keys = await galleryStorageKeys(area);
+    const stored = keys.length ? await area.get(keys) : {};
+    const siteKeys = keys.filter(key => key.startsWith('siteGallery:v2:'));
+    const index = stored['siteGalleryIndex:v2'];
+    if (siteKeys.length || index) {
+      if (keys.includes('siteGalleries:v1')) throw new Error('Old gallery record was left beside per-site records');
+      const indexed = Array.isArray(index) ? index.map(entry => 'siteGallery:v2:' + entry.siteKey).sort() : null;
+      if (JSON.stringify(indexed) !== JSON.stringify(siteKeys.slice().sort())) {
+        throw new Error('Gallery index does not match stored galleries: ' + JSON.stringify(indexed) + ' vs ' + JSON.stringify(siteKeys));
+      }
+      for (const key of siteKeys) {
+        if (!stored[key] || 'siteGallery:v2:' + stored[key].siteKey !== key) throw new Error('Gallery stored under another site key: ' + key);
+      }
+    }
+    return [...siteKeys.map(key => stored[key]), ...(Array.isArray(stored['siteGalleries:v1']) ? stored['siteGalleries:v1'] : [])]
+      .sort((left, right) => (left.siteKey < right.siteKey ? -1 : left.siteKey > right.siteKey ? 1 : 0));
+  };
+  const stable = sites => sites.map(({siteKey,epoch,records})=>({siteKey,epoch,records}));
+  const recordCount = sites => sites.reduce((total, site) => total + site.records.length, 0);
+'''
+
 
 class Firefox:
     def __init__(self, binary, directory, port):
@@ -191,6 +221,15 @@ class Firefox:
 
 
 def instrument(path):
+    # The regression checks compare English interface text, and the installed
+    # Firefox may be a localized build, so the test copies always use English.
+    # A baseline from before localization has no i18n.js.
+    i18n = path / 'shared/i18n.js'
+    if i18n.exists():
+        detected = 'language: detectLanguage()'
+        i18n_source = i18n.read_text()
+        assert i18n_source.count(detected) == 1
+        i18n.write_text(i18n_source.replace(detected, 'language: "en"'))
     file = path / 'popup/popup.js'
     source = file.read_text()
     entry = '  document.addEventListener("DOMContentLoaded", () => {'
@@ -247,6 +286,14 @@ def run_variant(name, extension, firefox, directory, origin, port, opening_only=
         ''', ADDON_ID, origin)
         driver.navigate(f'moz-extension://{uuid}/history/history.html')
         manager_handle = driver.command('WebDriver:GetWindowHandle')
+        # The fixture galleries are SVG files, which the manager's default
+        # "Photos only" filter hides. Store an explicit choice so every
+        # fixture item is listed and selected, as these measurements expect.
+        driver.async_execute('''
+          await browser.storage.local.set({smartFilters: {mediaType: 'any', photosOnly: false, format: 'any',
+            minWidth: 0, minHeight: 0, orientation: 'any'}});
+          return true;
+        ''')
         source = driver.async_execute('return await browser.tabs.create({url:arguments[0],active:false});', origin + '/gallery-5000')
         driver.async_execute('''
           for (let tries=0; tries<200; tries++) {
@@ -299,7 +346,11 @@ def run_variant(name, extension, firefox, directory, origin, port, opening_only=
             for mode in (['fresh', 'saved'] if opening_samples > 1 else ['fresh']):
                 driver.navigate(f'moz-extension://{uuid}/history/history.html')
                 if mode == 'fresh':
-                    driver.async_execute("await browser.storage.local.remove('siteGalleries:v1'); return true;")
+                    driver.async_execute(GALLERY_STORAGE + '''
+                      const keys = await galleryStorageKeys(browser.storage.local);
+                      if (keys.length) await browser.storage.local.remove(keys);
+                      return true;
+                    ''')
                 driver.navigate(manager_url)
                 ready = driver.wait('return window.__anydownloadBench && window.__anydownloadBench.initialized && window.__anydownloadBench.firstPaintAt && {count:window.__anydownloadBench.state.images.length,selected:window.__anydownloadBench.state.selected.size,ms:window.__anydownloadBench.initialized,firstReadyMs:window.__anydownloadBench.firstReadyAt,firstPaintMs:window.__anydownloadBench.firstPaintAt,stages:window.__anydownloadBench.openingStages,errors:window.__anydownloadBench.errors,notice:document.getElementById("notice").textContent};')
                 assert ready['count'] == 5000 and ready['selected'] == 5000 and not ready['errors'], ready
@@ -352,18 +403,18 @@ def run_variant(name, extension, firefox, directory, origin, port, opening_only=
         (directory / 'result.json').write_text(json.dumps(result, indent=2))
         screenshot = driver.command('WebDriver:TakeScreenshot', {'id': None, 'full': False, 'scroll': False})
         (directory / 'manager.png').write_bytes(base64.b64decode(screenshot))
-        private_window = driver.async_execute('''
+        private_window = driver.async_execute(GALLERY_STORAGE + '''
           if (!await browser.extension.isAllowedIncognitoAccess()) throw new Error('Test addon has no private access');
           await window.__anydownloadBench.saveCurrentGallery();
-          const before = await browser.storage.local.get('siteGalleries:v1');
+          const before = await savedGalleries(browser.storage.local);
+          if (!before.length) throw new Error('The normal collection was not saved in local storage');
           const win = await browser.windows.create({incognito:true, url:arguments[0]+'/gallery-1200'});
           const tab = win.tabs[0];
           for (let tries=0; tries<200; tries++) {
             if ((await browser.tabs.get(tab.id)).status === 'complete') break;
             await new Promise(resolve=>setTimeout(resolve,50));
           }
-          const stable = sites => sites.map(({siteKey,epoch,records})=>({siteKey,epoch,records}));
-          return {windowId:win.id, sourceTabId:tab.id, normalGallery:JSON.stringify(stable(before['siteGalleries:v1']))};
+          return {windowId:win.id, sourceTabId:tab.id, normalGallery:JSON.stringify(stable(before))};
         ''', origin)
         driver.context('chrome')
         driver.execute('''
@@ -380,18 +431,17 @@ def run_variant(name, extension, firefox, directory, origin, port, opening_only=
         driver.command('WebDriver:SwitchToWindow', {'handle': new_handles.pop()})
         private_ready = driver.wait('return window.__anydownloadBench && window.__anydownloadBench.initialized && {count:window.__anydownloadBench.state.images.length,incognito:window.__anydownloadBench.state.incognito,errors:window.__anydownloadBench.errors};')
         assert private_ready == {'count': 1200, 'incognito': True, 'errors': []}, private_ready
-        result['private'] = driver.async_execute('''
-          const local = await browser.storage.local.get('siteGalleries:v1');
-          const session = await browser.storage.session.get('siteGalleries:v1');
-          const stable = sites => sites.map(({siteKey,epoch,records})=>({siteKey,epoch,records}));
-          if (JSON.stringify(stable(local['siteGalleries:v1'])) !== arguments[0]) throw new Error('Private scan modified normal saved gallery records; before='+JSON.parse(arguments[0]).flatMap(site=>site.records).length+', after='+local['siteGalleries:v1'].flatMap(site=>site.records).length);
-          const privateRecords = session['siteGalleries:v1']?.flatMap(site=>site.records)||[];
-          if (privateRecords.length !== 1200) throw new Error('Private collection was not saved in session storage');
-          return {incognito:window.__anydownloadBench.state.incognito, privateRecords:privateRecords.length,
-            normalRecords:local['siteGalleries:v1'].flatMap(site=>site.records).length, normalGalleryUnchanged:true,
+        result['private'] = driver.async_execute(GALLERY_STORAGE + '''
+          const local = await savedGalleries(browser.storage.local);
+          const session = await savedGalleries(browser.storage.session);
+          if (JSON.stringify(stable(local)) !== arguments[0]) throw new Error('Private scan modified normal saved gallery records; before='+recordCount(JSON.parse(arguments[0]))+', after='+recordCount(local));
+          const privateRecords = recordCount(session);
+          if (privateRecords !== 1200) throw new Error('Private collection was not saved in session storage');
+          return {incognito:window.__anydownloadBench.state.incognito, privateRecords,
+            normalRecords:recordCount(local), normalGalleryUnchanged:true,
             rows:document.querySelectorAll('.image-row').length, errors:window.__anydownloadBench.errors};
         ''', private_window['normalGallery'])
-        result['liveCapture'] = driver.async_execute('''
+        result['liveCapture'] = driver.async_execute(GALLERY_STORAGE + '''
           const bench = window.__anydownloadBench;
           document.getElementById('select-none-button').click();
           document.querySelector('.image-row input[type=checkbox]').click();
@@ -409,9 +459,8 @@ def run_variant(name, extension, firefox, directory, origin, port, opening_only=
             if(bench.state.images.length===1201&&!bench.state.busy) {
               bench.stopLiveCapture(); await bench.saveCurrentGallery();
               if(!bench.state.selected.has(selectedUrl)) throw new Error('Live scan lost existing selection');
-              const local=await browser.storage.local.get('siteGalleries:v1');
-              const stable=sites=>sites.map(({siteKey,epoch,records})=>({siteKey,epoch,records}));
-              if(JSON.stringify(stable(local['siteGalleries:v1']))!==arguments[0]) throw new Error('Private live update modified normal gallery');
+              const local=await savedGalleries(browser.storage.local);
+              if(JSON.stringify(stable(local))!==arguments[0]) throw new Error('Private live update modified normal gallery');
               return {count:bench.state.images.length,existingSelectionRetained:true,normalGalleryUnchanged:true,
                 elapsedMs:performance.now()-started,errors:bench.errors};
             }

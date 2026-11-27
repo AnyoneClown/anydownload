@@ -2,6 +2,7 @@
   "use strict";
   const Immich = globalThis.ImageDownloaderImmich;
   const Integrations = globalThis.AnyDownloadIntegrations;
+  const { t, localize } = globalThis.AnyDownloadI18n;
   const elements = {};
   let client;
   let account = {};
@@ -22,6 +23,17 @@
     elements.error.hidden = !message;
     elements["load-error-actions"].hidden = !message || source !== "refresh";
   }
+  // Sentences that show permission names as <code> samples. i18n.js translates
+  // whole text nodes, which would cut such a sentence into fragments, so the
+  // page marks them translate="no" and they are filled here from one sentence.
+  function fillWithCode(element, sentence, samples) {
+    element.replaceChildren(...sentence.split(/\{([A-Za-z]+)\}/).map((piece, index) => {
+      if (index % 2 === 0) return piece;
+      const code = document.createElement("code");
+      code.textContent = samples[piece];
+      return code;
+    }).filter(piece => piece !== ""));
+  }
   function selected() { return connections.find(value => value.id === elements.connections.value); }
   function shouldRestoreFocus(origin) {
     const current = document.activeElement;
@@ -34,7 +46,7 @@
     const disabled = busy || refreshing || !signedIn;
     elements["provider-overview"].hidden = signedIn && connections.length > 0;
     elements["provider-prerequisites"].hidden = signedIn;
-    elements["upload-guide-title"].textContent = signedIn && connections.length ? "Upload to Immich" : "After connecting";
+    elements["upload-guide-title"].textContent = signedIn && connections.length ? t("Upload to Immich") : t("After connecting");
     elements["upload-guide-actions"].hidden = !signedIn || !connections.length;
     elements.content.hidden = !loaded;
     elements["signin-panel"].hidden = !loaded || signedIn;
@@ -58,8 +70,8 @@
     elements["retry-load"].disabled = busy || refreshing;
     elements["refresh-button"].setAttribute("aria-busy", String(refreshing));
     elements["connection-form"].setAttribute("aria-busy", String(busy));
-    elements["form-title"].textContent = saved ? "Replace API key" : "Connect server";
-    elements.save.textContent = active ? "Testing…" : saved ? "Test & replace key" : "Test & save";
+    elements["form-title"].textContent = saved ? t("Replace API key") : t("Connect server");
+    elements.save.textContent = active ? t("Testing…") : saved ? t("Test & replace key") : t("Test & save");
   }
   function choose() {
     if (busy || refreshing) return;
@@ -98,7 +110,7 @@
       connections = values;
       const desiredId = !selectionInitialized ? connections[0]?.id || ""
         : connections.some(value => value.id === selectedId) ? selectedId : "";
-      const options = [...connections.map(value => new Option(value.serverUrl, value.id)), new Option("Add server…", "")];
+      const options = [...connections.map(value => new Option(value.serverUrl, value.id)), new Option(t("Add server…"), "")];
       elements.connections.replaceChildren(...options);
       elements.connections.value = desiredId;
       const current = selected();
@@ -112,7 +124,7 @@
       if (errorSource === "refresh") error();
       render();
     } catch (_error) {
-      error("Could not load connections. Refresh to retry, or check sign-in on Account.", "refresh");
+      error(t("Could not load connections. Refresh to retry, or check sign-in on Account."), "refresh");
     } finally {
       refreshing = false;
       elements["page-loading"].hidden = true;
@@ -131,7 +143,7 @@
     // here before asking for a permission and testing a key that cannot be saved.
     if (!selected() && connections.length >= 20) {
       elements["api-key"].value = "";
-      error("The account connection limit was reached. Disconnect an unused server first.");
+      error(t("The account connection limit was reached. Disconnect an unused server first."));
       return;
     }
     let credential;
@@ -143,7 +155,7 @@
       permission = browser.permissions.request({ origins: [Immich.permissionPattern(credential.serverUrl)] });
     } catch (failure) {
       if (credential) credential.apiKey = "";
-      error(failure instanceof Immich.ImmichError ? Immich.errorMessage(failure.code) : "Firefox could not request server access. Try again.");
+      error(failure instanceof Immich.ImmichError ? localize(Immich.errorMessage(failure.code)) : t("Firefox could not request server access. Try again."));
       return;
     }
     const saved = selected();
@@ -153,32 +165,32 @@
     busy = true;
     elements["api-key"].value = "";
     elements["server-url"].value = credential.serverUrl;
-    elements.status.textContent = "Waiting for server permission…";
+    elements.status.textContent = t("Waiting for server permission…");
     render();
     try {
       if (!await permission) {
         elements.status.textContent = "";
-        error("Server access was not granted. No connection was saved.");
+        error(t("Server access was not granted. No connection was saved."));
         return;
       }
       const current = await client.status();
       if (!current.signedIn || current.ownerId !== ownerId || operation.controller.signal.aborted) return;
-      elements.status.textContent = "Testing the API key on your Immich server…";
+      elements.status.textContent = t("Testing the API key on your Immich server…");
       const tested = await Immich.testConnection(credential, { signal: operation.controller.signal });
       if (operation.controller.signal.aborted) return;
-      elements.status.textContent = "Connection verified. Saving the encrypted API key…";
+      elements.status.textContent = t("Connection verified. Saving the encrypted API key…");
       const result = await client.save({ provider: "immich", serverUrl: credential.serverUrl, apiKey: credential.apiKey,
         ...(saved ? { connectionId: saved.id, defaultAlbumId: saved.defaultAlbumId } : {}) });
       connections = [...connections.filter(value => value.id !== result.id), result];
       elements.connections.add(new Option(result.serverUrl, result.id));
       elements.connections.value = result.id;
       editing = false;
-      elements.status.textContent = tested.canUseAlbums ? "Connection tested and saved. Library and album uploads are available."
-        : "Connection tested and saved. Library uploads are available; add the album permissions to choose an album.";
+      elements.status.textContent = tested.canUseAlbums ? t("Connection tested and saved. Library and album uploads are available.")
+        : t("Connection tested and saved. Library uploads are available; add the album permissions to choose an album.");
     } catch (failure) {
       elements.status.textContent = "";
-      error(failure instanceof Immich.ImmichError ? Immich.errorMessage(failure.code)
-        : "The connection could not be saved. Check account sign-in and cloud permissions, then explicitly retry with the key.");
+      error(failure instanceof Immich.ImmichError ? localize(Immich.errorMessage(failure.code))
+        : t("The connection could not be saved. Check account sign-in and cloud permissions, then explicitly retry with the key."));
     } finally {
       operation.credential.apiKey = "";
       operation.controller.abort();
@@ -202,7 +214,7 @@
     clearKey();
     error();
     busy = true;
-    elements.status.textContent = "Disconnecting your library…";
+    elements.status.textContent = t("Disconnecting your library…");
     render();
     try {
       await client.delete(saved.id);
@@ -210,10 +222,10 @@
       elements.connections.value = "";
       editing = false;
       elements["server-url"].value = "";
-      elements.status.textContent = "Connection and encrypted key deleted. Uploaded images remain in Immich.";
+      elements.status.textContent = t("Connection and encrypted key deleted. Uploaded images remain in Immich.");
     } catch (_error) {
       elements.status.textContent = "";
-      error("The connection could not be deleted. Check your sign-in and retry; deletion has not been confirmed.");
+      error(t("The connection could not be deleted. Check your sign-in and retry; deletion has not been confirmed."));
     } finally {
       busy = false;
       await refresh();
@@ -226,6 +238,12 @@
 
   async function initialize() {
     for (const element of document.querySelectorAll("[id]")) elements[element.id] = element;
+    fillWithCode(elements["provider-prerequisites"],
+      t("You need an existing Immich server and an API key with {permission} permission. For a local server, connect to its network or Tailscale."),
+      { permission: "asset.upload" });
+    fillWithCode(elements["key-help-text"],
+      t("Create a key in your Immich account with {upload}. For albums, also enable {read}, {create} and {user}."),
+      { upload: "asset.upload", read: "album.read", create: "albumAsset.create", user: "user.read" });
     const tab = await browser.tabs.getCurrent();
     if (browser.extension?.inIncognitoContext || tab?.incognito) {
       elements["page-loading"].hidden = true;
@@ -271,7 +289,7 @@
     elements.connections.addEventListener("change", choose);
     elements["connection-form"].addEventListener("submit", save);
     elements.disconnect.addEventListener("click", disconnect);
-    elements.cancel.addEventListener("click", () => { clearKey(); elements.status.textContent = "Cancelled. Re-enter the key to test again."; });
+    elements.cancel.addEventListener("click", () => { clearKey(); elements.status.textContent = t("Cancelled. Re-enter the key to test again."); });
     const accountChanged = (changes, area) => {
       const change = changes["cloudSync:v1"];
       if (area === "local" && change && Integrations.identity(change.oldValue) !== Integrations.identity(change.newValue)) {
@@ -304,7 +322,7 @@
   document.addEventListener("DOMContentLoaded", () => {
     initialize().catch(() => {
       elements["page-loading"].hidden = true;
-      error("Firefox could not open Integrations. Reopen this page in a normal window.");
+      error(t("Firefox could not open Integrations. Reopen this page in a normal window."));
     });
   }, { once: true });
 })();

@@ -144,6 +144,8 @@ const context = vm.createContext({
   AnyDownloadIntegrations: Integrations,
   AnyDownloadTracker: require("../extension/shared/tracker.js"),
   AnyDownloadGallery: require("../extension/shared/gallery.js"),
+  AnyDownloadVariants: require("../extension/shared/variants.js"),
+  AnyDownloadI18n: require("../extension/shared/i18n.js"),
   ImageDownloaderInstagram: require("../extension/shared/instagram.js"),
   setTimeout: () => 1, clearTimeout() {}, addEventListener() {},
   browser: {
@@ -205,7 +207,8 @@ source = source.replace(entry, `  globalThis.ui = { cacheElements, wireEvents, a
     markFilenamePreviewsDirty, applyDimensionResult, refreshDownloadStatuses,
     filteredImages, selectedDownloadableImages, resetMediaFilters, openGalleryPreview, openImagePreview,
     moveGalleryPreview, initializeTrackerEditor, initializeTrackerCreator, saveTracker, focusIgnoredToggle, persistSettings, ignoreStorageArea,
-    handleSettingsStorageChanges, showWorkspace, setIncognitoContext, beginSidebarTransition, loadIgnoredKeys, state, elements };
+    handleSettingsStorageChanges, showWorkspace, setIncognitoContext, beginSidebarTransition, loadIgnoredKeys, state, elements,
+    selectImage, updateTrackerUi, trackerFiltersFromControls };
 ${entry}`);
 vm.runInContext(source, context);
 const ui = context.ui;
@@ -615,8 +618,8 @@ for (const embedded of [false, true]) {
     const ruleKey = `ignoredImage:${encodeURIComponent("https://photos.example")}:${Core.ignoreKeyForUrl("https://photos.example/a.jpg")}`;
     const reads = [];
     context.browser.storage.local = { ...local,
-      getKeys: async () => ["siteGalleries:v1", "downloadLedger:v1", ruleKey],
-      get: async (keys) => { reads.push(keys); return keys === null ? { "siteGalleries:v1": [], [ruleKey]: 1 } : { [ruleKey]: 1 }; } };
+      getKeys: async () => ["siteGallery:v2:https://photos.example", "siteGalleryIndex:v2", "downloadLedger:v1", ruleKey],
+      get: async (keys) => { reads.push(keys); return keys === null ? { "siteGalleryIndex:v2": [], [ruleKey]: 1 } : { [ruleKey]: 1 }; } };
     ui.state.siteKey = "https://photos.example";
     ui.state.incognito = false;
     await ui.loadIgnoredKeys();
@@ -1214,6 +1217,153 @@ for (const embedded of [false, true]) {
   assert.equal(workspaceFrame.src, uploadSrcBeforePrivateUpload);
   ui.state.incognito = false;
 
+  // --- Photos only, the manager's default filter: what it hides is always one click away.
+  {
+    const before = {
+      images: ui.state.images, selected: [...ui.state.selected], filters: ui.state.smartFilters,
+      query: get("filter-input").value, pageUrl: ui.state.pageUrl, tracker: ui.state.tracker,
+      backgrounds: get("backgrounds-input").checked
+    };
+    const item = (url, width, height, extra) => ({ url, width, height, kinds: ["Image"], mediaType: "image", ...extra });
+    const lake = item("https://site.example/gallery/lake.jpg", 1600, 1000);
+    const logo = item("https://site.example/assets/logo.png", 400, 300);
+    const pixel = item("https://site.example/p.gif", 1, 1);
+    const unmeasured = item("https://site.example/gallery/unmeasured.jpg", 0, 0);
+    const handPicked = item("https://site.example/gallery/hand-picked.jpg", 0, 0);
+    const movie = item("https://site.example/clip.mp4", 0, 0, { mediaType: "video", kinds: ["Video"] });
+    const shown = () => Array.from(ui.filteredImages(), image => image.url);
+    const photosChip = () => get("active-filter-chips").children.find(button => button.dataset.filterKey === "photosOnly");
+    ui.state.showSelected = false;
+    ui.state.showIgnored = false;
+    ui.state.hideDownloaded = false;
+    get("filter-input").value = "";
+    ui.state.images = [lake, logo, pixel, unmeasured, handPicked, movie];
+    ui.state.selected.clear();
+    ui.applySmartFiltersToControls({ ...Filters.DEFAULT_FILTERS, photosOnly: true });
+    ui.renderImages();
+    assert.deepEqual(shown(), [lake.url, unmeasured.url, handPicked.url, movie.url],
+      "Photos only hides likely icons and pixels, keeps unmeasured images, and never hides videos");
+    const chip = photosChip();
+    assert.equal(chip.textContent, "Photos only · 2 hidden ×", "The chip says how many images the filter hides");
+    assert.equal(chip.getAttribute("aria-label"), "Remove filter: Photos only · 2 hidden");
+    assert.match(chip.title, /^Show 2 images that look like icons, logos/);
+    assert.equal(get("summary-label").textContent, "4 of 6 available shown · 2 hidden by Photos only");
+
+    get("media-type-video-button").click();
+    assert.deepEqual(shown(), [movie.url], "The Videos tab lists videos while Photos only is on");
+    assert.equal(photosChip().textContent, "Photos only ×", "No image of this view is hidden by the filter");
+    get("media-type-any-button").click();
+    assert.equal(photosChip().textContent, "Photos only · 2 hidden ×");
+
+    // A file whose size was unknown is selected like any other. When its
+    // real size shows it is an icon, an automatic selection is dropped and a
+    // selection made by hand is kept and reported as hidden.
+    ui.state.selected.add(unmeasured.url);
+    assert.equal(ui.selectImage(handPicked, true), true);
+    ui.applyDimensionResult(unmeasured.url, { width: 48, height: 48 });
+    ui.applyDimensionResult(handPicked.url, { width: 48, height: 48 });
+    ui.renderImages();
+    assert.equal(ui.state.selected.has(unmeasured.url), false, "A measured icon must not stay selected automatically");
+    assert.equal(ui.state.selected.has(handPicked.url), true, "A hand-made selection survives the measurement");
+    assert.deepEqual(shown(), [lake.url, movie.url]);
+    assert.equal(photosChip(), chip, "A changed hidden count updates the chip in place");
+    assert.equal(chip.textContent, "Photos only · 4 hidden ×");
+    assert.equal(get("selected-label").textContent, "1 selected · 1 hidden");
+    ui.selectImage(handPicked, false);
+    ui.state.selected.add(handPicked.url);
+    ui.applyDimensionResult(lake.url, { width: 1600, height: 1000 });
+    assert.equal(ui.state.selected.has(handPicked.url), true, "Only a measurement that hides a file deselects it");
+
+    const writesBeforeChip = settingsMessages.length;
+    chip.click();
+    assert.equal(ui.state.smartFilters.photosOnly, false, "Removing the chip shows everything the filter hid");
+    assert.equal(shown().length, 6);
+    assert.equal(photosChip(), undefined);
+    assert.equal(settingsMessages.length, writesBeforeChip + 1);
+    assert.equal(saved.smartFilters.photosOnly, false, "The choice is remembered like any other filter change");
+    assert.equal(get("summary-label").textContent, "6 media items");
+
+    // Media was found but Photos only hides all of it: say so, with the count and a way to show it.
+    ui.state.images = [logo, pixel];
+    ui.state.selected.clear();
+    ui.applySmartFiltersToControls({ ...Filters.DEFAULT_FILTERS, photosOnly: true });
+    ui.renderImages();
+    let emptyState = get("image-list").children[0];
+    assert.equal(emptyState.children[0].textContent, "Photos only is hiding 2 images");
+    assert.match(emptyState.children[1].textContent, /^They look like icons, logos, or other small graphics\. Show them/);
+    assert.deepEqual(emptyState.children.slice(2).map(child => child.textContent), ["Show 2 hidden images"],
+      "With no other filter, Clear filters would only repeat the same action");
+    assert.equal(ui.state.selected.size, 0, "Hidden icons are never selected for download");
+    emptyState.children[2].listeners.click();
+    assert.equal(ui.state.smartFilters.photosOnly, false);
+    assert.deepEqual(shown(), [logo.url, pixel.url]);
+
+    ui.applySmartFiltersToControls({ ...Filters.DEFAULT_FILTERS, photosOnly: true });
+    get("filter-input").value = "logo";
+    ui.renderImages();
+    emptyState = get("image-list").children[0];
+    assert.equal(emptyState.children[0].textContent, "Photos only is hiding 1 image");
+    assert.match(emptyState.children[1].textContent, /^It looks like an icon, a logo, or another small graphic\. Show it/);
+    assert.deepEqual(emptyState.children.slice(2).map(child => child.textContent), ["Show 1 hidden image", "Clear filters"],
+      "Another active filter keeps its own recovery");
+    get("filter-input").value = "nothing matches this";
+    ui.renderImages();
+    emptyState = get("image-list").children[0];
+    assert.equal(emptyState.children[0].textContent, "No matching media", "A search with no hidden matches keeps the usual message");
+    assert.deepEqual(emptyState.children.slice(2).map(child => child.textContent), ["Clear filters"]);
+    get("filter-input").value = "";
+
+    // Settings changed in another window: nothing stored means the manager's
+    // defaults (Photos only on, backgrounds off), not the shared ones.
+    ui.applySmartFiltersToControls({ ...Filters.DEFAULT_FILTERS, photosOnly: true });
+    get("backgrounds-input").checked = false;
+    ui.handleSettingsStorageChanges({
+      includeBackgrounds: { newValue: true },
+      smartFilters: { newValue: { ...Filters.DEFAULT_FILTERS, format: "png" } }
+    }, "local");
+    assert.equal(get("backgrounds-input").checked, true, "A first stored background choice reaches an open manager");
+    assert.equal(ui.state.smartFilters.format, "png", "A first stored filter choice reaches a manager showing its defaults");
+    assert.equal(ui.state.smartFilters.photosOnly, false);
+    ui.handleSettingsStorageChanges({
+      includeBackgrounds: { oldValue: true },
+      smartFilters: { oldValue: { ...Filters.DEFAULT_FILTERS, format: "png" } }
+    }, "local");
+    assert.equal(get("backgrounds-input").checked, false, "Removed settings fall back to backgrounds off");
+    assert.deepEqual({ ...ui.state.smartFilters }, { ...Filters.DEFAULT_FILTERS, photosOnly: true },
+      "Removed filters fall back to the manager's Photos only default");
+    assert.equal(Filters.DEFAULT_FILTERS.photosOnly, false, "The shared default that trackers and sync normalize against is unchanged");
+
+    // A tracker saved from the manager keeps the tracker meaning of Photos
+    // only (videos skipped too), and the panel says so before it is saved.
+    ui.state.pageUrl = "https://site.example/gallery";
+    ui.state.tracker = null;
+    ui.updateTrackerUi();
+    assert.match(get("tracker-status").textContent, /Photos only is on, so this tracker will skip videos\.$/);
+    assert.deepEqual({ ...ui.trackerFiltersFromControls() }, { ...Filters.DEFAULT_FILTERS, photosOnly: true });
+    get("media-type-filter-select").value = "image";
+    get("media-type-filter-select").listeners.change();
+    ui.updateTrackerUi();
+    assert.doesNotMatch(get("tracker-status").textContent, /skip videos/);
+    get("media-type-filter-select").value = "video";
+    get("media-type-filter-select").listeners.change();
+    assert.deepEqual({ ...ui.trackerFiltersFromControls() }, { ...Filters.DEFAULT_FILTERS, mediaType: "video" },
+      "The Videos view, where Photos only does nothing, is tracked without it");
+    assert.equal(ui.state.smartFilters.photosOnly, true, "The manager's own filters are not changed by that");
+    ui.applySmartFiltersToControls(Filters.DEFAULT_FILTERS);
+    ui.updateTrackerUi();
+    assert.doesNotMatch(get("tracker-status").textContent, /Photos only/);
+
+    ui.state.pageUrl = before.pageUrl;
+    ui.state.tracker = before.tracker;
+    get("backgrounds-input").checked = before.backgrounds;
+    get("filter-input").value = before.query;
+    ui.state.images = before.images;
+    ui.state.selected.clear();
+    for (const url of before.selected) ui.state.selected.add(url);
+    ui.applySmartFiltersToControls(before.filters);
+    ui.renderImages();
+  }
+
   const tracker = context.AnyDownloadTracker.normalizeTracker({
     id: "tracker-editor-001", url: "https://tracked.example/album", pageTitle: "Tracked album",
     folder: "Tracked photos", filenameTemplate: "{filename}", intervalMinutes: 60,
@@ -1245,6 +1395,8 @@ for (const embedded of [false, true]) {
   editorBrowser.extension.inIncognitoContext = false;
   get("filter-input").value = "unrelated gallery search";
   await editor.ui.initializeTrackerEditor();
+  assert.match(get("photos-only-help").textContent, /^Tracks photos only: videos and images that look like icons/,
+    "Tracker setup describes what Photos only means for a background check");
   assert.equal(editor.ui.state.tracker.id, tracker.id);
   assert.equal(editor.ui.state.pageUrl, tracker.url);
   assert.equal(get("folder-input").value, tracker.folder);
@@ -1310,7 +1462,12 @@ for (const embedded of [false, true]) {
   assert.equal(creatorStorageReads, 0, "Private creation routes must return before reading regular preferences");
   assert.equal(creatorMessages.length, 0);
   sourcePrivate = false;
+  get("photos-only-help").textContent = "";
   await creator.ui.initializeTrackerCreator();
+  assert.match(get("photos-only-help").textContent, /^Tracks photos only/);
+  assert.deepEqual({ ...creator.ui.state.smartFilters }, { ...Filters.DEFAULT_FILTERS },
+    "A new tracker without saved filters keeps the shared defaults: Photos only stays off");
+  assert.equal(get("photos-only-input").checked, false);
   assert.equal(get("tracker-page-field").hidden, false);
   assert.equal(get("tracker-page-input").value, "https://photos.example/gallery");
   assert.equal(creator.ui.state.pageUrl, "https://photos.example/gallery");
@@ -1417,5 +1574,89 @@ for (const embedded of [false, true]) {
   get("tracking-dashboard-button").click();
   assert.equal(new URL(creator.location.href).pathname, "/tracking/tracking.html", "Standalone setup can return to Trackers");
   assert.equal(new URL(creator.location.href).searchParams.get("sourceTabId"), "9");
+
+  // The same manager with the Ukrainian dictionary: labels, plural forms,
+  // text from other modules, and data that must stay as it is.
+  const ukrainianSource = ["../extension/locales/uk.js"]
+    .map(file => path.join(__dirname, file)).find(file => fs.existsSync(file));
+  if (ukrainianSource) {
+    const dictionary = ukrainianSource.endsWith(".json")
+      ? JSON.parse(fs.readFileSync(ukrainianSource, "utf8")) : require(ukrainianSource);
+    const ukNodes = new Map();
+    for (const [tag, id] of Array.from(html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g), match => [match[0], match[1]])) {
+      const node = new Element(/^<(\w+)/.exec(tag)[1]);
+      node.value = /\bvalue="([^"]*)"/.exec(tag)?.[1] || "";
+      node.hidden = /\bhidden\b/.test(tag);
+      ukNodes.set(id, node);
+    }
+    for (const match of html.matchAll(/<select[^>]+id="([^"]+)"[^>]*>([\s\S]*?)<\/select>/g)) {
+      const select = ukNodes.get(match[1]);
+      select.options = Array.from(match[2].matchAll(/<option[^>]+value="([^"]*)"[^>]*>/g), option => ({ value: option[1] }));
+      select.value = select.options[0]?.value || "";
+    }
+    const uk = vm.createContext({
+      ...context,
+      AnyDownloadI18n: require("../extension/shared/i18n.js").create({
+        language: "uk-UA",
+        locales: { uk: { ...dictionary, messages: {
+          ...dictionary.messages, "Enter a filename template.": "Введіть шаблон імені файлу."
+        } } }
+      }),
+      document: { ...context.document, documentElement: new Element(), body: new Element("body"), listeners: {},
+        getElementById: id => ukNodes.get(id) }
+    });
+    vm.runInContext(source, uk);
+    uk.ui.cacheElements();
+    uk.ui.state.incognito = false;
+    uk.ui.applySmartFiltersToControls(Filters.DEFAULT_FILTERS);
+    const ukGet = id => ukNodes.get(id);
+    const photo = name => ({ url: `https://photos.example/${name}.jpg`, width: 800, height: 600, kinds: ["image"] });
+    const clip = name => ({ url: `https://photos.example/${name}.mp4`, mediaType: "video", kinds: ["Video"] });
+    const select = images => {
+      uk.ui.state.images = images;
+      uk.ui.state.selected.clear();
+      for (const image of images) uk.ui.state.selected.add(image.url);
+      uk.ui.markFilenamePreviewsDirty();
+      uk.ui.updateSummary();
+    };
+    select([]);
+    assert.equal(ukGet("download-button").textContent, "Завантажити вибране");
+    assert.equal(ukGet("selected-label").textContent, "Вибрано: 0");
+    assert.equal(ukGet("action-detail").textContent, "Виберіть файли для завантаження");
+    assert.equal(ukGet("media-type-image-button").textContent, "Зображення (0)");
+    select([photo("one")]);
+    assert.equal(ukGet("download-button").textContent, "Завантажити зображення");
+    assert.equal(ukGet("action-detail").textContent, "Завантаження/Website media",
+      "The Downloads folder is named in Ukrainian; the default folder name is data and stays");
+    assert.equal(ukGet("folder-input").value, "Website media");
+    select([photo("one"), photo("two")]);
+    assert.equal(ukGet("download-button").textContent, "Завантажити 2 зображення");
+    select(["one", "two", "three", "four", "five"].map(photo));
+    assert.equal(ukGet("download-button").textContent, "Завантажити 5 зображень");
+    assert.equal(ukGet("selected-label").getAttribute("aria-label"), "Переглянути 5 вибраних файлів");
+    select([photo("one"), photo("two"), photo("three"), clip("four"), clip("five")]);
+    assert.equal(ukGet("download-button").textContent, "Завантажити 5 файлів");
+    assert.equal(ukGet("selected-label").textContent, "Вибрано: 5 · 2 відео");
+    select([clip("one"), clip("two")]);
+    assert.equal(ukGet("download-button").textContent, "Завантажити 2 відео");
+
+    const slide = { ...photo("slide"), kinds: ["Instagram post 2/4 image"] };
+    select([slide]);
+    const card = uk.ui.makeImageRow(slide).anydownloadParts;
+    assert.equal(card.meta.textContent, "800 × 600 · Instagram: допис 2/4, зображення",
+      "A collector's source label is translated where the card shows it");
+    assert.equal(card.statusBadge.textContent, "Нове");
+    assert.match(card.checkbox.getAttribute("aria-label"), /^Вибрати .*slide\.jpg$/);
+    assert.deepEqual(slide.kinds, ["Instagram post 2/4 image"], "The saved label itself stays in English");
+
+    await uk.ui.requestDownloads([]);
+    assert.equal(ukGet("notice-text").textContent, "Не вибрано жодного медіафайлу, який можна завантажити.");
+    ukGet("filename-template-input").value = "";
+    assert.equal(uk.ui.requireValidFilenameTemplate(), null);
+    assert.equal(ukGet("notice-text").textContent, "Введіть шаблон імені файлу.",
+      "A validation message from a shared module is translated where the notice shows it");
+    assert.equal(ukGet("filename-template-help").textContent, "Введіть шаблон імені файлу.");
+    assert.match(ukGet("filename-template-preview").textContent, /^Приклад: /);
+  }
   console.log("Popup UI tests passed: selection, media tabs, filter chips, per-file actions, live updates, preview focus, privacy, and navigation.");
 })().catch(error => { console.error(error); process.exitCode = 1; });

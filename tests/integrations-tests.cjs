@@ -156,8 +156,12 @@ async function openPage(options = {}) {
   const tests = [];
   const context = {
     URL, AbortController, console,
+    AnyDownloadI18n: options.i18n || require("../extension/shared/i18n.js"),
     Option: function Option(label, value) { this.label = label; this.value = value; },
-    document: { querySelectorAll: () => Object.values(nodes), addEventListener(_name, callback) { initialize = callback; } },
+    document: {
+      querySelectorAll: () => Object.values(nodes), addEventListener(_name, callback) { initialize = callback; },
+      createElement: tagName => ({ tagName, textContent: "" })
+    },
     addEventListener(name, callback) { lifecycle[name] = callback; },
     browser: h.browser, AnyDownloadIntegrations: Integrations,
     ImageDownloaderImmich: { ...Immich, async testConnection(credential, { signal }) {
@@ -573,6 +577,51 @@ async function setupGuidanceChecks() {
   assert.equal(privatePage.messages.length, 0, "Private setup guidance cannot expose or load normal-account connections");
 }
 
+// The Ukrainian text comes from the shipped dictionary.
+function ukrainianDictionary() {
+  for (const candidate of ["../extension/locales/uk.js"]) {
+    try { return require(candidate); } catch (_error) { /* Try the next source. */ }
+  }
+  return null;
+}
+
+async function localizationChecks() {
+  // Two hints show permission names as <code> samples and are filled from one
+  // sentence each; in English that must be exactly the text of the page.
+  const html = fs.readFileSync(path.join(__dirname, "../extension/integrations/integrations.html"), "utf8");
+  const pageText = id => new RegExp(`<p id="${id}"[^>]*>(.*?)</p>`).exec(html)[1].replace(/<[^>]+>/g, "");
+  const filledText = node => node.options.map(piece => typeof piece === "string" ? piece : piece.textContent).join("");
+  const english = await openPage({ signedIn: false });
+  for (const id of ["provider-prerequisites", "key-help-text"]) {
+    assert.match(html, new RegExp(`<p id="${id}"[^>]*translate="no"`));
+    assert.equal(filledText(english.nodes[id]), pageText(id));
+  }
+  assert.deepEqual(english.nodes["key-help-text"].options.filter(piece => piece.tagName === "code").map(piece => piece.textContent),
+    ["asset.upload", "album.read", "albumAsset.create", "user.read"]);
+  english.lifecycle.pagehide();
+
+  const dictionary = ukrainianDictionary();
+  if (!dictionary) return;
+  const i18n = require("../extension/shared/i18n.js").create({ language: "uk", locales: { uk: dictionary } });
+  const page = await openPage({ i18n, failedTest: true });
+  assert.equal(page.nodes["upload-guide-title"].textContent, "Вивантаження до Immich");
+  assert.equal(page.nodes.connections.options.at(-1).label, "Додати сервер…");
+  assert.equal(filledText(page.nodes["provider-prerequisites"]),
+    "Потрібен наявний сервер Immich і ключ API з дозволом asset.upload. Якщо сервер локальний, під’єднайтеся до його мережі або Tailscale.");
+  assert.equal(page.nodes["provider-prerequisites"].options[1].textContent, "asset.upload");
+  page.nodes["replace-key-button"].listeners.click();
+  assert.equal(page.nodes["form-title"].textContent, "Заміна ключа API");
+  assert.equal(page.nodes.save.textContent, "Перевірити й замінити ключ");
+  page.nodes["api-key"].value = KEY;
+  const pending = page.nodes["connection-form"].listeners.submit({ preventDefault() {} });
+  assert.equal(page.nodes.status.textContent, "Очікування дозволу на доступ до сервера…");
+  page.grant(true);
+  await pending;
+  assert.equal(page.nodes.error.textContent, "Ключ API Immich відсутній або недійсний. Замініть ключ на сторінці «Інтеграції».",
+    "An Immich error message is translated where it is shown");
+  page.lifecycle.pagehide();
+}
+
 (async () => {
   await clientChecks();
   await settingsChecks();
@@ -582,5 +631,6 @@ async function setupGuidanceChecks() {
   await asyncFocusChecks();
   await setupGuidanceChecks();
   await connectionLimitChecks();
+  await localizationChecks();
   console.log("Integration client and settings tests passed: scoped credentials, origin binding, invalidation, privacy, permissions and tested saves.");
 })().catch(error => { console.error(error); process.exitCode = 1; });

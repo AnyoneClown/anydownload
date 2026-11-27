@@ -11,6 +11,11 @@
       ? require("../shared/archive.js")
       : null
   );
+  const { t, tn, localize } = root.AnyDownloadI18n || (
+    typeof module === "object" && module.exports
+      ? require("../shared/i18n.js")
+      : null
+  );
 
   const MAX_ARCHIVE_ITEMS = 2000;
   const MAX_ARCHIVE_AGE_MS = 10 * 60 * 1000;
@@ -37,7 +42,7 @@
 
   function requireCore() {
     if (!Core) {
-      throw new Error("The AnyDownload validation library is unavailable.");
+      throw new Error(t("The AnyDownload validation library is unavailable."));
     }
     return Core;
   }
@@ -90,7 +95,7 @@
     const core = requireCore();
     const currentTime = now === undefined ? Date.now() : Number(now);
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      throw new Error("This archive request is missing or has already been used.");
+      throw new Error(t("This archive request is missing or has already been used."));
     }
 
     const createdAt = Number(payload.createdAt);
@@ -101,7 +106,7 @@
       age < -60000 ||
       age > MAX_ARCHIVE_AGE_MS
     ) {
-      throw new Error("This archive request has expired.");
+      throw new Error(t("This archive request has expired."));
     }
 
     const folderResult = core.validateFolderPath(payload.folder);
@@ -109,35 +114,35 @@
       throw new Error(folderResult.error);
     }
     if (typeof payload.incognito !== "boolean") {
-      throw new Error("This archive request has an invalid browsing mode.");
+      throw new Error(t("This archive request has an invalid browsing mode."));
     }
     if (!Array.isArray(payload.items) || payload.items.length === 0) {
-      throw new Error("This archive request does not contain any images.");
+      throw new Error(t("This archive request does not contain any images."));
     }
     if (payload.items.length > MAX_ARCHIVE_ITEMS) {
-      throw new Error(`An archive can contain at most ${MAX_ARCHIVE_ITEMS} images.`);
+      throw new Error(t("An archive can contain at most {count} images.", { count: MAX_ARCHIVE_ITEMS }));
     }
 
     const items = [];
     let totalUrlLength = 0;
     payload.items.forEach((item, index) => {
       if (!item || typeof item !== "object" || Array.isArray(item)) {
-        throw new Error(`Image ${index + 1} has an invalid archive entry.`);
+        throw new Error(t("Image {number} has an invalid archive entry.", { number: index + 1 }));
       }
       if (archiveItemLooksLikeVideo(item)) {
-        throw new Error(`Image ${index + 1}: ZIP archives support images only.`);
+        throw new Error(t("Image {number}: ZIP archives support images only.", { number: index + 1 }));
       }
       const result = core.validateDownloadUrl(item.url);
       if (!result.ok) {
-        throw new Error(`Image ${index + 1}: ${result.error}`);
+        throw new Error(t("Image {number}: {detail}", { number: index + 1, detail: localize(result.error) }));
       }
       totalUrlLength += result.value.length;
       if (totalUrlLength > core.MAX_BATCH_TOTAL_URL_LENGTH) {
-        throw new Error("The archive URL payload is too large.");
+        throw new Error(t("The archive URL payload is too large."));
       }
       const fallbackFilename = core.filenameForImage(result.value, index);
       if (item.filename !== undefined && typeof item.filename !== "string") {
-        throw new Error(`Image ${index + 1} has an invalid filename.`);
+        throw new Error(t("Image {number} has an invalid filename.", { number: index + 1 }));
       }
       const filename = core.sanitizeFilename(item.filename || fallbackFilename, fallbackFilename);
       items.push({ url: result.value, filename, originalIndex: index });
@@ -271,7 +276,7 @@
   function formatBytes(value) {
     const bytes = Math.max(0, Number(value) || 0);
     if (bytes < 1024) {
-      return `${Math.round(bytes).toLocaleString()} B`;
+      return t("{amount} B", { amount: Math.round(bytes).toLocaleString() });
     }
     const units = ["KiB", "MiB", "GiB"];
     let amount = bytes;
@@ -284,7 +289,14 @@
       }
     }
     const digits = amount >= 100 ? 0 : amount >= 10 ? 1 : 2;
-    return `${amount.toLocaleString(undefined, { maximumFractionDigits: digits })} ${unit}`;
+    const formatted = amount.toLocaleString(undefined, { maximumFractionDigits: digits });
+    if (unit === "KiB") {
+      return t("{amount} KiB", { amount: formatted });
+    }
+    if (unit === "MiB") {
+      return t("{amount} MiB", { amount: formatted });
+    }
+    return t("{amount} GiB", { amount: formatted });
   }
 
   function truncateMiddle(value, maximumLength) {
@@ -299,9 +311,12 @@
   function archiveErrorReport(failures) {
     const safeFailures = Array.isArray(failures) ? failures : [];
     const lines = [
-      "AnyDownload could not archive the following images:",
+      t("AnyDownload could not archive the following images:"),
       ""
     ];
+    const omittedLine = (count) => t("{count} additional failure(s) were omitted to keep this report small.", { count });
+    // Leave room for the closing line in any language.
+    const reservedBytes = Math.max(100, utf8Length(omittedLine(safeFailures.length)) + 2);
     let encodedSize = utf8Length(`${lines.join("\n")}\n`);
     let included = 0;
 
@@ -310,13 +325,15 @@
       const number = Number.isInteger(failure.index) ? failure.index + 1 : index + 1;
       const filename = truncateMiddle(failure.filename, 180);
       const url = truncateMiddle(failure.url, 520);
-      const reason = truncateMiddle(failure.error || "Unknown error", 420);
+      const reason = truncateMiddle(failure.error || t("Unknown error"), 420);
       const line = [
-        `Image ${number}${filename ? ` (${filename})` : ""}: ${reason}`,
+        filename
+          ? t("Image {number} ({filename}): {reason}", { number, filename, reason })
+          : t("Image {number}: {detail}", { number, detail: reason }),
         url ? `URL: ${url}` : ""
       ].filter(Boolean).join("\n");
       const lineSize = utf8Length(`${line}\n\n`);
-      if (encodedSize + lineSize > MAX_ERROR_REPORT_BYTES - 100) {
+      if (encodedSize + lineSize > MAX_ERROR_REPORT_BYTES - reservedBytes) {
         break;
       }
       lines.push(line, "");
@@ -325,7 +342,7 @@
     }
 
     if (included < safeFailures.length) {
-      lines.push(`${safeFailures.length - included} additional failure(s) were omitted to keep this report small.`);
+      lines.push(omittedLine(safeFailures.length - included));
     }
     return textEncoder.encode(`${lines.join("\n")}\n`);
   }
@@ -333,7 +350,7 @@
   function decodeDataImageUrl(dataUrl) {
     const commaIndex = dataUrl.indexOf(",");
     if (commaIndex < 0) {
-      throw new Error("Malformed embedded image URL.");
+      throw new Error(t("Malformed embedded image URL."));
     }
     const header = dataUrl.slice(5, commaIndex);
     const payload = dataUrl.slice(commaIndex + 1);
@@ -344,7 +361,7 @@
       try {
         binary = atob(payload.replace(/\s/g, ""));
       } catch (_error) {
-        throw new Error("Malformed base64 image data.");
+        throw new Error(t("Malformed base64 image data."));
       }
       bytes = new Uint8Array(binary.length);
       for (let index = 0; index < binary.length; index += 1) {
@@ -354,17 +371,17 @@
       try {
         bytes = textEncoder.encode(decodeURIComponent(payload));
       } catch (_error) {
-        throw new Error("Malformed embedded image data.");
+        throw new Error(t("Malformed embedded image data."));
       }
     }
     if (!contentType.startsWith("image/")) {
-      throw new Error("Embedded data is not an image.");
+      throw new Error(t("Embedded data is not an image."));
     }
     if (bytes.byteLength > MAX_ARCHIVE_ENTRY_BYTES) {
-      throw new Error("Image is larger than the 64 MiB per-file limit.");
+      throw new Error(t("Image is larger than the 64 MiB per-file limit."));
     }
     if (!bytes.byteLength) {
-      throw new Error("Image response was empty.");
+      throw new Error(t("Image response was empty."));
     }
     return { bytes, contentType };
   }
@@ -395,7 +412,7 @@
           const nextSize = size + chunk.byteLength;
           if (nextSize > MAX_ARCHIVE_ENTRY_BYTES) {
             await reader.cancel().catch(() => undefined);
-            throw new Error("Image is larger than the 64 MiB per-file limit.");
+            throw new Error(t("Image is larger than the 64 MiB per-file limit."));
           }
           if (allocated && nextSize <= allocated.byteLength) {
             allocated.set(chunk, size);
@@ -415,7 +432,7 @@
       }
 
       if (!size) {
-        throw new Error("Image response was empty.");
+        throw new Error(t("Image response was empty."));
       }
       if (allocated) {
         return size === allocated.byteLength ? allocated : allocated.slice(0, size);
@@ -435,10 +452,10 @@
     }
     const bytes = new Uint8Array(buffer);
     if (bytes.byteLength > MAX_ARCHIVE_ENTRY_BYTES) {
-      throw new Error("Image is larger than the 64 MiB per-file limit.");
+      throw new Error(t("Image is larger than the 64 MiB per-file limit."));
     }
     if (!bytes.byteLength) {
-      throw new Error("Image response was empty.");
+      throw new Error(t("Image response was empty."));
     }
     onProgress(bytes.byteLength);
     return bytes;
@@ -473,16 +490,16 @@
         const statusText = String(response && response.statusText || "").trim();
         throw new Error(status
           ? `HTTP ${status}${statusText ? ` ${statusText}` : ""}`
-          : "Image request failed.");
+          : t("Image request failed."));
       }
 
       const contentType = normalizedContentType(response.headers && response.headers.get("content-type"));
       if (isClearlyNonImageContentType(contentType)) {
-        throw new Error(`Server returned ${contentType} instead of an image.`);
+        throw new Error(t("Server returned {contentType} instead of an image.", { contentType }));
       }
       const declaredLength = contentLengthForResponse(response);
       if (declaredLength > MAX_ARCHIVE_ENTRY_BYTES) {
-        throw new Error("Image is larger than the 64 MiB per-file limit.");
+        throw new Error(t("Image is larger than the 64 MiB per-file limit."));
       }
       const bytes = await readResponseBytes(response, declaredLength, controller.signal, onProgress);
       return { bytes, contentType };
@@ -491,10 +508,10 @@
         throw new ArchiveCancelledError();
       }
       if (timedOut) {
-        throw new Error("Image request timed out after 2 minutes.");
+        throw new Error(t("Image request timed out after 2 minutes."));
       }
       if (error && error.name === "AbortError") {
-        throw new Error("Image request was aborted.");
+        throw new Error(t("Image request was aborted."));
       }
       throw error;
     } finally {
@@ -551,7 +568,7 @@
             // Settling below still releases the page even if Firefox rejects cancel().
           }
         }
-        finish("interrupted", "Cancelled by user.");
+        finish("interrupted", t("Cancelled by user."));
       }
 
       async function poll() {
@@ -571,7 +588,7 @@
         if (Date.now() - startedAt >= maximumWaitMs) {
           finish(
             "interrupted",
-            "AnyDownload stopped waiting for Firefox after 24 hours."
+            t("AnyDownload stopped waiting for Firefox after 24 hours.")
           );
           return;
         }
@@ -631,7 +648,7 @@
     const copy = documentObject.createElement("div");
     copy.className = "result-copy";
     const title = documentObject.createElement("strong");
-    title.textContent = `Image ${failure.index + 1}: ${failure.filename}`;
+    title.textContent = t("Image {number}: {detail}", { number: failure.index + 1, detail: failure.filename });
     const reason = documentObject.createElement("span");
     reason.textContent = failure.error;
     const url = documentObject.createElement("span");
@@ -651,7 +668,7 @@
     const title = documentObject.createElement("strong");
     title.textContent = filename;
     const status = documentObject.createElement("span");
-    status.textContent = `Starting ${formatBytes(size)} download…`;
+    status.textContent = t("Starting {size} download…", { size: formatBytes(size) });
     copy.append(title, status);
     item.append(copy);
     elements["downloads-list"].append(item);
@@ -697,7 +714,7 @@
       elements["keep-open-notice"].hidden = !active;
       for (const { link, target, title } of workspaceLinks) {
         link.target = active ? "_blank" : target;
-        link.title = active ? "Opens in a new tab while the archive is running" : title;
+        link.title = active ? t("Opens in a new tab while the archive is running") : title;
         if (active) {
           link.rel = "noopener";
         }
@@ -718,15 +735,20 @@
       elements["byte-count"].textContent = formatBytes(state.imageBytes + activeBytes);
       elements["job-progress"].max = Math.max(1, state.total);
       elements["job-progress"].value = Math.min(state.processed, state.total);
-      elements["job-progress"].ariaValueText = `${state.processed} of ${state.total} selected images processed`;
+      elements["job-progress"].ariaValueText = t("{processed} of {total} selected images processed", {
+        processed: state.processed,
+        total: state.total
+      });
     }
 
-    function showFatal(message) {
+    function showFatal(error) {
+      // The reason can come from a shared module or from Firefox.
+      const message = localize(error && error.message ? error.message : String(error));
       elements["fatal-message"].textContent = message;
       elements["fatal-panel"].hidden = false;
       elements["cancel-button"].hidden = true;
-      elements["current-item"].textContent = "Stopped";
-      setStatus("Archive stopped", message);
+      elements["current-item"].textContent = t("Stopped");
+      setStatus(t("Archive stopped"), message);
     }
 
     function addFailure(candidate, error) {
@@ -734,7 +756,7 @@
         index: candidate.originalIndex,
         filename: candidate.filename,
         url: candidate.url,
-        error: error && error.message ? error.message : String(error)
+        error: localize(error && error.message ? error.message : String(error))
       };
       state.failures.push(failure);
       state.processed += 1;
@@ -762,7 +784,7 @@
           incognito: Boolean(request.incognito)
         });
         if (!Number.isInteger(downloadId)) {
-          throw new Error("Firefox did not start this archive download.");
+          throw new Error(t("Firefox did not start this archive download."));
         }
         state.currentDownloadId = downloadId;
         elements["show-downloads-button"].hidden = false;
@@ -777,12 +799,12 @@
         row.item.classList.add(terminal.state);
         if (terminal.state === "complete") {
           state.savedParts += 1;
-          row.status.textContent = `Saved ${formatBytes(blob.size)} to Downloads/${targetPath}`;
+          row.status.textContent = t("Saved {size} to Downloads/{path}", { size: formatBytes(blob.size), path: targetPath });
           const showButton = documentObject.createElement("button");
           showButton.className = "show-file-button";
           showButton.type = "button";
-          showButton.textContent = "Show file";
-          showButton.ariaLabel = `Show ${displayName} in Downloads`;
+          showButton.textContent = t("Show file");
+          showButton.ariaLabel = t("Show {name} in Downloads", { name: displayName });
           showButton.addEventListener("click", () => {
             if (typeof browserObject.downloads.show === "function") {
               browserObject.downloads.show(downloadId).catch(() => undefined);
@@ -791,12 +813,16 @@
           row.item.append(showButton);
         } else {
           state.interruptedDownloads += 1;
-          row.status.textContent = `Interrupted${terminal.error ? `: ${terminal.error}` : "."}`;
+          row.status.textContent = terminal.error
+            ? t("Interrupted: {error}", { error: localize(terminal.error) })
+            : t("Interrupted.");
         }
       } catch (error) {
         state.interruptedDownloads += 1;
         row.item.classList.add("interrupted");
-        row.status.textContent = `Could not save: ${error && error.message ? error.message : String(error)}`;
+        row.status.textContent = t("Could not save: {error}", {
+          error: localize(error && error.message ? error.message : String(error))
+        });
       } finally {
         state.currentDownloadId = null;
         state.activeObjectUrls.delete(objectUrl);
@@ -807,11 +833,11 @@
     async function finalizePart(entries, partNumber, multipart, baseFilename) {
       throwIfCancelled();
       const displayName = archivePartFilename(baseFilename, partNumber, multipart);
-      elements["current-item"].textContent = `Building ${displayName}`;
-      setStatus("Building archive", `Creating ${displayName} locally…`);
+      elements["current-item"].textContent = t("Building {name}", { name: displayName });
+      setStatus(t("Building archive"), t("Creating {name} locally…", { name: displayName }));
       const zip = StoredZip.createStoredZip(entries, { date: new Date() });
       if (!zip || !Array.isArray(zip.parts) || zip.size > maximumPartBytes) {
-        throw new Error("An archive part exceeded the 64 MiB safety limit.");
+        throw new Error(t("An archive part exceeded the 64 MiB safety limit."));
       }
       const blob = new Blob(zip.parts, { type: "application/zip" });
       zip.parts.length = 0;
@@ -820,15 +846,15 @@
       }
       entries.length = 0;
       const targetPath = requireCore().buildDownloadPath(request.folder, displayName);
-      elements["current-item"].textContent = `Saving ${displayName}`;
-      setStatus("Saving archive", `Waiting for Firefox to finish ${displayName}…`);
+      elements["current-item"].textContent = t("Saving {name}", { name: displayName });
+      setStatus(t("Saving archive"), t("Waiting for Firefox to finish {name}…", { name: displayName }));
       await downloadZipBlob(blob, targetPath, displayName);
       throwIfCancelled();
     }
 
     async function processRequest() {
       if (!StoredZip || typeof StoredZip.createStoredZip !== "function") {
-        throw new Error("The local ZIP builder is unavailable.");
+        throw new Error(t("The local ZIP builder is unavailable."));
       }
       // Reserve the failure report's entry name so an image cannot claim it
       // and make the final part fail with a duplicate ZIP entry.
@@ -849,8 +875,15 @@
       for (let index = 0; index < candidates.length; index += 1) {
         throwIfCancelled();
         const candidate = candidates[index];
-        elements["current-item"].textContent = `Image ${index + 1} of ${state.total} — ${candidate.filename}`;
-        setStatus("Fetching original images", `Processing image ${index + 1} of ${state.total}…`);
+        elements["current-item"].textContent = t("Image {number} of {total} — {filename}", {
+          number: index + 1,
+          total: state.total,
+          filename: candidate.filename
+        });
+        setStatus(t("Fetching original images"), t("Processing image {number} of {total}…", {
+          number: index + 1,
+          total: state.total
+        }));
         let fetched;
         try {
           fetched = await fetchImageBytes(candidate.url, controller.signal, (loaded) => {
@@ -871,7 +904,7 @@
         throwIfCancelled();
         const contribution = storedZipEntryFootprint(candidate.filename, fetched.bytes.byteLength);
         if (ZIP_END_RECORD_BYTES + contribution > maximumPartBytes) {
-          addFailure(candidate, new Error("Image cannot fit into a 64 MiB ZIP part."));
+          addFailure(candidate, new Error(t("Image cannot fit into a 64 MiB ZIP part.")));
           fetched = null;
           continue;
         }
@@ -893,7 +926,7 @@
 
       if (!state.fetched) {
         currentEntries.length = 0;
-        throw new Error("None of the selected images could be fetched. Review the failures below for details.");
+        throw new Error(t("None of the selected images could be fetched. Review the failures below for details."));
       }
 
       if (state.failures.length) {
@@ -914,23 +947,37 @@
         await finalizePart(currentEntries, partNumber, multipart, baseFilename);
       }
 
-      elements["current-item"].textContent = "None";
+      elements["current-item"].textContent = t("None");
       elements["cancel-button"].hidden = true;
       elements["job-progress"].value = state.total;
       if (state.interruptedDownloads) {
         setStatus(
-          "Finished with download errors",
-          `Fetched ${state.fetched} image${state.fetched === 1 ? "" : "s"}; Firefox interrupted ${state.interruptedDownloads} archive download${state.interruptedDownloads === 1 ? "" : "s"}.`
+          t("Finished with download errors"),
+          t("{first}; {second}.", {
+            first: tn(state.fetched, "Fetched {count} image", "Fetched {count} images"),
+            second: tn(
+              state.interruptedDownloads,
+              "Firefox interrupted {count} archive download",
+              "Firefox interrupted {count} archive downloads"
+            )
+          })
         );
       } else if (state.failures.length) {
         setStatus(
-          "Archive complete with skipped images",
-          `Saved ${state.fetched} image${state.fetched === 1 ? "" : "s"}; ${state.failures.length} failure${state.failures.length === 1 ? " is" : "s are"} listed below and in anydownload-errors.txt.`
+          t("Archive complete with skipped images"),
+          t("{first}; {second}.", {
+            first: tn(state.fetched, "Saved {count} image", "Saved {count} images"),
+            second: tn(
+              state.failures.length,
+              "{count} failure is listed below and in anydownload-errors.txt",
+              "{count} failures are listed below and in anydownload-errors.txt"
+            )
+          })
         );
       } else {
         setStatus(
-          "Archive complete",
-          `Saved all ${state.fetched.toLocaleString()} selected images.`
+          t("Archive complete"),
+          t("Saved all {count} selected images.", { count: state.fetched.toLocaleString() })
         );
       }
     }
@@ -950,10 +997,16 @@
         elements["failures-empty"].hidden = false;
         elements["fatal-panel"].hidden = true;
         elements["total-count"].textContent = state.total.toLocaleString();
-        elements["destination-label"].textContent = `Downloads/${request.folder}`;
-        elements["destination-label"].title = `Downloads/${request.folder}`;
-        elements["job-summary"].textContent = `${state.total.toLocaleString()} selected image${state.total === 1 ? "" : "s"} → Downloads/${request.folder}`;
-        documentObject.title = `${state.total} images — AnyDownload Archive Progress`;
+        const destination = t("Downloads/{folder}", { folder: request.folder });
+        elements["destination-label"].textContent = destination;
+        elements["destination-label"].title = destination;
+        elements["job-summary"].textContent = tn(
+          state.total,
+          "{count} selected image → Downloads/{folder}",
+          "{count} selected images → Downloads/{folder}",
+          { count: state.total.toLocaleString(), folder: request.folder }
+        );
+        documentObject.title = t("{count} images — AnyDownload Archive Progress", { count: state.total });
         elements["cancel-button"].hidden = false;
         elements["cancel-button"].disabled = false;
         updateProgress(0);
@@ -961,15 +1014,15 @@
       } catch (error) {
         if (error instanceof ArchiveCancelledError || controller.signal.aborted) {
           elements["cancel-button"].hidden = true;
-          elements["current-item"].textContent = "Cancelled";
+          elements["current-item"].textContent = t("Cancelled");
           setStatus(
-            "Archive cancelled",
+            t("Archive cancelled"),
             state.savedParts
-              ? "Previously completed archive parts remain in Downloads; the unfinished part was discarded."
-              : "No unfinished archive was saved."
+              ? t("Previously completed archive parts remain in Downloads; the unfinished part was discarded.")
+              : t("No unfinished archive was saved.")
           );
         } else {
-          showFatal(error && error.message ? error.message : String(error));
+          showFatal(error);
         }
       } finally {
         if (request && !controller.signal.aborted && state.failures.length) {
@@ -992,7 +1045,7 @@
         return;
       }
       elements["cancel-button"].disabled = true;
-      setStatus("Cancelling…", "Stopping the active request and discarding the unfinished part.");
+      setStatus(t("Cancelling…"), t("Stopping the active request and discarding the unfinished part."));
       controller.abort();
       if (Number.isInteger(state.currentDownloadId) && typeof browserObject.downloads.cancel === "function") {
         browserObject.downloads.cancel(state.currentDownloadId).catch(() => undefined);
@@ -1029,14 +1082,14 @@
       const params = new URLSearchParams(locationObject.search);
       const jobId = validateJobId(params.get("job") || "");
       if (!jobId) {
-        throw new Error("This Archive Progress link is invalid.");
+        throw new Error(t("This Archive Progress link is invalid."));
       }
       storageKey = `archiveJobRequest:${jobId}`;
       const stored = await browserObject.storage.session.get(storageKey);
       await browserObject.storage.session.remove(storageKey);
       await runRequest(stored && stored[storageKey]);
     } catch (error) {
-      showFatal(error && error.message ? error.message : String(error));
+      showFatal(error);
     } finally {
       setActive(false);
       if (storageKey) {

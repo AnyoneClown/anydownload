@@ -29,7 +29,7 @@ assert.equal(
 );
 const popupRelativePath = manifest.action.default_popup;
 const popupPath = assertLocalResource(root, popupRelativePath, "Manifest popup");
-assert.equal(manifest.sidebar_action && manifest.sidebar_action.default_title, "AnyDownload media");
+assert.equal(manifest.sidebar_action && manifest.sidebar_action.default_title, "__MSG_sidebarTitle__");
 assert.equal(manifest.sidebar_action && manifest.sidebar_action.default_panel, "sidebar/sidebar.html");
 assert.equal(manifest.sidebar_action && manifest.sidebar_action.open_at_install, false);
 const sidebarPath = assertLocalResource(
@@ -55,7 +55,6 @@ const sidebarHtml = fs.readFileSync(sidebarPath, "utf8");
 const sidebarJs = fs.readFileSync(path.join(root, "sidebar/sidebar.js"), "utf8");
 const historyPath = path.join(root, "history/history.html");
 const historyHtml = fs.readFileSync(historyPath, "utf8");
-const historyCss = fs.readFileSync(path.join(root, "history/history.css"), "utf8");
 const historyJs = fs.readFileSync(path.join(root, "history/history.js"), "utf8");
 const trackingPath = path.join(root, "tracking/tracking.html");
 const trackingHtml = fs.readFileSync(trackingPath, "utf8");
@@ -63,15 +62,37 @@ const trackingCss = fs.readFileSync(path.join(root, "tracking/tracking.css"), "u
 const trackingJs = fs.readFileSync(path.join(root, "tracking/tracking.js"), "utf8");
 
 assert.equal(manifest.manifest_version, 3);
-assert.equal(manifest.name, "AnyDownload — Page Media Downloader");
-assert.equal(manifest.version, "1.30.1");
-assert.equal(manifest.action.default_title, "Download page media");
+// Name, description and titles come from _locales; English is the default.
+const manifestMessages = (locale) => JSON.parse(fs.readFileSync(path.join(root, "_locales", locale, "messages.json"), "utf8"));
+const englishMessages = manifestMessages("en");
+assert.equal(manifest.default_locale, "en");
+assert.equal(manifest.name, "__MSG_extensionName__");
+assert.equal(manifest.description, "__MSG_extensionDescription__");
+assert.equal(manifest.action.default_title, "__MSG_actionTitle__");
+assert.equal(manifest.sidebar_action.default_title, "__MSG_sidebarTitle__");
+assert.equal(englishMessages.extensionName.message, "AnyDownload — Page Media Downloader");
+assert.equal(englishMessages.actionTitle.message, "Download page media");
+for (const locale of fs.readdirSync(path.join(root, "_locales"))) {
+  const messages = manifestMessages(locale);
+  assert.deepEqual(Object.keys(messages).sort(), Object.keys(englishMessages).sort(), `${locale} defines the same manifest messages as English`);
+  for (const [key, entry] of Object.entries(messages)) {
+    assert.ok(typeof entry.message === "string" && entry.message.trim(), `${locale} ${key} has text`);
+  }
+  // Firefox and AMO limits: 45 characters for a name, 132 for a description.
+  assert.ok(messages.extensionName.message.length <= 45, `${locale} extension name is short enough`);
+  assert.ok(messages.extensionDescription.message.length <= 132, `${locale} description is short enough`);
+}
+// package.json is the single place the release script and CI compare against.
+assert.equal(manifest.version, require("../package.json").version, "manifest.json and package.json versions match");
+assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
 assert.equal(Core.MAX_BATCH_TOTAL_URL_LENGTH, 2000000);
 assert.deepEqual(manifest.permissions.sort(), ["activeTab", "alarms", "downloads", "menus", "notifications", "scripting", "storage"]);
 assert.deepEqual(manifest.optional_host_permissions, ["<all_urls>"]);
 assert.deepEqual(
   manifest.background.scripts,
   [
+    "locales/uk.js",
+    "shared/i18n.js",
     "shared/core.js",
     "shared/image-fetch.js",
     "shared/telegram.js",
@@ -113,6 +134,8 @@ const popupScriptSources = Array.from(
 assert.deepEqual(
   popupScriptSources,
   [
+    "../locales/uk.js",
+    "../shared/i18n.js",
     "../shared/core.js",
     "../shared/image-fetch.js",
     "../shared/telegram.js",
@@ -125,11 +148,16 @@ assert.deepEqual(
     "../shared/tracker.js",
     "../shared/download-ledger.js",
     "../shared/gallery.js",
+    "../shared/variants.js",
     "../shared/immich.js",
     "../shared/integrations.js",
     "popup.js"
   ],
   "Popup scripts must load in dependency order"
+);
+assert.ok(
+  !manifest.background.scripts.includes("shared/variants.js"),
+  "Size variants are collapsed by the media manager only; the background does not load them"
 );
 assert.doesNotMatch(popupHtml, /shared\/duplicates\.js/);
 const popupResourcePaths = [
@@ -230,6 +258,18 @@ for (const removedControlId of [
 }
 assert.match(popupHtml, />Save As for one file<\/span>/);
 assert.match(popupHtml, /id="backgrounds-input"[^>]*type="checkbox"/);
+assert.doesNotMatch(
+  popupHtml.match(/<input\b[^>]*id="backgrounds-input"[^>]*>/)[0],
+  /\bchecked\b/,
+  "Background images are scanned only on request"
+);
+assert.match(popupJs, /elements\["backgrounds-input"\]\.checked = stored\.includeBackgrounds === true/);
+assert.match(popupJs, /\["includeBackgrounds", "backgrounds-input", \(value\) => value === true\]/);
+assert.match(
+  fs.readFileSync(path.join(root, "shared/collector.js"), "utf8"),
+  /includeBackgrounds: false,\s*maxImages: 1500/,
+  "The collector collects CSS backgrounds only when a caller asks"
+);
 assert.match(popupHtml, /id="ignored-button"[^>]*aria-pressed="false"/);
 assert.match(popupHtml, /id="clear-ignored-button"/);
 assert.match(popupHtml, /id="downloaded-button"[^>]*aria-pressed="false"/);
@@ -313,9 +353,20 @@ assert.ok(popupFilters.includes('id="photos-only-input"'), "The filters slice mu
 for (const controlId of ["backgrounds-input", "clear-gallery-button"]) {
   assert.doesNotMatch(popupFilters, new RegExp(`id="${controlId}"`), `${controlId} belongs in collection actions, not view filters`);
 }
-for (const controlId of ["refresh-media-button", "tracker-button", "backgrounds-input", "clear-gallery-button"]) {
+for (const controlId of ["refresh-media-button", "tracker-button", "backgrounds-input", "clear-gallery-button",
+  "load-entire-page-button"]) {
   assert.match(popupPanel("collection-actions-panel"), new RegExp(`id="${controlId}"`));
 }
+// Load entire page lives in Page actions; the toolbar stays as it was.
+const popupToolbar = popupHtml.slice(popupHtml.indexOf('<div class="search-toolbar">'), popupHtml.indexOf('<div id="smart-filter-panel"'));
+assert.ok(popupToolbar.includes('id="stop-gallery-button"'), "The toolbar slice must cover the toolbar");
+assert.doesNotMatch(popupToolbar, /load-entire-page/);
+assert.match(
+  popupPanel("collection-actions-panel"),
+  /<button id="load-entire-page-button"[^>]*aria-describedby="load-entire-page-help"[^>]*title="[^"]*Next links[^"]*"[^>]*disabled>Load entire page<\/button>\s*<p id="load-entire-page-help"[^>]*>[^<]*scrolls[^<]*Next links[^<]*<\/p>/i,
+  "Load entire page explains that it scrolls the page and follows Next links"
+);
+assert.match(popupJs, /elements\["load-entire-page-button"\]\.addEventListener\("click", \(\) => \{\s*hidePanel\("collection-actions-panel"\);\s*return collectGallery\(\)/);
 for (const mediaType of ["any", "image", "video"]) {
   const button = popupHtml.match(new RegExp(`<button\\b[^>]*id="media-type-${mediaType}-button"[^>]*>`))?.[0] || "";
   assert.match(button, new RegExp(`aria-pressed="${mediaType === "any"}"`));
@@ -395,7 +446,13 @@ for (const removedElementId of [
 }
 assert.match(popupJs, /Filters\.matchesSmartFilters/);
 assert.match(popupJs, /Filters\.hasActiveSmartFilters/);
-assert.match(popupJs, /smartFilters:\s*Filters\.normalizeFilters\(\)/);
+assert.match(popupJs, /smartFilters:\s*Filters\.normalizeFilters\(DEFAULT_MANAGER_FILTERS\)/);
+assert.match(
+  popupJs,
+  /const DEFAULT_MANAGER_FILTERS = editTrackerId \|\| createTrackerMode\s*\? Filters\.DEFAULT_FILTERS\s*: Object\.freeze\(\{ \.\.\.Filters\.DEFAULT_FILTERS, photosOnly: true \}\)/,
+  "Only the media manager turns Photos only on by default; tracker setup keeps the shared defaults"
+);
+assert.match(popupJs, /applySmartFiltersToControls\(storedSmartFilters\(stored\.smartFilters\)\)/);
 assert.match(popupJs, /Templates\.validate\(elements\["filename-template-input"\]\.value\)/);
 assert.match(popupJs, /Templates\.render\(/);
 assert.match(
@@ -565,7 +622,7 @@ const sidebarScriptSources = Array.from(
   sidebarHtml.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*><\/script>/gi),
   (match) => match[1]
 );
-assert.deepEqual(sidebarScriptSources, ["sidebar.js"]);
+assert.deepEqual(sidebarScriptSources, ["../locales/uk.js", "../shared/i18n.js", "sidebar.js"]);
 for (const resourcePath of sidebarScriptSources) {
   assertLocalResource(path.dirname(sidebarPath), resourcePath, "Sidebar resource");
 }
@@ -589,7 +646,7 @@ const historyScriptSources = Array.from(
   historyHtml.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*><\/script>/gi),
   (match) => match[1]
 );
-assert.deepEqual(historyScriptSources, ["../shared/navigation.js", "history.js"]);
+assert.deepEqual(historyScriptSources, ["../locales/uk.js", "../shared/i18n.js", "../shared/navigation.js", "history.js"]);
 const historyResourcePaths = [
   ...historyScriptSources,
   ...Array.from(

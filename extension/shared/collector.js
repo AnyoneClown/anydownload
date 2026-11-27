@@ -5,7 +5,8 @@
     const document = sourceDocument || globalThis.document;
     const settings = Object.assign(
       {
-        includeBackgrounds: true,
+        // CSS backgrounds are mostly decoration; callers ask for them.
+        includeBackgrounds: false,
         maxImages: 1500,
         maxElements: 10000,
         maxDataUrlLength: 500000,

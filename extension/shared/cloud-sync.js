@@ -178,6 +178,18 @@
     return bounded(records);
   }
 
+  // The storage.local keys a snapshot reads, so callers can skip the
+  // multi-megabyte gallery, queue and history records.
+  function storageKeys(allKeys) {
+    const keys = new Set([...SETTINGS_KEYS, Ledger.STORAGE_KEY]);
+    for (const key of Array.isArray(allKeys) ? allKeys : []) {
+      if (typeof key === "string" && key.startsWith(IGNORE_PREFIX)) {
+        keys.add(key);
+      }
+    }
+    return Array.from(keys);
+  }
+
   function toStorage(value) {
     const records = normalizeSnapshot(value);
     const stored = {};
@@ -210,5 +222,5 @@
     return bounded(result);
   }
 
-  return Object.freeze({ SETTINGS_KEYS, MAX_BYTES, snapshot, normalizeSnapshot, toStorage, merge, equal });
+  return Object.freeze({ SETTINGS_KEYS, MAX_BYTES, snapshot, storageKeys, normalizeSnapshot, toStorage, merge, equal });
 });

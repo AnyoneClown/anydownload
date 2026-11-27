@@ -7,8 +7,10 @@ const vm = require("vm");
 const { randomFillSync, randomUUID } = require("crypto");
 const Templates = require("../extension/shared/templates.js");
 const DownloadQueue = require("../extension/shared/download-queue.js");
+const I18n = require("../extension/shared/i18n.js");
 
 const QUEUE_STORAGE_KEY = "downloadQueueState:v1";
+const DOWNLOAD_SETTINGS_KEY = "downloadSettings:v1";
 const SCRIPT_PATHS = [
   "../extension/shared/core.js",
   "../extension/shared/image-fetch.js",
@@ -115,6 +117,17 @@ function createHarness(options = {}) {
   const rejectFirstDownloads = Math.max(0, Number(options.rejectFirstDownloads) || 0);
   const createdObjectUrls = [];
   const revokedObjectUrls = [];
+  const alarms = new Map();
+  const alarmListeners = [];
+  const clearedAlarms = [];
+  const notifications = [];
+  const clearedNotifications = [];
+  const notificationClickListeners = [];
+  const createdTabs = [];
+  const timers = new Set();
+  // The background sees real time plus this offset, so a test can make a
+  // persisted retry time pass without waiting for it.
+  let timeOffset = Number(options.timeOffset) || 0;
   let queueHydrationCalls = 0;
   const downloads = new Map();
   for (const item of options.downloads || []) {
@@ -236,12 +249,48 @@ function createHarness(options = {}) {
       }
     },
     storage: { local, session },
+    alarms: {
+      create(name, details) {
+        alarms.set(name, { name, ...copy(details) });
+      },
+      async clear(name) {
+        clearedAlarms.push(name);
+        return alarms.delete(name);
+      },
+      async getAll() {
+        return Array.from(alarms.values(), copy);
+      },
+      onAlarm: {
+        addListener(listener) {
+          alarmListeners.push(listener);
+        }
+      }
+    },
+    notifications: {
+      async create(id, details) {
+        notifications.push({ id, details: copy(details) });
+        return id;
+      },
+      async clear(id) {
+        clearedNotifications.push(id);
+        return true;
+      },
+      onClicked: {
+        addListener(listener) {
+          notificationClickListeners.push(listener);
+        }
+      }
+    },
     tabs: {
-      async create() {
+      async create(details) {
+        createdTabs.push(copy(details));
         return { id: 700 };
       },
       async get(id) {
         return { id, windowId: 70, incognito: false };
+      },
+      async query() {
+        return copy(options.tabs || []);
       },
       async update() {}
     },
@@ -263,6 +312,44 @@ function createHarness(options = {}) {
 
   for (const name of options.unavailableDownloadApis || []) {
     delete browser.downloads[name];
+  }
+  for (const name of options.unavailableApis || []) {
+    delete browser[name];
+  }
+
+  class ShiftedDate extends Date {
+    constructor(...args) {
+      if (args.length) {
+        super(...args);
+      } else {
+        super(Date.now() + timeOffset);
+      }
+    }
+
+    static now() {
+      return Date.now() + timeOffset;
+    }
+  }
+
+  // Timers are real, but one that waits several seconds (a scheduled retry)
+  // must not keep the test process alive; fireTimers() runs it on demand.
+  function trackedSetTimeout(callback, delay, ...args) {
+    const entry = { callback, delay: Number(delay) || 0, args, handle: null };
+    entry.handle = setTimeout(() => {
+      timers.delete(entry);
+      callback(...args);
+    }, delay);
+    if (entry.delay >= 2000) {
+      entry.handle.unref();
+    }
+    timers.add(entry);
+    return entry;
+  }
+
+  function trackedClearTimeout(entry) {
+    if (timers.delete(entry)) {
+      clearTimeout(entry.handle);
+    }
   }
 
   class TestURL extends URL {}
@@ -294,6 +381,7 @@ function createHarness(options = {}) {
 
   const context = {
     AbortController: AbortControllerFixture,
+    AnyDownloadI18n: I18n,
     Blob: options.nativeBlob ? Blob : BlobFixture,
     TextDecoder,
     TextEncoder,
@@ -303,8 +391,9 @@ function createHarness(options = {}) {
       return Buffer.from(value, "base64").toString("binary");
     },
     browser,
-    clearTimeout,
+    clearTimeout: trackedClearTimeout,
     console,
+    Date: ShiftedDate,
     crypto: {
       randomUUID,
       getRandomValues(array) {
@@ -316,7 +405,7 @@ function createHarness(options = {}) {
       : async () => {
           throw new Error("Unexpected fetch");
         },
-    setTimeout,
+    setTimeout: trackedSetTimeout,
     ...(options.contextExtras || {})
   };
   vm.createContext(context);
@@ -342,7 +431,8 @@ function createHarness(options = {}) {
 
   async function send(message) {
     assert.equal(messageListeners.length, 1, "Background must install one message listener");
-    return await messageListeners[0](copy(message), {});
+    // Copy the answer out of the background's realm so deep comparisons work.
+    return copy(await messageListeners[0](copy(message), {}));
   }
 
   async function emitDownloadChange(id, delta) {
@@ -360,13 +450,51 @@ function createHarness(options = {}) {
     ));
   }
 
+  async function fireAlarm(name) {
+    assert.ok(alarms.has(name), `Alarm ${name} must be scheduled before it fires`);
+    alarms.delete(name);
+    await Promise.all(alarmListeners.map((listener) => listener({ name })));
+  }
+
+  async function fireTimers(minimumDelay) {
+    const due = Array.from(timers).filter((entry) => entry.delay >= minimumDelay);
+    for (const entry of due) {
+      trackedClearTimeout(entry);
+      entry.callback(...entry.args);
+    }
+    // The callbacks start queue operations; let them reach storage.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return due.length;
+  }
+
+  async function clickNotification(id) {
+    await Promise.all(notificationClickListeners.map((listener) => listener(id)));
+  }
+
   return {
+    advanceTime(milliseconds) {
+      timeOffset += milliseconds;
+    },
+    alarms,
     browser,
     cancelCalls,
+    clearedAlarms,
+    clearedNotifications,
+    clickNotification,
     createdObjectUrls,
+    createdTabs,
     downloadCalls,
     downloads,
     emitDownloadChange,
+    fireAlarm,
+    fireTimers,
+    notifications,
+    pendingTimers(minimumDelay) {
+      return Array.from(timers).filter((entry) => entry.delay >= minimumDelay).length;
+    },
+    get timeOffset() {
+      return timeOffset;
+    },
     failNextLocalSet(predicate, message) {
       localSetFailures.push({ predicate, message });
     },
@@ -604,6 +732,9 @@ async function testYouTubeProviderReferencesStayDurableAndRefreshOnRetry() {
   ];
   const fetchCalls = [];
   const harness = createHarness({
+    // This test is about the manual Retry action; automatic retries have
+    // their own tests below.
+    local: { [DOWNLOAD_SETTINGS_KEY]: { autoRetry: false } },
     fetch: async (url, init) => {
       const callIndex = fetchCalls.length;
       fetchCalls.push({ url: String(url), init: copy(init) });
@@ -1866,6 +1997,816 @@ async function testTrackerFollowsSameSiteRedirectsOnly() {
   assert.match(run.tracker.lastError, /no access to/, "The final host must be covered by a granted permission");
 }
 
+const RETRY_ALARM = "anydownload-queue-retry:normal";
+const PRIVATE_RETRY_ALARM = "anydownload-queue-retry:private";
+const RETRY_TIMER_MS = 4000;
+const DEFAULT_DOWNLOAD_SETTINGS = {
+  concurrency: 3,
+  autoRetry: true,
+  conflictAction: "uniquify",
+  notifyOnComplete: true
+};
+
+function batchMessage(count, tag, extra = {}) {
+  return {
+    type: "DOWNLOAD_BATCH",
+    folder: `AnyDownload/${tag}`,
+    pageTitle: `Secret ${tag} album`,
+    pageUrl: `https://${tag}.example/album`,
+    items: Array.from({ length: count }, (_, index) => ({
+      url: `https://cdn.${tag}.example/${index + 1}.jpg`,
+      filename: `${tag}-${index + 1}.jpg`
+    })),
+    ...extra
+  };
+}
+
+function dashboardOf(harness, incognito = false) {
+  return harness.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito })
+    .then((response) => {
+      assert.equal(response.ok, true);
+      return response.snapshot;
+    });
+}
+
+function queueAction(harness, action, targetType, id, incognito = false) {
+  return harness.send({
+    type: "DOWNLOAD_QUEUE_ACTION",
+    action,
+    targetType,
+    id: id || "",
+    incognito
+  });
+}
+
+function setDownloadSettings(harness, settings) {
+  return harness.send({ type: "DOWNLOAD_SETTINGS", action: "set", settings });
+}
+
+function interrupt(harness, id, error) {
+  return harness.emitDownloadChange(id, { state: "interrupted", paused: false, error });
+}
+
+function mediaStatus(harness, tag, index, incognito = false) {
+  return harness.send({
+    type: "GET_MEDIA_DOWNLOAD_STATUS",
+    pageUrl: `https://${tag}.example/album`,
+    incognito,
+    items: [{ url: `https://cdn.${tag}.example/${index}.jpg` }]
+  }).then((response) => response.statuses[0].status);
+}
+
+async function testTransientFailuresRetryAutomatically() {
+  const harness = createHarness();
+  await harness.send(batchMessage(4, "retry"));
+  assert.equal(harness.downloadCalls.length, 3);
+
+  const failedAt = Date.now();
+  await interrupt(harness, 1, "NETWORK_FAILED");
+  assert.equal(harness.downloadCalls.length, 4, "The waiting file frees its slot for the next queued file");
+  let snapshot = await dashboardOf(harness);
+  let waiting = snapshot.jobs[0].tasks[0];
+  assert.equal(waiting.status, "queued", "A network drop must not leave a failure to retry by hand");
+  assert.equal(waiting.autoRetries, 1);
+  assert.equal(waiting.error, "NETWORK_FAILED");
+  assert.equal(waiting.downloadId, null);
+  assert.ok(
+    waiting.retryAt >= failedAt + 5000 && waiting.retryAt <= Date.now() + 5000,
+    "The first retry is due about five seconds after the interruption"
+  );
+  assert.equal(snapshot.autoRetryLimit, 2);
+  assert.equal(snapshot.summary.failed, 0);
+  assert.equal(snapshot.summary.retrying, 1);
+  assert.equal(snapshot.summary.queued, 1);
+  assert.equal(snapshot.summary.active, 3);
+  assert.equal(snapshot.jobs[0].counts.retrying, 1);
+  assert.equal(snapshot.jobs[0].finishedAt, 0);
+  assert.equal(snapshot.stats.lifetime.failed, 1, "The failed attempt still counts in the statistics");
+  assert.equal(await mediaStatus(harness, "retry", 1), "queued",
+    "The manager must not show the media as failed while a retry is pending");
+
+  const stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+  assert.equal(stored.jobs[0].tasks[0].retryAt, waiting.retryAt, "The retry time is durable state");
+  assert.equal(stored.jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(stored.history.length, 0);
+  assert.deepEqual(harness.alarms.get(RETRY_ALARM), { name: RETRY_ALARM, when: waiting.retryAt },
+    "An alarm is the wake-up that survives a suspended background");
+  assert.equal(harness.pendingTimers(RETRY_TIMER_MS), 1);
+  assert.equal(harness.session.setCallCount, 0, "A normal-window retry must not touch private storage");
+  assert.equal(harness.downloadCalls.length, 4, "Polling the dashboard must not start the retry early");
+
+  // Due, but all three slots are busy: the limit still applies.
+  harness.advanceTime(6000);
+  await harness.fireAlarm(RETRY_ALARM);
+  assert.equal(harness.downloadCalls.length, 4, "A due retry waits for a free slot");
+  assert.equal(harness.pendingTimers(RETRY_TIMER_MS), 0, "A handled wake-up leaves no timer behind");
+  await harness.emitDownloadChange(2, { state: "complete", bytesReceived: 10, totalBytes: 10 });
+  assert.equal(harness.downloadCalls.length, 5);
+  assert.equal(harness.downloadCalls[4].filename, "AnyDownload/retry/retry-1.jpg");
+  assert.equal(harness.downloadCalls[4].url, "https://cdn.retry.example/1.jpg");
+  snapshot = await dashboardOf(harness);
+  assert.equal(snapshot.jobs[0].tasks[0].status, "in_progress");
+  assert.equal(snapshot.jobs[0].tasks[0].retryAt, 0);
+  assert.equal(snapshot.jobs[0].tasks[0].error, "");
+  assert.equal(snapshot.jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(snapshot.jobs[0].tasks[0].attempt, 2);
+  assert.equal(snapshot.summary.retrying, 0);
+
+  // The second automatic attempt waits longer; this time the in-memory timer
+  // delivers the wake-up.
+  const secondFailureAt = Date.now() + harness.timeOffset;
+  await interrupt(harness, 5, "SERVER_FAILED");
+  snapshot = await dashboardOf(harness);
+  waiting = snapshot.jobs[0].tasks[0];
+  assert.equal(waiting.status, "queued");
+  assert.equal(waiting.autoRetries, 2);
+  assert.ok(waiting.retryAt >= secondFailureAt + 30000 && waiting.retryAt <= secondFailureAt + 31000);
+  assert.equal(harness.alarms.get(RETRY_ALARM).when, waiting.retryAt);
+  assert.equal(harness.downloadCalls.length, 5);
+  harness.advanceTime(10000);
+  await harness.fireTimers(RETRY_TIMER_MS);
+  assert.equal(harness.downloadCalls.length, 5, "Ten seconds is too early for the second retry");
+  // That early wake-up re-armed itself for the remaining time.
+  assert.equal(harness.pendingTimers(RETRY_TIMER_MS), 1);
+  harness.advanceTime(21000);
+  assert.equal(await harness.fireTimers(RETRY_TIMER_MS), 1);
+  assert.equal(harness.downloadCalls.length, 6);
+  assert.equal(harness.downloadCalls[5].filename, "AnyDownload/retry/retry-1.jpg");
+
+  // Third failure: two automatic attempts were the limit.
+  await interrupt(harness, 6, "NETWORK_FAILED");
+  snapshot = await dashboardOf(harness);
+  assert.equal(snapshot.jobs[0].tasks[0].status, "interrupted");
+  assert.equal(snapshot.jobs[0].tasks[0].autoRetries, 2);
+  assert.equal(snapshot.jobs[0].tasks[0].retryAt, 0);
+  assert.equal(snapshot.summary.failed, 1);
+  assert.equal(snapshot.summary.retrying, 0);
+  assert.equal(snapshot.stats.lifetime.failed, 3);
+  assert.equal(harness.alarms.has(RETRY_ALARM), false, "No retry is pending, so no alarm may stay behind");
+  assert.equal(harness.pendingTimers(RETRY_TIMER_MS), 0);
+  assert.equal(harness.downloadCalls.length, 6);
+  assert.equal(await mediaStatus(harness, "retry", 1), "failed");
+
+  // A manual retry gets a fresh budget of automatic attempts.
+  const taskId = snapshot.jobs[0].tasks[0].id;
+  await queueAction(harness, "retry", "task", taskId);
+  assert.equal(harness.downloadCalls.length, 7);
+  await interrupt(harness, 7, "NETWORK_FAILED");
+  snapshot = await dashboardOf(harness);
+  assert.equal(snapshot.jobs[0].tasks[0].status, "queued");
+  assert.equal(snapshot.jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(snapshot.jobs[0].tasks[0].attempt, 5);
+  assert.ok(harness.alarms.has(RETRY_ALARM));
+
+  // Without the alarms API the timer alone still retries.
+  const timerOnly = createHarness({ unavailableApis: ["alarms"] });
+  await timerOnly.send(batchMessage(1, "timer"));
+  await interrupt(timerOnly, 1, "NETWORK_TIMEOUT");
+  assert.equal((await dashboardOf(timerOnly)).summary.retrying, 1);
+  timerOnly.advanceTime(6000);
+  assert.equal(await timerOnly.fireTimers(RETRY_TIMER_MS), 1);
+  assert.equal(timerOnly.downloadCalls.length, 2);
+}
+
+async function testAutomaticRetryLeavesOtherInterruptionsAlone() {
+  const harness = createHarness();
+  await harness.send(batchMessage(3, "permanent"));
+  await interrupt(harness, 1, "USER_CANCELED");
+  await interrupt(harness, 2, "FILE_FAILED");
+  await interrupt(harness, 3, "SERVER_FORBIDDEN");
+  let snapshot = await dashboardOf(harness);
+  assert.deepEqual(
+    snapshot.jobs[0].tasks.map((task) => [task.status, task.autoRetries, task.retryAt, task.error]),
+    [
+      ["interrupted", 0, 0, "USER_CANCELED"],
+      ["interrupted", 0, 0, "FILE_FAILED"],
+      ["interrupted", 0, 0, "SERVER_FORBIDDEN"]
+    ],
+    "A cancellation, a file error and a server refusal are never retried automatically"
+  );
+  assert.equal(snapshot.summary.failed, 3);
+  assert.equal(harness.alarms.size, 0);
+  assert.equal(harness.pendingTimers(RETRY_TIMER_MS), 0);
+  assert.equal(harness.downloadCalls.length, 3);
+
+  const failedStart = createHarness({ rejectFirstDownloads: 1 });
+  await failedStart.send(batchMessage(1, "start"));
+  snapshot = await dashboardOf(failedStart);
+  assert.equal(snapshot.jobs[0].tasks[0].status, "interrupted", "A download Firefox refused to start is not retried");
+  assert.equal(failedStart.alarms.size, 0);
+  assert.equal(failedStart.downloadCalls.length, 1);
+
+  // Firefox reports a pause as "interrupted" with paused: true. It stays a
+  // resumable pause that keeps its slot, with or without automatic retries.
+  const paused = createHarness();
+  await paused.send(batchMessage(4, "pause"));
+  await paused.emitDownloadChange(1, { state: "interrupted", paused: true, error: "USER_CANCELED" });
+  snapshot = await dashboardOf(paused);
+  assert.equal(snapshot.jobs[0].tasks[0].status, "paused");
+  assert.equal(snapshot.jobs[0].tasks[0].downloadId, 1);
+  assert.equal(snapshot.summary.failed, 0);
+  assert.equal(snapshot.summary.retrying, 0);
+  assert.equal(paused.alarms.size, 0);
+  assert.equal(paused.downloadCalls.length, 3, "A paused download keeps its queue slot");
+  await paused.emitDownloadChange(1, { state: "in_progress", paused: false, error: "" });
+  snapshot = await dashboardOf(paused);
+  assert.equal(snapshot.jobs[0].tasks[0].status, "in_progress");
+  // A real failure after the resume is still retried.
+  await interrupt(paused, 1, "NETWORK_FAILED");
+  snapshot = await dashboardOf(paused);
+  assert.equal(snapshot.jobs[0].tasks[0].status, "queued");
+  assert.equal(snapshot.summary.retrying, 1);
+
+  const disabled = createHarness({ local: { [DOWNLOAD_SETTINGS_KEY]: { autoRetry: false } } });
+  await disabled.send(batchMessage(2, "disabled"));
+  await interrupt(disabled, 1, "NETWORK_FAILED");
+  snapshot = await dashboardOf(disabled);
+  assert.equal(snapshot.jobs[0].tasks[0].status, "interrupted", "Turning the setting off restores plain failures");
+  assert.equal(snapshot.summary.failed, 1);
+  assert.equal(disabled.alarms.size, 0);
+  // Turning it on applies to the next interruption, never to old failures.
+  assert.equal((await setDownloadSettings(disabled, { autoRetry: true })).ok, true);
+  snapshot = await dashboardOf(disabled);
+  assert.equal(snapshot.jobs[0].tasks[0].status, "interrupted");
+  await interrupt(disabled, 2, "NETWORK_FAILED");
+  snapshot = await dashboardOf(disabled);
+  assert.deepEqual(snapshot.jobs[0].tasks.map((task) => task.status), ["interrupted", "queued"]);
+}
+
+async function testAutomaticRetrySurvivesBackgroundRestart() {
+  const first = createHarness();
+  await first.send(batchMessage(2, "restart-retry"));
+  await interrupt(first, 1, "NETWORK_FAILED");
+  const local = first.local.dump();
+  const retryAt = local[QUEUE_STORAGE_KEY].jobs[0].tasks[0].retryAt;
+  assert.ok(retryAt > Date.now());
+  const downloads = Array.from(first.downloads.values()).map(copy);
+
+  // Suspended and woken before the retry is due: nothing starts, and the
+  // wake-up is armed again from the persisted time alone.
+  const early = createHarness({ local, downloads });
+  let snapshot = await dashboardOf(early);
+  assert.equal(early.downloadCalls.length, 0);
+  assert.equal(snapshot.summary.retrying, 1);
+  assert.equal(snapshot.jobs[0].tasks[0].retryAt, retryAt);
+  assert.equal(early.alarms.get(RETRY_ALARM).when, retryAt);
+  early.advanceTime(6000);
+  await early.fireAlarm(RETRY_ALARM);
+  assert.equal(early.downloadCalls.length, 1, "The alarm starts the retry in a freshly woken background");
+  assert.equal(early.downloadCalls[0].filename, "AnyDownload/restart-retry/restart-retry-1.jpg");
+
+  // Woken after the retry time passed, with no alarm left (alarms do not
+  // survive a browser restart): resuming the stored queue picks it up.
+  const late = createHarness({ local, downloads, timeOffset: 60000 });
+  await waitFor(
+    () => late.downloadCalls.length === 1,
+    "Resuming the stored queue must start a retry that became due while the background was gone"
+  );
+  assert.equal(late.downloadCalls[0].filename, "AnyDownload/restart-retry/restart-retry-1.jpg");
+  snapshot = await dashboardOf(late);
+  assert.equal(snapshot.jobs[0].tasks[0].status, "in_progress");
+  assert.equal(snapshot.jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(snapshot.summary.retrying, 0);
+  assert.equal(late.alarms.size, 0);
+
+  // A download that failed while the background was suspended is found by
+  // reconciliation and retried the same way.
+  const missed = createHarness();
+  await missed.send(batchMessage(2, "missed"));
+  const missedDownloads = Array.from(missed.downloads.values()).map(copy);
+  Object.assign(missedDownloads[0], { state: "interrupted", error: "NETWORK_FAILED" });
+  const woken = createHarness({ local: missed.local.dump(), downloads: missedDownloads });
+  snapshot = await dashboardOf(woken);
+  assert.deepEqual(snapshot.jobs[0].tasks.map((task) => task.status), ["queued", "in_progress"]);
+  assert.equal(snapshot.jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(snapshot.summary.failed, 0);
+  assert.ok(woken.alarms.has(RETRY_ALARM));
+}
+
+async function testCancellingAWaitingRetryCancelsIt() {
+  const harness = createHarness();
+  await harness.send(batchMessage(2, "cancel-retry"));
+  await interrupt(harness, 1, "NETWORK_FAILED");
+  let snapshot = await dashboardOf(harness);
+  const taskId = snapshot.jobs[0].tasks[0].id;
+  assert.ok(harness.alarms.has(RETRY_ALARM));
+  const cancelled = await queueAction(harness, "cancel", "task", taskId);
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.snapshot.jobs[0].tasks[0].status, "cancelled");
+  assert.equal(cancelled.snapshot.jobs[0].tasks[0].retryAt, 0);
+  assert.equal(cancelled.snapshot.summary.retrying, 0);
+  assert.deepEqual(harness.cancelCalls, [], "A waiting file has no Firefox download to cancel");
+  assert.equal(harness.alarms.has(RETRY_ALARM), false, "Cancelling the file cancels its wake-up");
+  assert.equal(harness.pendingTimers(RETRY_TIMER_MS), 0);
+  harness.advanceTime(60000);
+  await dashboardOf(harness);
+  assert.equal(harness.downloadCalls.length, 2, "A cancelled retry must never start");
+
+  // Cancelling the whole batch covers its waiting retries.
+  const batch = createHarness();
+  await batch.send(batchMessage(3, "cancel-job"));
+  await interrupt(batch, 1, "CRASH");
+  await interrupt(batch, 2, "NETWORK_DISCONNECTED");
+  snapshot = await dashboardOf(batch);
+  assert.equal(snapshot.summary.retrying, 2);
+  const jobCancelled = await queueAction(batch, "cancel", "job", snapshot.jobs[0].id);
+  assert.deepEqual(jobCancelled.snapshot.jobs[0].tasks.map((task) => task.status),
+    ["cancelled", "cancelled", "cancelled"]);
+  assert.deepEqual(batch.cancelCalls, [3]);
+  assert.equal(batch.alarms.has(RETRY_ALARM), false);
+  batch.advanceTime(60000);
+  await dashboardOf(batch);
+  assert.equal(batch.downloadCalls.length, 3);
+
+  // "Retry now" on a waiting file skips only the delay.
+  const now = createHarness();
+  await now.send(batchMessage(1, "retry-now"));
+  await interrupt(now, 1, "NETWORK_FAILED");
+  snapshot = await dashboardOf(now);
+  const retried = await queueAction(now, "retry", "task", snapshot.jobs[0].tasks[0].id);
+  assert.equal(retried.ok, true);
+  assert.equal(now.downloadCalls.length, 2);
+  assert.equal(retried.snapshot.jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(retried.snapshot.jobs[0].tasks[0].attempt, 2);
+  assert.equal(now.alarms.has(RETRY_ALARM), false);
+
+  // A private batch keeps its retry in session storage and its own alarm.
+  const privateWindow = createHarness();
+  await privateWindow.send(batchMessage(1, "private-retry", { incognito: true }));
+  await interrupt(privateWindow, 1, "NETWORK_FAILED");
+  assert.ok(privateWindow.alarms.has(PRIVATE_RETRY_ALARM));
+  assert.equal(privateWindow.alarms.has(RETRY_ALARM), false);
+  assert.equal(privateWindow.session.dump()[QUEUE_STORAGE_KEY].jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(privateWindow.local.dump()[QUEUE_STORAGE_KEY], undefined);
+  privateWindow.advanceTime(6000);
+  await privateWindow.fireAlarm(PRIVATE_RETRY_ALARM);
+  assert.equal(privateWindow.downloadCalls.length, 2);
+  assert.equal(privateWindow.downloadCalls[1].incognito, true);
+}
+
+async function testConcurrencySettingAppliesToTheRunningQueue() {
+  const harness = createHarness();
+  const initial = await harness.send({ type: "DOWNLOAD_SETTINGS", action: "get" });
+  assert.deepEqual(initial, { ok: true, settings: DEFAULT_DOWNLOAD_SETTINGS });
+  assert.equal(harness.local.setCallCount, 0, "Reading the defaults must not write storage");
+
+  let saved = await setDownloadSettings(harness, { concurrency: 1 });
+  assert.deepEqual(saved, { ok: true, settings: { ...DEFAULT_DOWNLOAD_SETTINGS, concurrency: 1 } });
+  assert.deepEqual(harness.local.dump()[DOWNLOAD_SETTINGS_KEY],
+    { ...DEFAULT_DOWNLOAD_SETTINGS, concurrency: 1 });
+  assert.equal(harness.session.dump()[DOWNLOAD_SETTINGS_KEY], undefined);
+
+  await harness.send(batchMessage(8, "limit"));
+  assert.equal(harness.downloadCalls.length, 1, "One download at a time");
+
+  saved = await setDownloadSettings(harness, { concurrency: 4 });
+  assert.equal(saved.ok, true);
+  assert.equal(harness.downloadCalls.length, 4, "A higher limit applies to the running queue at once");
+  assert.equal((await dashboardOf(harness)).summary.active, 4);
+
+  saved = await setDownloadSettings(harness, { concurrency: 2 });
+  assert.equal(saved.ok, true);
+  let snapshot = await dashboardOf(harness);
+  assert.equal(snapshot.summary.active, 4, "Lowering the limit must not stop active downloads");
+  assert.deepEqual(harness.cancelCalls, []);
+  assert.deepEqual(harness.pauseCalls, []);
+  await harness.emitDownloadChange(1, { state: "complete" });
+  await harness.emitDownloadChange(2, { state: "complete" });
+  assert.equal(harness.downloadCalls.length, 4, "Nothing new starts while the lower limit is exceeded or met");
+  await harness.emitDownloadChange(3, { state: "complete" });
+  assert.equal(harness.downloadCalls.length, 5, "The queue continues once it is below the new limit");
+  snapshot = await dashboardOf(harness);
+  assert.equal(snapshot.summary.active, 2);
+
+  // A paused Firefox download still reserves its slot under the new limit.
+  const pausedTask = snapshot.jobs[0].tasks.find((task) => task.downloadId === 4);
+  await queueAction(harness, "pause", "task", pausedTask.id);
+  await harness.emitDownloadChange(5, { state: "complete" });
+  assert.equal(harness.downloadCalls.length, 6);
+  snapshot = await dashboardOf(harness);
+  assert.equal(activeAndPaused(snapshot), 2);
+
+  // The preference also governs private-window downloads.
+  await harness.send(batchMessage(5, "private-limit", { incognito: true }));
+  assert.equal(harness.downloadCalls.filter((call) => call.incognito).length, 2);
+
+  // The choice survives a new background context.
+  const restarted = createHarness({ local: { [DOWNLOAD_SETTINGS_KEY]: harness.local.dump()[DOWNLOAD_SETTINGS_KEY] } });
+  await restarted.send(batchMessage(5, "persisted"));
+  assert.equal(restarted.downloadCalls.length, 2);
+  await setDownloadSettings(restarted, { concurrency: 6 });
+  assert.equal(restarted.downloadCalls.length, 5);
+  await restarted.send(batchMessage(4, "six"));
+  assert.equal((await dashboardOf(restarted)).summary.active, 6, "Six is the upper bound");
+
+  // Strict validation: nothing invalid is stored or applied.
+  const storedBefore = JSON.stringify(harness.local.dump()[DOWNLOAD_SETTINGS_KEY]);
+  const invalidChanges = [
+    { concurrency: 0 },
+    { concurrency: 7 },
+    { concurrency: 2.5 },
+    { concurrency: "3" },
+    { concurrency: null },
+    { concurrency: true },
+    { autoRetry: "true" },
+    { autoRetry: 1 },
+    { notifyOnComplete: null },
+    { conflictAction: "prompt" },
+    { conflictAction: "OVERWRITE" },
+    { conflictAction: "" },
+    { concurrency: 2, unknownSetting: true },
+    {},
+    null,
+    "concurrency",
+    [3]
+  ];
+  for (const settings of invalidChanges) {
+    const rejected = await setDownloadSettings(harness, settings);
+    assert.equal(rejected.ok, false, `${JSON.stringify(settings)} must be rejected`);
+    assert.equal(typeof rejected.error, "string");
+    assert.equal(JSON.stringify(harness.local.dump()[DOWNLOAD_SETTINGS_KEY]), storedBefore);
+  }
+  assert.equal((await harness.send({ type: "DOWNLOAD_SETTINGS", action: "reset" })).ok, false);
+
+  // Damaged stored data falls back to the safe defaults field by field.
+  for (const damaged of [
+    { concurrency: 99, autoRetry: "yes", conflictAction: "prompt", notifyOnComplete: 1 },
+    { concurrency: "6", autoRetry: null, conflictAction: ["overwrite"], notifyOnComplete: "false" },
+    "broken",
+    [6, false, "overwrite", false],
+    null
+  ]) {
+    const recovered = createHarness({ local: { [DOWNLOAD_SETTINGS_KEY]: damaged } });
+    assert.deepEqual(
+      (await recovered.send({ type: "DOWNLOAD_SETTINGS", action: "get" })).settings,
+      DEFAULT_DOWNLOAD_SETTINGS
+    );
+    await recovered.send(batchMessage(5, "damaged"));
+    assert.equal(recovered.downloadCalls.length, 3);
+    assert.ok(recovered.downloadCalls.every((call) => call.conflictAction === "uniquify"));
+  }
+  const partial = createHarness({ local: { [DOWNLOAD_SETTINGS_KEY]: { concurrency: 5, conflictAction: "bogus" } } });
+  assert.deepEqual(
+    (await partial.send({ type: "DOWNLOAD_SETTINGS", action: "get" })).settings,
+    { ...DEFAULT_DOWNLOAD_SETTINGS, concurrency: 5 },
+    "A valid field survives next to an invalid one"
+  );
+}
+
+async function testConflictActionSetting() {
+  const harness = createHarness();
+  await harness.send(batchMessage(2, "keep-both"));
+  assert.ok(harness.downloadCalls.every((call) => call.conflictAction === "uniquify"),
+    "Keeping both files is the default");
+
+  const saved = await setDownloadSettings(harness, { conflictAction: "overwrite" });
+  assert.equal(saved.settings.conflictAction, "overwrite");
+  await harness.send(batchMessage(1, "replace"));
+  await harness.send(batchMessage(1, "replace-private", { incognito: true }));
+  assert.deepEqual(harness.downloadCalls.slice(2).map((call) => [call.filename, call.conflictAction, call.incognito]), [
+    ["AnyDownload/replace/replace-1.jpg", "overwrite", false],
+    ["AnyDownload/replace-private/replace-private-1.jpg", "overwrite", true]
+  ]);
+  assert.equal((await setDownloadSettings(harness, { conflictAction: "uniquify" })).settings.conflictAction, "uniquify");
+  await harness.emitDownloadChange(1, { state: "complete" });
+  await harness.send(batchMessage(1, "keep-again"));
+  assert.equal(harness.downloadCalls[harness.downloadCalls.length - 1].conflictAction, "uniquify");
+
+  // Firefox does not rename an overwritten file, so after a browser restart
+  // the stored id is still checked by URL and by the unchanged file name.
+  const first = createHarness({ local: { [DOWNLOAD_SETTINGS_KEY]: { conflictAction: "overwrite" } } });
+  await first.send({
+    type: "DOWNLOAD_BATCH",
+    folder: "AnyDownload/overwrite-id",
+    items: [
+      { url: "https://stale.example/old-photo.jpg", filename: "old-photo.jpg" },
+      { url: "https://stale.example/same-name.jpg", filename: "same-name.jpg" },
+      { url: "https://stale.example/same-url.jpg", filename: "same-url.jpg" }
+    ]
+  });
+  assert.ok(first.downloadCalls.every((call) => call.conflictAction === "overwrite"));
+  const [staleId, sameNameId, sameUrlId] = first.downloadCalls.map((call) => call.id);
+  const restarted = createHarness({
+    local: first.local.dump(),
+    downloads: [{
+      id: staleId,
+      url: "https://unrelated.example/archive.zip",
+      filename: "/Users/tester/Downloads/archive.zip",
+      state: "complete", paused: false, bytesReceived: 10, totalBytes: 10, error: ""
+    }, {
+      id: sameNameId,
+      url: "https://cdn.example/redirected-elsewhere.jpg",
+      filename: "/Users/tester/Downloads/AnyDownload/overwrite-id/same-name.jpg",
+      state: "complete", paused: false, bytesReceived: 5, totalBytes: 5, error: ""
+    }, {
+      id: sameUrlId,
+      url: "https://stale.example/same-url.jpg",
+      filename: "/Users/tester/Downloads/elsewhere/renamed-by-user.jpg",
+      state: "complete", paused: false, bytesReceived: 7, totalBytes: 7, error: ""
+    }]
+  });
+  const snapshot = await dashboardOf(restarted);
+  assert.deepEqual(snapshot.jobs[0].tasks.map((task) => task.status), ["interrupted", "complete", "complete"],
+    "Reconciliation must reject a reused id and still accept an unrenamed file under overwrite");
+  assert.equal(snapshot.jobs[0].tasks[0].autoRetries, 0, "A stale id is not a transient interruption");
+  assert.equal(restarted.alarms.size, 0);
+}
+
+async function testCompletionNotifications() {
+  const harness = createHarness();
+  await harness.send(batchMessage(3, "notify"));
+  await harness.emitDownloadChange(1, { state: "complete", bytesReceived: 10, totalBytes: 10 });
+  await harness.emitDownloadChange(2, { state: "complete", bytesReceived: 10, totalBytes: 10 });
+  assert.deepEqual(harness.notifications, [], "A running batch is not announced file by file");
+  await interrupt(harness, 3, "FILE_FAILED");
+  await waitFor(() => harness.notifications.length === 1, "A finished batch must be announced");
+  const [notice] = harness.notifications;
+  assert.match(notice.id, /^anydownload-downloads:normal:[A-Za-z0-9._-]+$/);
+  assert.deepEqual(notice.details, {
+    type: "basic",
+    iconUrl: "moz-extension://anydownload/icons/image-downloader-illustrated-v2-96.png",
+    title: "Downloads finished",
+    message: "2 files downloaded · 1 failed"
+  });
+  assert.doesNotMatch(
+    JSON.stringify(notice),
+    /Secret|album|notify\.example|notify-\d|\.jpg|https?:/,
+    "A notification carries counts only: no page title, URL or file name"
+  );
+  const stored = harness.local.dump();
+  assert.equal(stored[QUEUE_STORAGE_KEY].jobs[0].completionNotified, true,
+    "That the batch was announced is durable state");
+
+  // Later polls, status lookups and events never repeat it.
+  await dashboardOf(harness);
+  await mediaStatus(harness, "notify", 1);
+  await harness.emitDownloadChange(1, { endTime: new Date().toISOString() });
+  assert.equal(harness.notifications.length, 1);
+
+  // A restarted background that reconciles the finished batch stays quiet.
+  const downloads = Array.from(harness.downloads.values()).map(copy);
+  const restarted = createHarness({ local: stored, downloads });
+  await dashboardOf(restarted);
+  restarted.triggerStartup();
+  await dashboardOf(restarted);
+  assert.deepEqual(restarted.notifications, []);
+
+  // Clicking opens the Downloads page and dismisses the notification.
+  await harness.clickNotification(notice.id);
+  assert.deepEqual(harness.createdTabs, [{
+    active: true,
+    url: "moz-extension://anydownload/history/history.html"
+  }]);
+  assert.deepEqual(harness.clearedNotifications, [notice.id]);
+  await harness.clickNotification("some-other-extension-notice");
+  assert.equal(harness.createdTabs.length, 1);
+
+  // Retrying the failed file reopens the batch; its end is announced again.
+  await queueAction(harness, "retry", "job", stored[QUEUE_STORAGE_KEY].jobs[0].id);
+  assert.equal(harness.downloadCalls.length, 4);
+  await harness.emitDownloadChange(4, { state: "complete", bytesReceived: 10, totalBytes: 10 });
+  await waitFor(() => harness.notifications.length === 2, "A retried batch is announced when it finishes again");
+  assert.equal(harness.notifications[1].details.message, "3 files downloaded");
+
+  // The batch finished while the background was suspended: one notice after
+  // the wake-up, none after the next one.
+  const suspended = createHarness();
+  await suspended.send(batchMessage(2, "suspended"));
+  await suspended.emitDownloadChange(1, { state: "complete" });
+  const finishedDownloads = Array.from(suspended.downloads.values()).map(copy);
+  finishedDownloads[1].state = "complete";
+  const woken = createHarness({ local: suspended.local.dump(), downloads: finishedDownloads });
+  await dashboardOf(woken);
+  await waitFor(() => woken.notifications.length === 1, "A batch that finished during suspension is announced once");
+  assert.equal(woken.notifications[0].details.message, "2 files downloaded");
+  const wokenAgain = createHarness({ local: woken.local.dump(), downloads: finishedDownloads });
+  await dashboardOf(wokenAgain);
+  assert.deepEqual(wokenAgain.notifications, []);
+
+  // A batch stored as finished by a version without notifications is old news.
+  const legacy = woken.local.dump();
+  delete legacy[QUEUE_STORAGE_KEY].jobs[0].completionNotified;
+  const upgraded = createHarness({ local: legacy, downloads: finishedDownloads });
+  await dashboardOf(upgraded);
+  assert.deepEqual(upgraded.notifications, []);
+
+  // One file is never announced.
+  const single = createHarness();
+  await single.send(batchMessage(1, "single"));
+  await single.emitDownloadChange(1, { state: "complete" });
+  await dashboardOf(single);
+  assert.deepEqual(single.notifications, []);
+
+  // A pending automatic retry means the batch is not finished yet.
+  const retrying = createHarness();
+  await retrying.send(batchMessage(2, "retry-notice"));
+  await retrying.emitDownloadChange(1, { state: "complete" });
+  await interrupt(retrying, 2, "NETWORK_FAILED");
+  await dashboardOf(retrying);
+  assert.deepEqual(retrying.notifications, []);
+  retrying.advanceTime(6000);
+  await retrying.fireAlarm(RETRY_ALARM);
+  assert.equal(retrying.downloadCalls.length, 3);
+  await retrying.emitDownloadChange(3, { state: "complete" });
+  await waitFor(() => retrying.notifications.length === 1, "The batch is announced after its retry finished");
+  assert.equal(retrying.notifications[0].details.message, "2 files downloaded");
+
+  // Turned off: nothing is shown, and nothing is shown later either.
+  const silenced = createHarness({ local: { [DOWNLOAD_SETTINGS_KEY]: { notifyOnComplete: false } } });
+  await silenced.send(batchMessage(2, "silenced"));
+  await silenced.emitDownloadChange(1, { state: "complete" });
+  await silenced.emitDownloadChange(2, { state: "complete" });
+  await dashboardOf(silenced);
+  assert.deepEqual(silenced.notifications, []);
+  assert.equal(silenced.local.dump()[QUEUE_STORAGE_KEY].jobs[0].completionNotified, true);
+  await setDownloadSettings(silenced, { notifyOnComplete: true });
+  await dashboardOf(silenced);
+  assert.deepEqual(silenced.notifications, [], "Enabling notifications must not announce old batches");
+
+  // A batch the user cancelled entirely needs no announcement.
+  const cancelled = createHarness();
+  await cancelled.send(batchMessage(2, "cancelled"));
+  const cancelledSnapshot = await dashboardOf(cancelled);
+  await queueAction(cancelled, "cancel", "job", cancelledSnapshot.jobs[0].id);
+  await dashboardOf(cancelled);
+  assert.deepEqual(cancelled.notifications, []);
+  const partlyCancelled = createHarness();
+  await partlyCancelled.send(batchMessage(2, "partly"));
+  await partlyCancelled.emitDownloadChange(1, { state: "complete" });
+  await queueAction(partlyCancelled, "cancel", "all", "");
+  await waitFor(() => partlyCancelled.notifications.length === 1, "A partly cancelled batch still reports its files");
+  assert.equal(partlyCancelled.notifications[0].details.message, "1 file downloaded · 1 cancelled");
+  const nothingSaved = createHarness();
+  await nothingSaved.send(batchMessage(2, "nothing"));
+  await interrupt(nothingSaved, 1, "FILE_FAILED");
+  await interrupt(nothingSaved, 2, "FILE_FAILED");
+  await waitFor(() => nothingSaved.notifications.length === 1, "A fully failed batch is reported");
+  assert.equal(nothingSaved.notifications[0].details.message, "No files downloaded · 2 failed");
+
+  // Private batches: their own id space, their own storage, and the click
+  // opens the page in a private window when one is open.
+  const privateWindow = createHarness({
+    tabs: [
+      { id: 1, active: true, incognito: false, windowId: 10 },
+      { id: 2, active: true, incognito: true, windowId: 99 }
+    ]
+  });
+  await privateWindow.send(batchMessage(2, "private-notice", { incognito: true }));
+  await privateWindow.emitDownloadChange(1, { state: "complete" });
+  await privateWindow.emitDownloadChange(2, { state: "complete" });
+  await waitFor(() => privateWindow.notifications.length === 1, "A private batch is announced with counts only");
+  assert.match(privateWindow.notifications[0].id, /^anydownload-downloads:private:[A-Za-z0-9._-]+$/);
+  assert.doesNotMatch(JSON.stringify(privateWindow.notifications), /Secret|private-notice|\.jpg|https?:/);
+  assert.equal(privateWindow.session.dump()[QUEUE_STORAGE_KEY].jobs[0].completionNotified, true);
+  assert.equal(privateWindow.local.dump()[QUEUE_STORAGE_KEY], undefined,
+    "Announcing a private batch must not write normal storage");
+  await privateWindow.clickNotification(privateWindow.notifications[0].id);
+  assert.deepEqual(privateWindow.createdTabs, [{
+    active: true,
+    url: "moz-extension://anydownload/history/history.html",
+    windowId: 99
+  }]);
+
+  // The background shows the notification by itself, so it translates it.
+  // What it stores and answers stays English for the page that shows it.
+  const ukrainian = createHarness({
+    contextExtras: {
+      AnyDownloadI18n: I18n.create({
+        language: "uk",
+        locales: {
+          uk: {
+            strings: {
+              "Downloads finished": "Завантаження завершено",
+              "{count} failed": "не вдалося: {count}"
+            },
+            plurals: {
+              "{count} files downloaded": [
+                "Завантажено {count} файл",
+                "Завантажено {count} файли",
+                "Завантажено {count} файлів"
+              ]
+            }
+          }
+        }
+      })
+    }
+  });
+  await ukrainian.send(batchMessage(3, "ukrainian"));
+  await ukrainian.emitDownloadChange(1, { state: "complete" });
+  await ukrainian.emitDownloadChange(2, { state: "complete" });
+  await interrupt(ukrainian, 3, "FILE_FAILED");
+  await waitFor(() => ukrainian.notifications.length === 1, "A finished batch is announced in Ukrainian");
+  assert.deepEqual(ukrainian.notifications[0].details, {
+    type: "basic",
+    iconUrl: "moz-extension://anydownload/icons/image-downloader-illustrated-v2-96.png",
+    title: "Завантаження завершено",
+    message: "Завантажено 2 файли · не вдалося: 1"
+  });
+  const ukrainianSnapshot = await dashboardOf(ukrainian);
+  assert.equal(ukrainianSnapshot.jobs[0].tasks[2].error, "FILE_FAILED",
+    "Queue records stay untranslated");
+
+  // Without the notifications API (Firefox for Android) downloads just finish.
+  const android = createHarness({ unavailableApis: ["notifications"] });
+  await android.send(batchMessage(2, "android"));
+  await android.emitDownloadChange(1, { state: "complete" });
+  await android.emitDownloadChange(2, { state: "complete" });
+  const androidSnapshot = await dashboardOf(android);
+  assert.equal(androidSnapshot.summary.complete, 2);
+  assert.equal(android.local.dump()[QUEUE_STORAGE_KEY].jobs[0].completionNotified, true);
+}
+
+async function testClearHistoryAction() {
+  const harness = createHarness();
+  await harness.send(batchMessage(2, "done"));
+  await harness.emitDownloadChange(1, { state: "complete", bytesReceived: 100, totalBytes: 100 });
+  await harness.emitDownloadChange(2, { state: "complete", bytesReceived: 100, totalBytes: 100 });
+  await harness.send(batchMessage(1, "failed"));
+  await interrupt(harness, 3, "FILE_FAILED");
+  await harness.send(batchMessage(1, "summary"));
+  await harness.emitDownloadChange(4, { state: "complete", bytesReceived: 50, totalBytes: 50 });
+  await harness.send(batchMessage(5, "active"));
+  await interrupt(harness, 5, "NETWORK_FAILED");
+  const activeJobBefore = (await dashboardOf(harness)).jobs.find((job) => job.label === "Secret active album");
+  const pausedTask = activeJobBefore.tasks.find((task) => task.downloadId === 6);
+  await queueAction(harness, "pause", "task", pausedTask.id);
+  await harness.send(batchMessage(2, "private-done", { incognito: true }));
+  const privateIds = harness.downloadCalls.filter((call) => call.incognito).map((call) => call.id);
+  await harness.emitDownloadChange(privateIds[0], { state: "complete" });
+  await harness.emitDownloadChange(privateIds[1], { state: "complete" });
+
+  let snapshot = await dashboardOf(harness);
+  assert.deepEqual(
+    snapshot.jobs.map((job) => job.label).sort(),
+    ["Secret active album", "Secret done album", "Secret failed album", "Secret summary album"]
+  );
+  const activeBefore = snapshot.jobs.find((job) => job.label === "Secret active album");
+  assert.deepEqual(
+    activeBefore.tasks.map((task) => task.status).sort(),
+    ["in_progress", "in_progress", "paused", "queued", "queued"],
+    "The fixture holds active, paused, queued and retry-pending work"
+  );
+  assert.equal(activeBefore.counts.retrying, 1);
+  const statsBefore = JSON.stringify(snapshot.stats);
+  const ledgerBefore = JSON.stringify(harness.local.dump()["downloadLedger:v1"]);
+  assert.match(ledgerBefore, /[a-f0-9]{16}/);
+  const downloadCallsBefore = harness.downloadCalls.length;
+
+  const cleared = await queueAction(harness, "clear_history", "all", "");
+  assert.equal(cleared.ok, true);
+  assert.deepEqual(cleared.snapshot.jobs.map((job) => job.label), ["Secret active album"],
+    "Finished batches leave the list; the batch with pending work stays");
+  assert.deepEqual(cleared.snapshot.jobs[0].tasks, activeBefore.tasks,
+    "Active, paused, queued and retry-pending files are untouched");
+  assert.equal(JSON.stringify(cleared.snapshot.stats), statsBefore, "Statistics are kept");
+  const storedQueue = harness.local.dump()[QUEUE_STORAGE_KEY];
+  assert.deepEqual(storedQueue.history, []);
+  assert.equal(storedQueue.jobs.length, 1);
+  assert.equal(JSON.stringify(harness.local.dump()["downloadLedger:v1"]), ledgerBefore,
+    "The completed-download ledger is not touched");
+  assert.equal(await mediaStatus(harness, "done", 1), "downloaded",
+    "Cleared media stays marked as already downloaded");
+  assert.equal(await mediaStatus(harness, "failed", 1), "new");
+  assert.equal(await mediaStatus(harness, "active", 1), "queued");
+  assert.deepEqual(harness.cancelCalls, [], "Clearing history must not cancel or remove any download");
+  assert.equal(harness.downloadCalls.length, downloadCallsBefore);
+  assert.ok(harness.alarms.has(RETRY_ALARM), "The pending retry keeps its wake-up");
+
+  // Each context clears only its own history.
+  let privateSnapshot = await dashboardOf(harness, true);
+  assert.deepEqual(privateSnapshot.jobs.map((job) => job.label), ["Secret private-done album"]);
+  assert.equal(harness.session.dump()[QUEUE_STORAGE_KEY].history.length, 1);
+  const privateCleared = await queueAction(harness, "clear_history", "all", "", true);
+  assert.equal(privateCleared.ok, true);
+  assert.deepEqual(privateCleared.snapshot.jobs, []);
+  assert.deepEqual(harness.session.dump()[QUEUE_STORAGE_KEY].history, []);
+  snapshot = await dashboardOf(harness);
+  assert.deepEqual(snapshot.jobs.map((job) => job.label), ["Secret active album"]);
+  privateSnapshot = await dashboardOf(harness, true);
+  assert.equal(privateSnapshot.stats.lifetime.completed, 2);
+
+  // The retry that was pending during the clear still runs.
+  harness.advanceTime(6000);
+  await harness.fireAlarm(RETRY_ALARM);
+  await harness.emitDownloadChange(7, { state: "complete" });
+  await waitFor(
+    () => harness.downloadCalls.some((call, index) => index >= downloadCallsBefore &&
+      call.filename === "AnyDownload/active/active-1.jpg"),
+    "A retry that was waiting when history was cleared must still start"
+  );
+
+  // Summaries left behind by "Clear completed details" are history too.
+  const summaries = createHarness();
+  await summaries.send(batchMessage(1, "old"));
+  await summaries.emitDownloadChange(1, { state: "complete" });
+  await queueAction(summaries, "clear_completed", "all", "");
+  snapshot = await dashboardOf(summaries);
+  assert.equal(snapshot.jobs.length, 1);
+  assert.equal(snapshot.jobs[0].historyOnly, true);
+  assert.deepEqual((await queueAction(summaries, "clear_history", "all", "")).snapshot.jobs, []);
+  assert.equal((await queueAction(summaries, "clear_everything", "all", "")).ok, false);
+}
+
 (async () => {
   await testTrackerFollowsSameSiteRedirectsOnly();
   await testStaleDownloadIdsFromEarlierSessionsAreNotTrusted();
@@ -1910,6 +2851,14 @@ async function testTrackerFollowsSameSiteRedirectsOnly() {
   await testBulkRetryLeavesCancelledTasksAlone();
   await testProgressEventsAvoidDurableWriteAmplification();
   await testCompletedDownloadLedgerAndStatusLookup();
+  await testTransientFailuresRetryAutomatically();
+  await testAutomaticRetryLeavesOtherInterruptionsAlone();
+  await testAutomaticRetrySurvivesBackgroundRestart();
+  await testCancellingAWaitingRetryCancelsIt();
+  await testConcurrencySettingAppliesToTheRunningQueue();
+  await testConflictActionSetting();
+  await testCompletionNotifications();
+  await testClearHistoryAction();
   console.log("All background queue integration checks passed.");
 })().catch((error) => {
   console.error(error);

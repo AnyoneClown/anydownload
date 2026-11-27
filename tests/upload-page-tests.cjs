@@ -2,6 +2,7 @@
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const vm = require("node:vm");
 const { File } = require("node:buffer");
 const Page = require("../extension/upload/upload.js");
 const Uploads = require("../extension/shared/uploads.js");
@@ -30,7 +31,7 @@ class Element {
   get options() { return this.children; }
 }
 
-function harness({ privateWindow = false, href = "moz-extension://test/upload/upload.html?request=request-123", stored, failAlbum = false } = {}) {
+function harness({ privateWindow = false, href = "moz-extension://test/upload/upload.html?request=request-123", stored, failAlbum = false, page = Page } = {}) {
   const html = fs.readFileSync("extension/upload/upload.html", "utf8");
   const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(match => [match[1], new Element(match[1])]));
   const document = { querySelectorAll: selector => selector === "[id]" ? Object.values(elements) : [], createElement: () => new Element() };
@@ -106,7 +107,67 @@ function harness({ privateWindow = false, href = "moz-extension://test/upload/up
   const workspace = { open: (view, route) => workspaceCalls.push([view, route]) };
   return { browser, document, elements, local, session, calls, workspaceCalls, held, locks, client, provider, imageFetch,
     setAccount: value => { account = value; }, setAlbumFailure: value => { failAlbum = value; },
-    start: () => Page.initialize({ browser, document, location: { href }, locks, client, provider, imageFetch, workspace }) };
+    start: () => page.initialize({ browser, document, location: { href }, locks, client, provider, imageFetch, workspace }) };
+}
+
+// The Ukrainian text comes from the shipped dictionary.
+function ukrainianDictionary() {
+  for (const candidate of ["../extension/locales/uk.js"]) {
+    try { return require(candidate); } catch (_error) { /* Try the next source. */ }
+  }
+  return null;
+}
+
+async function ukrainianChecks() {
+  const dictionary = ukrainianDictionary();
+  if (!dictionary) return;
+  // The page script reads its translations when it loads, so load a second copy.
+  const context = vm.createContext({
+    AnyDownloadI18n: require("../extension/shared/i18n.js").create({ language: "uk", locales: { uk: dictionary } }),
+    ImageDownloaderCore: require("../extension/shared/core.js"), ImageDownloaderUploads: Uploads,
+    AbortController, AbortSignal, TextEncoder, URL, structuredClone
+  });
+  vm.runInContext(fs.readFileSync("extension/upload/upload.js", "utf8"), context);
+  const page = context.AnyDownloadUploadPage;
+  const item = index => ({ url: `https://images.example/photo-${index}.png`, filename: `photo-${index}.png` });
+
+  for (const [count, label] of [[1, "1 зображення"], [2, "2 зображення"], [5, "5 зображень"]]) {
+    const counted = harness({ page });
+    counted.session["uploadJobRequest:request-123"].items = Array.from({ length: count }, (_value, index) => item(index));
+    await counted.start();
+    assert.equal(counted.elements["selection-count"].textContent, label);
+  }
+
+  const h = harness({ page, failAlbum: true });
+  h.session["uploadJobRequest:request-123"].items = [item(1), item(2)];
+  const started = await h.start();
+  const text = id => h.elements[id].textContent;
+  assert.equal(text("account-status"), "Ви увійшли як owner@example.com");
+  assert.equal(text("selection-note"), "Готово до вивантаження. Якщо вибрати локальні файли, вони замінять цей вибір.");
+  assert.equal(text("progress-summary"), "Вивантаження не розпочато.");
+  assert.equal(h.elements["album-select"].children[0].textContent, "Бібліотека — без альбому");
+  h.elements["album-select"].value = ALBUM;
+  await started.begin(false);
+  assert.equal(started.job.status, "partial");
+  assert.equal(h.elements["results-list"].children[0].children[1].textContent,
+    "Вивантажено до Immich · Не вдалося додати до альбому — Ресурс доступний в Immich, але додати його до альбому не вдалося. " +
+    "Повторна спроба лише додасть наявний ресурс до альбому.",
+  "An error message from the shared upload modules is translated where it is shown");
+  assert.equal(text("progress-heading"), "Готово до повторної спроби");
+  assert.equal(text("progress-summary"), "Завершено 0 з 2 зображень · не завершено: 2.");
+  assert.equal(text("retry-button"), "Повторити незавершені зображення");
+  assert.equal(h.elements["history-list"].children[0].children[0].children[0].textContent, "2 зображення до Immich");
+  assert.equal(h.elements["history-list"].children[0].children[1].textContent, "Потребує уваги");
+  h.setAlbumFailure(false);
+  await started.begin(true);
+  assert.equal(text("progress-summary"), "Завершено 2 з 2 зображень.");
+  assert.equal(text("progress-heading"), "Вивантаження завершено");
+
+  // An error thrown by a shared module reaches the banner translated.
+  h.provider.listAlbums = async () => { throw new Immich.ImmichError("forbidden"); };
+  h.elements["albums-button"].listeners.click();
+  for (let turn = 0; turn < 20 && !text("error-banner"); turn++) await new Promise(setImmediate);
+  assert.equal(text("error-banner"), "Immich відхилив цю операцію. Перевірте дозволи ключа API та доступ до альбому.");
 }
 
 (async () => {
@@ -343,5 +404,6 @@ function harness({ privateWindow = false, href = "moz-extension://test/upload/up
   assert.equal(h.local[Page.INDEX_KEY].jobs.length, 20);
   assert.throws(() => Page.validateRequest({ createdAt: Date.now(), incognito: true, items: sourceItems }), /invalid/);
   assert.throws(() => Page.validateRequest({ createdAt: 0, incognito: false, items: sourceItems }), /expired/);
+  await ukrainianChecks();
   console.log("Upload Progress tests passed: permissions, separate ledger, local files, album-only retry, interruption, cancellation, account isolation, bounded history.");
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,0 +1,18 @@
+{
+  "extensionName": {
+    "message": "AnyDownload — Page Media Downloader",
+    "description": "Name of the extension, shown in the add-ons manager."
+  },
+  "extensionDescription": {
+    "message": "Download and track page media, Instagram collections, and basic progressive YouTube videos with safe bulk queues.",
+    "description": "Short description of the extension."
+  },
+  "actionTitle": {
+    "message": "Download page media",
+    "description": "Tooltip of the toolbar button."
+  },
+  "sidebarTitle": {
+    "message": "AnyDownload media",
+    "description": "Title of the Firefox Sidebar panel."
+  }
+}

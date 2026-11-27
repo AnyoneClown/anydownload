@@ -10,6 +10,7 @@ const Templates = require("../extension/shared/templates.js");
 const Tracker = require("../extension/shared/tracker.js");
 const DownloadLedger = require("../extension/shared/download-ledger.js");
 const DownloadQueue = require("../extension/shared/download-queue.js");
+const I18n = require("../extension/shared/i18n.js");
 
 function storageArea() {
   const data = {};
@@ -230,6 +231,7 @@ function errorResponse(url, status, retryAfter) {
   const trackedUrl = "https://example.test/gallery";
   const sandbox = {
     AbortController: AbortControllerFixture,
+    AnyDownloadI18n: I18n,
     AnyDownloadTracker: Tracker,
     AnyDownloadLedger: DownloadLedger,
     Blob: class BlobFixture {},
@@ -594,6 +596,61 @@ function errorResponse(url, status, retryAfter) {
   assert.equal(skippedCompleted.tracker.lastQueued, 0);
   assert.equal(skippedCompleted.tracker.lastDiscovered, 0);
   assert.equal(queueTasksAfterCompletedMatch, queueTasksBeforeCompletedMatch, "Trackers must not enqueue media already completed manually");
+
+  // A background started in Ukrainian translates the notifications it shows
+  // by itself. What it stores for the tracking page stays English.
+  vm.runInNewContext(source, {
+    ...sandbox,
+    AnyDownloadI18n: I18n.create({
+      language: "uk",
+      locales: {
+        uk: {
+          strings: {
+            "AnyDownload found new media": "AnyDownload знайшов нові медіа",
+            "AnyDownload tracker needs attention": "Трекер AnyDownload потребує уваги"
+          },
+          plurals: {
+            "{count} new matches were added to Downloads from {page}.": [
+              "До «Завантажень» додано {count} новий збіг зі сторінки «{page}».",
+              "До «Завантажень» додано {count} нові збіги зі сторінки «{page}».",
+              "До «Завантажень» додано {count} нових збігів зі сторінки «{page}»."
+            ]
+          },
+          messages: {
+            "The website rate-limited the tracker (HTTP 429).": "Сайт обмежив частоту запитів трекера (HTTP 429).",
+            "{message} Next automatic retry is delayed for {minutes} minutes.":
+              "{message} Наступну автоматичну спробу відкладено на {minutes} хв."
+          }
+        }
+      }
+    })
+  }, { filename: "background-tracker-ukrainian.js" });
+  await new Promise((resolve) => setImmediate(resolve));
+  fetchOverrides.set(trackedUrl, errorResponse(trackedUrl, 429, "120"));
+  const ukrainianFailure = await runtimeMessage({ type: "RUN_TRACKER", id: autoTracker.tracker.id });
+  fetchOverrides.clear();
+  const englishFailure = "The website rate-limited the tracker (HTTP 429). Next automatic retry is delayed for 15 minutes.";
+  assert.equal(ukrainianFailure.tracker.lastError, englishFailure);
+  assert.equal(ukrainianFailure.tracker.activity[ukrainianFailure.tracker.activity.length - 1].message, englishFailure);
+  assert.deepEqual({ ...notificationRequests[notificationRequests.length - 1].details }, {
+    type: "basic",
+    iconUrl: "moz-extension://tracker-test/icons/image-downloader-illustrated-v2-96.png",
+    title: "Трекер AnyDownload потребує уваги",
+    message: "Review gallery: Сайт обмежив частоту запитів трекера (HTTP 429). Наступну автоматичну спробу відкладено на 15 хв."
+  });
+  pageHtml += "<img src='/media/ukrainian-one.jpg' alt='one'><img src='/media/ukrainian-two.jpg' alt='two'>";
+  const ukrainianMatches = await runtimeMessage({ type: "RUN_TRACKER", id: autoTracker.tracker.id });
+  assert.equal(ukrainianMatches.tracker.lastQueued, 2);
+  assert.equal(
+    ukrainianMatches.tracker.activity[ukrainianMatches.tracker.activity.length - 1].message,
+    "Queued 2 new matches."
+  );
+  assert.deepEqual({ ...notificationRequests[notificationRequests.length - 1].details }, {
+    type: "basic",
+    iconUrl: "moz-extension://tracker-test/icons/image-downloader-illustrated-v2-96.png",
+    title: "AnyDownload знайшов нові медіа",
+    message: "До «Завантажень» додано 2 нові збіги зі сторінки «Review gallery»."
+  });
 
   console.log("Background tracker integration tests passed.");
 })().catch((error) => {

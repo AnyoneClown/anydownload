@@ -20,17 +20,20 @@ AnyDownload is a Manifest V3 Firefox extension for desktop and Android. Source c
 Run all checks with:
 
 ```bash
-npm test
-npx --yes web-ext@10.8.0 lint --source-dir extension
+npm run check   # npm test, then npm run lint (web-ext lint and ESLint)
 ```
+
+`npm test` runs every `tests/*-tests.cjs` file in parallel and lists all failures; `npm test -- popup` runs only matching files. CI runs the same checks on every push to `main` and on pull requests.
 
 Preserve minimal permissions, strict validation, bounded storage/network work, and normal/private-context separation.
 
+Interface text goes through `t()`, `tn()` or `localize()` from `extension/shared/i18n.js` and needs a Ukrainian entry in `extension/locales/uk.js`; `npm run i18n` reports what is missing. Functions injected into web pages and `extension/shared/` modules keep plain English text, which pages translate with `localize()` when they show it. See **Localization** in `README.md`.
+
 ## Publishing a release
 
-1. Choose a new version and update it in `extension/manifest.json`, `package.json`, and `tests/run-tests.cjs`.
-2. Move relevant `CHANGELOG.md` entries from **Unreleased** into a dated version section.
-3. Run the checks, commit, and push `main`.
+1. Write the release notes under **Unreleased** in `CHANGELOG.md`.
+2. Run `npm run release:version -- 1.31.0`. It updates `extension/manifest.json` and `package.json` and dates the changelog section.
+3. Run `npm run check`, commit, and push `main`.
 4. Create and push an annotated matching tag:
 
 ```bash
