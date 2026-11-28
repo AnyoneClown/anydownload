@@ -64,41 +64,59 @@ assert.notEqual(Listing.createToken("user:1:2", "secret"), Listing.createToken("
 // --- The requests sent to AMO -----------------------------------------------------
 
 (async () => {
-  const calls = [];
-  let nextId = 100;
-  async function fakeFetch(url, options) {
-    const record = { method: options.method, url, type: options.headers["Content-Type"] || "", authorized: /^JWT \S+\.\S+\.\S+$/.test(options.headers.Authorization) };
-    if (options.body instanceof FormData) {
-      const image = options.body.get("image");
-      record.image = { name: image.name, type: image.type, size: image.size };
-    } else if (options.body) {
-      record.body = JSON.parse(options.body);
-    }
-    calls.push(record);
-    const answer = (value, status = 200) => new Response(value === null ? null : JSON.stringify(value), { status });
-    if (url.endsWith("/addons/tags/")) {
-      return answer(["download", "streaming", "video downloader", "youtube", "social media"]);
-    }
-    if (options.method === "GET") {
-      return answer({ previews: [{ id: 7 }, { id: 8 }] });
-    }
-    if (options.method === "DELETE") {
-      return answer(null, 204);
-    }
-    if (options.method === "POST") {
-      nextId += 1;
-      return answer({ id: nextId }, 201);
-    }
-    return answer({});
-  }
-  const lines = [];
   const base = "https://amo.test/api/v5/addons/addon/page-image-downloader%40local.invalid/";
-  const run = (extra) => Listing.syncListing({
-    listing, issuer: "user:1:2", secret: "secret", api: "https://amo.test/api/v5/", fetch: fakeFetch, log: (line) => lines.push(line), ...extra
-  });
+  const knownTags = ["download", "streaming", "video downloader", "youtube", "social media"];
+  // A small stand-in for AMO that remembers the screenshots it was given.
+  function fakeAmo(previews) {
+    const amo = { calls: [], previews: previews.map((preview) => ({ position: 0, caption: null, ...preview })), nextId: 100, waits: [], lines: [] };
+    amo.fetch = async (url, options) => {
+      const record = { method: options.method, url, type: options.headers["Content-Type"] || "", authorized: /^JWT \S+\.\S+\.\S+$/.test(options.headers.Authorization) };
+      if (options.body instanceof FormData) {
+        const image = options.body.get("image");
+        record.image = { name: image.name, type: image.type, size: image.size };
+      } else if (options.body) {
+        record.body = JSON.parse(options.body);
+      }
+      amo.calls.push(record);
+      const answer = (value, status = 200) => new Response(value === null ? null : JSON.stringify(value), { status });
+      const id = Number((/previews\/(\d+)\/$/.exec(url) || [])[1]);
+      if (url.endsWith("/addons/tags/")) {
+        return answer(knownTags);
+      }
+      if (options.method === "GET") {
+        return answer({ previews: amo.previews });
+      }
+      if (options.method === "DELETE") {
+        amo.previews = amo.previews.filter((preview) => preview.id !== id);
+        return answer(null, 204);
+      }
+      if (options.method === "POST") {
+        amo.nextId += 1;
+        amo.previews.push({ id: amo.nextId, position: 0, caption: null });
+        return answer({ id: amo.nextId, position: 0, caption: null }, 201);
+      }
+      if (id) {
+        Object.assign(amo.previews.find((preview) => preview.id === id), record.body);
+      }
+      return answer({});
+    };
+    amo.run = (extra) => Listing.syncListing({
+      listing, issuer: "user:1:2", secret: "secret", api: "https://amo.test/api/v5/", fetch: amo.fetch,
+      log: (line) => amo.lines.push(line), sleep: async (milliseconds) => amo.waits.push(milliseconds), ...extra
+    });
+    amo.changes = () => amo.calls.filter((call) => call.method !== "GET").map((call) => `${call.method} ${call.url.replace(base, "")}`);
+    amo.matches = () => amo.previews.length === listing.screenshots.length && listing.screenshots.every((shot, index) => {
+      const preview = amo.previews.find((item) => item.position === index);
+      return preview && JSON.stringify(preview.caption) === JSON.stringify(shot.caption);
+    });
+    return amo;
+  }
+  const count = listing.screenshots.length;
 
   // Replacing everything: text, then old screenshots out and all new ones in.
-  await run({ replaceScreenshots: true });
+  const replaced = fakeAmo([{ id: 7 }, { id: 8 }]);
+  await replaced.run({ replaceScreenshots: true });
+  const calls = replaced.calls;
   assert.equal(calls.every((call) => call.authorized), true, "Every request is signed");
   assert.deepEqual(calls.slice(0, 5).map((call) => `${call.method} ${call.url}`), [
     "GET https://amo.test/api/v5/addons/tags/", `GET ${base}`, `PATCH ${base}`, `DELETE ${base}previews/7/`, `DELETE ${base}previews/8/`
@@ -106,49 +124,68 @@ assert.notEqual(Listing.createToken("user:1:2", "secret"), Listing.createToken("
   assert.equal(calls[2].type, "application/json");
   assert.deepEqual(Object.keys(calls[2].body).sort(), ["description", "homepage", "name", "summary", "tags"]);
   assert.equal(calls[2].body.description["en-US"], listing.fields.description["en-US"]);
-  const uploads = calls.slice(5);
-  assert.equal(uploads.length, listing.screenshots.length * 2);
-  assert.deepEqual(uploads[0], {
+  assert.deepEqual(calls[5], {
     method: "POST", url: `${base}previews/`, type: "", authorized: true,
     image: { name: listing.screenshots[0].name, type: "image/jpeg", size: listing.screenshots[0].bytes.length }
   });
-  assert.deepEqual(uploads[1], {
+  assert.deepEqual(calls[6], {
     method: "PATCH", url: `${base}previews/101/`, type: "application/json", authorized: true,
     body: { position: 0, caption: listing.screenshots[0].caption }
   });
-  assert.equal(uploads[uploads.length - 1].body.position, listing.screenshots.length - 1);
+  assert.equal(replaced.changes().length, 3 + count * 2);
+  assert.equal(replaced.matches(), true);
+  assert.equal(replaced.waits.length, count + 1, "It waits after every upload before captioning it, and before checking");
 
-  // By default the screenshots already there are kept: the two existing ones
-  // only get their captions, and the missing ones are uploaded.
-  calls.length = 0;
-  await run({ text: false });
-  const changes = calls.filter((call) => call.method !== "GET");
-  assert.deepEqual(changes.slice(0, 2).map((call) => `${call.method} ${call.url}`), [`PATCH ${base}previews/7/`, `PATCH ${base}previews/8/`]);
-  assert.deepEqual(changes[0].body, { position: 0, caption: listing.screenshots[0].caption });
-  assert.equal(changes.filter((call) => call.method === "POST").length, listing.screenshots.length - 2);
-  assert.equal(changes.some((call) => call.method === "DELETE" || call.url === base), false);
+  // An interrupted run is finished without sending what is already there. This
+  // is the state a real run left: captions on the first and third screenshot,
+  // two uploads whose caption AMO dropped, and three screenshots missing.
+  const interrupted = fakeAmo([
+    { id: 55, position: 0, caption: listing.screenshots[0].caption },
+    { id: 62, position: 0 },
+    { id: 64, position: 0 },
+    { id: 63, position: 2, caption: listing.screenshots[2].caption }
+  ]);
+  await interrupted.run({ text: false });
+  assert.deepEqual(interrupted.changes(), [
+    "PATCH previews/62/", "PATCH previews/64/",
+    "POST previews/", "PATCH previews/101/", "POST previews/", "PATCH previews/102/", "POST previews/", "PATCH previews/103/"
+  ]);
+  assert.deepEqual(interrupted.calls.filter((call) => call.url.endsWith("previews/64/"))[0].body, { position: 3, caption: listing.screenshots[3].caption });
+  assert.equal(interrupted.matches(), true);
 
-  // A listing that already matches is left alone.
-  calls.length = 0;
-  const complete = listing.screenshots.map((shot, index) => ({ id: index + 1, position: index, caption: shot.caption }));
-  await Listing.syncListing({
-    listing, issuer: "a", secret: "b", api: "https://amo.test/api/v5", text: false,
-    fetch: async (url, options) => {
-      calls.push(options.method);
-      return new Response(JSON.stringify(url.endsWith("/tags/") ? listing.fields.tags : { previews: complete.concat({ id: 99, position: 99, caption: null }) }));
+  // A listing that already matches only loses a screenshot it does not list.
+  const complete = fakeAmo(listing.screenshots.map((shot, index) => ({ id: index + 1, position: index, caption: shot.caption })).concat({ id: 99, position: 99 }));
+  await complete.run({ text: false });
+  assert.deepEqual(complete.changes(), ["DELETE previews/99/"]);
+  complete.calls.length = 0;
+  await complete.run({ text: false });
+  assert.deepEqual(complete.changes(), [], "Nothing is sent when nothing differs");
+  await complete.run({ screenshots: false });
+  assert.deepEqual(complete.changes(), ["PATCH "]);
+
+  // A caption AMO did not keep is reported instead of being taken on trust.
+  const forgetful = fakeAmo([]);
+  const keep = forgetful.fetch;
+  forgetful.fetch = async (url, options) => {
+    const response = await keep(url, options);
+    if (options.method === "PATCH" && url.endsWith("previews/102/")) {
+      forgetful.previews.find((preview) => preview.id === 102).caption = null;
     }
-  });
-  assert.deepEqual(calls, ["GET", "GET", "DELETE"], "Only the extra screenshot is removed");
-  calls.length = 0;
-  await run({ screenshots: false });
-  assert.deepEqual(calls.map((call) => call.method), ["GET", "GET", "PATCH"]);
+    return response;
+  };
+  await assert.rejects(forgetful.run({ text: false }), new RegExp(`did not keep the caption or place of: ${listing.screenshots[1].name}\\. Run this again`));
 
+  const fakeFetch = fakeAmo([]).fetch;
+  const callsBefore = [];
   // A tag AMO does not know stops the run before anything is changed.
-  calls.length = 0;
   await assert.rejects(Listing.syncListing({
-    listing: { ...listing, fields: { tags: ["download", "made up"] } }, issuer: "a", secret: "b", api: "https://amo.test/api/v5", fetch: fakeFetch
+    listing: { ...listing, fields: { tags: ["download", "made up"] } }, issuer: "a", secret: "b", api: "https://amo.test/api/v5",
+    fetch: async (url, options) => {
+      callsBefore.push(options.method);
+      return fakeFetch(url, options);
+    }
   }), /does not have these tags: made up/);
-  assert.deepEqual(calls.map((call) => call.method), ["GET"]);
+  assert.deepEqual(callsBefore, ["GET"]);
   // An error answer is reported with what AMO said.
   await assert.rejects(Listing.syncListing({
     listing: { addon: "x@y.z", fields: {}, screenshots: null }, issuer: "a", secret: "b", api: "https://amo.test/api/v5",

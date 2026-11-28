@@ -32,6 +32,7 @@ const LIMITS = Object.freeze({
   screenshots: 10,
   screenshotBytes: 4 * 1024 * 1024,
   throttleRetries: 8,
+  uploadSettleSeconds: 20,
   // The longest wait worth sleeping through is the hourly limit.
   throttleWaitSeconds: 3900
 });
@@ -215,37 +216,74 @@ async function syncListing(options) {
     log(`Updated ${Object.keys(listing.fields).join(", ")}.`);
   }
   if (options.screenshots !== false && listing.screenshots) {
+    const shots = listing.screenshots;
+    const hasCaption = (preview, shot) => Boolean(shot.caption) && isRecord(preview.caption) &&
+      Object.entries(shot.caption).every(([locale, text]) => preview.caption[locale] === text);
     // Every change counts against AMO's limits, so screenshots already on the
-    // listing are kept and matched by position; --replace-screenshots sends
-    // them all again after the images themselves changed.
-    let existing = (current.previews || []).slice().sort((first, second) => first.position - second.position);
-    const stale = options.replaceScreenshots ? existing : existing.slice(listing.screenshots.length);
-    for (const preview of stale) {
+    // listing are kept; --replace-screenshots sends them all again after the
+    // images themselves changed. A screenshot is recognised by its caption.
+    // One without a known caption is an upload this script did not finish, and
+    // those were made in listing order, so the oldest is the first one missing.
+    let existing = (current.previews || []).slice().sort((first, second) => first.id - second.id);
+    if (options.replaceScreenshots) {
+      for (const preview of existing) {
+        await call("DELETE", `${base}previews/${preview.id}/`);
+      }
+      log(`Removed ${existing.length} screenshot(s).`);
+      existing = [];
+    }
+    const placed = shots.map(() => null);
+    const unrecognised = [];
+    for (const preview of existing) {
+      const index = shots.findIndex((shot, position) => !placed[position] && hasCaption(preview, shot));
+      if (index >= 0) {
+        placed[index] = preview;
+      } else {
+        unrecognised.push(preview);
+      }
+    }
+    for (const index of placed.keys()) {
+      if (!placed[index] && unrecognised.length) {
+        placed[index] = unrecognised.shift();
+      }
+    }
+    for (const preview of unrecognised) {
       await call("DELETE", `${base}previews/${preview.id}/`);
+      log("Removed a screenshot that is not in the listing.");
     }
-    if (stale.length) {
-      log(`Removed ${stale.length} screenshot(s).`);
-    }
-    existing = existing.filter((preview) => !stale.includes(preview));
-    for (const [index, shot] of listing.screenshots.entries()) {
-      let preview = existing[index];
+    let changed = unrecognised.length > 0;
+    for (const [index, shot] of shots.entries()) {
+      let preview = placed[index];
       if (!preview) {
         const form = new FormData();
         form.append("image", new Blob([shot.bytes], { type: shot.type }), shot.name);
         preview = await call("POST", `${base}previews/`, form);
         log(`Uploaded ${shot.name}.`);
+        // AMO finishes an upload in the background and then saves it again,
+        // which undoes a caption set too soon.
+        await sleep(LIMITS.uploadSettleSeconds * 1000);
+        changed = true;
       }
-      const caption = isRecord(preview.caption) ? preview.caption : {};
-      const captionDiffers = Object.entries(shot.caption || {}).some(([locale, text]) => caption[locale] !== text);
-      if (captionDiffers || preview.position !== index) {
+      if (preview.position !== index || (shot.caption && !hasCaption(preview, shot))) {
         const details = { position: index };
         if (shot.caption) {
           details.caption = shot.caption;
         }
         await call("PATCH", `${base}previews/${preview.id}/`, details);
         log(`Set the caption and place of ${shot.name}.`);
+        changed = true;
       }
     }
+    if (changed) {
+      await sleep(LIMITS.uploadSettleSeconds * 1000);
+      const result = ((await call("GET", base)).previews || []).slice().sort((first, second) => first.position - second.position);
+      const wrong = shots.filter((shot, index) => !result[index] || result[index].position !== index || (shot.caption && !hasCaption(result[index], shot)));
+      if (result.length !== shots.length || wrong.length) {
+        throw new Error(`AMO shows ${result.length} of ${shots.length} screenshots and did not keep the caption or place of: ` +
+          `${wrong.map((shot) => shot.name).join(", ") || "none"}. Run this again to finish.`);
+      }
+    }
+    log(`All ${shots.length} screenshots are on the listing.`);
   }
   return true;
 }
