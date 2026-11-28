@@ -4,6 +4,8 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.32.0] - 2026-11-28
+
 ### Added
 
 - Network detection for streaming video. A page scan misses the stream on many video sites, because a page lists only its first 250 requests and none made by its workers. With network detection on, AnyDownload notices the stream addresses (.m3u8 and .mpd) that pages request and offers them on the Streaming video page. It is off until you turn it on there or in Settings, which is when it asks for access to all websites; only stream addresses are kept, in memory, until Firefox closes. Reload the page with the video after turning it on.
