@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AnyDownload — Streaming video</title>
+    <link rel="stylesheet" href="../shared/theme.css">
+    <link rel="stylesheet" href="../archive/archive.css">
+    <link rel="stylesheet" href="stream.css">
+  </head>
+  <body class="dashboard">
+    <div class="workspace-header">
+      <div class="app-brand"><img src="../icons/image-downloader-illustrated-v2-96.png" alt="" width="32" height="32"><span>AnyDownload</span></div>
+      <nav class="workspace-nav" aria-label="Workspace">
+        <a class="nav-link" data-source-link href="../popup/popup.html" hidden><svg aria-hidden="true" viewBox="0 0 20 20"><rect x="3" y="3" width="14" height="14" rx="2"/><circle cx="7" cy="7" r="1"/><path d="m3 14 4-4 3 3 3-3 4 4"/></svg>Media</a>
+        <a class="nav-link" data-source-link href="../history/history.html"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v10m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>Downloads</a>
+        <a class="nav-link" data-source-link href="../tracking/tracking.html"><svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><path d="M10 6v4l3 2"/></svg>Trackers</a>
+      </nav>
+    </div>
+    <main class="page-shell">
+      <header class="page-header">
+        <div class="header-copy">
+          <p class="eyebrow">Streaming video</p>
+          <h1>Download a video stream</h1>
+          <p id="job-summary" class="subtitle">Looking for video streams on the page…</p>
+        </div>
+      </header>
+
+      <section id="fatal-panel" class="card fatal-card" aria-labelledby="fatal-heading" hidden>
+        <p class="section-label">Not available</p>
+        <h2 id="fatal-heading">This page cannot be used</h2>
+        <p id="fatal-message"></p>
+        <p>Open AnyDownload on the page with the video, then choose Page actions and Streaming video.</p>
+      </section>
+
+      <section id="progress-panel" class="card progress-card" aria-labelledby="status-heading" hidden>
+        <div class="status-row">
+          <div>
+            <p class="section-label">Status</p>
+            <h2 id="status-heading">Preparing…</h2>
+          </div>
+          <button id="cancel-button" class="danger-button" type="button"><svg class="button-icon" aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>Cancel</button>
+        </div>
+        <progress id="job-progress" max="1" value="0" aria-label="Stream parts downloaded" aria-describedby="progress-description"></progress>
+        <p id="progress-description" class="progress-description" role="status" aria-live="polite" aria-atomic="true">Waiting to start</p>
+        <p id="keep-open-notice" class="keep-open-notice">Keep this tab open until the video is saved. Closing it cancels the download and removes the temporary file.</p>
+        <dl class="stats" aria-label="Download statistics">
+          <div>
+            <dt>Parts</dt>
+            <dd><span id="parts-done">0</span> / <span id="parts-total">0</span></dd>
+          </div>
+          <div>
+            <dt>Video time</dt>
+            <dd id="time-label">0:00</dd>
+          </div>
+          <div>
+            <dt>Downloaded</dt>
+            <dd id="byte-count">0 B</dd>
+          </div>
+          <div>
+            <dt>Destination</dt>
+            <dd id="destination-label">Downloads</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="card" aria-labelledby="sources-heading">
+        <div class="section-heading">
+          <div>
+            <p class="section-label">Found on the page</p>
+            <h2 id="sources-heading">Video streams</h2>
+          </div>
+          <button id="rescan-button" class="quiet-button" type="button" title="Look at the page again. Start the video first: most players only request the stream after you press play.">Scan the page again</button>
+        </div>
+        <p id="sources-empty" class="empty-state">No stream was found yet. Start the video on the page, then choose Scan the page again, or paste the stream address below.</p>
+        <ol id="sources-list" class="result-list stream-list" aria-label="Video streams"></ol>
+        <form id="manual-form" class="manual-form">
+          <label for="manual-input">Stream address (.m3u8 or .mpd)</label>
+          <div class="manual-row">
+            <input id="manual-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" maxlength="16384" placeholder="https://example.com/video/master.m3u8">
+            <button id="manual-button" class="quiet-button" type="submit">Add</button>
+          </div>
+        </form>
+        <p class="field-help">Only streams without DRM can be saved. Live broadcasts are not supported.</p>
+      </section>
+
+      <section id="engine-panel" class="card" aria-labelledby="engine-heading" hidden>
+        <div class="section-heading">
+          <div>
+            <p class="section-label">Video engine</p>
+            <h2 id="engine-heading">Find the video with yt-dlp</h2>
+          </div>
+          <button id="engine-button" class="quiet-button" type="button">Search this page</button>
+        </div>
+        <p id="engine-status" class="empty-state">yt-dlp runs inside Firefox and knows how many video sites publish their streams. Nothing is sent to AnyDownload.</p>
+        <label class="option-row">
+          <input id="engine-cookies-input" type="checkbox"><span>Use my session on that site (needed for videos that require signing in)</span>
+        </label>
+      </section>
+
+      <section class="card" aria-labelledby="downloads-heading">
+        <div class="section-heading">
+          <div>
+            <p class="section-label">Files</p>
+            <h2 id="downloads-heading">Saved videos</h2>
+          </div>
+          <button id="show-downloads-button" class="quiet-button" type="button" hidden><svg class="button-icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M2 6V4h6l2 2h8v10H2V6Z"/></svg>Open Downloads</button>
+        </div>
+        <p id="downloads-empty" class="empty-state">Videos appear here when Firefox has saved them.</p>
+        <ol id="downloads-list" class="result-list" aria-label="Saved videos"></ol>
+      </section>
+    </main>
+
+    <script src="../locales/uk.js"></script>
+    <script src="../shared/i18n.js"></script>
+    <script src="../shared/navigation.js"></script>
+    <script src="../shared/core.js"></script>
+    <script src="../shared/streams.js"></script>
+    <script src="../shared/hls.js"></script>
+    <script src="../shared/dash.js"></script>
+    <script src="../shared/stream-detect.js"></script>
+    <script src="../shared/stream-cleanup.js"></script>
+    <script src="pipeline.js"></script>
+    <script src="launcher.js"></script>
+    <script src="../engine/formats.js"></script>
+    <script src="../engine/engine-page.js"></script>
+    <script src="stream.js"></script>
+  </body>
+</html>

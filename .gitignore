@@ -6,3 +6,5 @@ amo-artifacts/
 __pycache__/
 *.zip
 *.xpi
+# Optional video engine runtime: installed by scripts/fetch-video-engine.cjs
+extension/engine/runtime/

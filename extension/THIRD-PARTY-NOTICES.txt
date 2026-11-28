@@ -1,0 +1,35 @@
+AnyDownload includes the following third-party software. Each component is
+the unmodified official release named here; nothing is patched, transpiled or
+re-bundled.
+
+Mediabunny 1.66.5
+  File:     vendor/mediabunny.min.mjs (dist/bundles/mediabunny.min.mjs of the npm package)
+  Licence:  Mozilla Public License 2.0, see vendor/mediabunny.LICENSE.txt
+  Source:   https://github.com/Vanilagy/mediabunny
+  SHA-256:  42d6f069c9a96836f97be3a93a5c4fdceb3695217e04a07bf345ae597c0dc9c4
+
+The optional video engine in engine/runtime/ is installed by
+scripts/fetch-video-engine.cjs from the versions, addresses and checksums in
+video-engine.lock.json:
+
+Pyodide 314.0.8 (CPython 3.14 compiled to WebAssembly)
+  Files:    pyodide.mjs, pyodide.asm.mjs, pyodide.asm.wasm, pyodide-lock.json,
+            python_stdlib.bin (the release's python_stdlib.zip, renamed only)
+  Licence:  Mozilla Public License 2.0; CPython and its standard library are
+            under the Python Software Foundation License Version 2
+  Source:   https://github.com/pyodide/pyodide
+  Package:  https://registry.npmjs.org/pyodide/-/pyodide-314.0.8.tgz
+
+yt-dlp 2026.11.23
+  File:     yt_dlp-2026.11.23-py3-none-any.whl (licence text inside the wheel)
+  Licence:  The Unlicense
+  Source:   https://github.com/yt-dlp/yt-dlp
+  Package:  https://pypi.org/project/yt-dlp/2026.11.23/
+
+yt-dlp-ejs 0.8.0 (challenge solver scripts, including meriyah and astring)
+  File:     yt_dlp_ejs-0.8.0-py3-none-any.whl (licence texts inside the wheel)
+  Licence:  Unlicense AND MIT AND ISC
+  Source:   https://github.com/yt-dlp/ejs
+  Package:  https://pypi.org/project/yt-dlp-ejs/0.8.0/
+
+The Mozilla Public License 2.0 is available at https://mozilla.org/MPL/2.0/.

@@ -6,6 +6,10 @@ All notable changes to AnyDownload are documented here.
 
 ### Added
 
+- Download streaming video. **Page actions → Streaming video…** finds the HLS and DASH streams a page has requested, lets you pick a quality, and saves the video with its audio as one MP4 file. Start the video first so the page requests its stream; you can also paste a stream address.
+- Streams protected by DRM and live broadcasts are recognised and refused with an explanation instead of producing a broken file. Streams encrypted with a plain AES-128 key that the playlist itself provides are supported.
+- An optional video engine that runs yt-dlp inside Firefox to find the video on sites whose streams are not visible on the page, including YouTube in high quality. It is off until you turn it on on the Streaming video page, which is also when it asks for access to all websites. It needs Firefox 154 or newer; on Firefox for Android it has not been tested.
+- A video being assembled can be cancelled at any time. Its temporary file is removed when the download finishes, is cancelled, or after a crash or restart.
 - Use AnyDownload in Ukrainian. The interface follows Firefox's language: the media manager, Downloads, Trackers, ZIP, uploads, Account, Integrations, notifications and the context menu are translated, and the add-on's name and description are too. Other languages stay in English.
 - Load entire page in Page actions (⋯). It scrolls the page, clicks its Load more buttons and follows Next links to collect everything, with a Stop button in the toolbar. In the toolbar popup it opens the media tab and runs there. It is not offered on Instagram, FapFolder, YouTube and Telegram pages, which have their own collectors.
 - Retry interrupted downloads automatically. When the network drops or the server fails mid-download, AnyDownload tries the file again after about 5 seconds and once more after about 30 seconds, instead of leaving a failure to retry by hand. The Downloads page shows "Retrying" with a countdown and a Retry now button. Cancelled downloads, file and disk errors, and paused downloads are never retried.
@@ -16,6 +20,10 @@ All notable changes to AnyDownload are documented here.
 
 ### Changed
 
+- Streaming video asks for access only to the sites a stream is actually served from, at the moment you read or download it.
+- In private windows a streaming video is assembled in memory and is limited to 512 MiB; elsewhere the limit is 4 GiB and 4 hours.
+- The extension now declares the `declarativeNetRequestWithHostAccess` permission. Firefox shows no prompt for it and it only applies to sites you have granted; the video engine uses it to send the Referer or Origin a video site expects on the engine's own requests.
+- Streaming downloads have their own progress page and do not appear in the Downloads queue or history yet.
 - Start with Photos only on. A first scan now lists photos and videos instead of every icon, logo and tracking pixel. The Photos only chip shows how many images it hides and one click shows them; if it hides everything, the collection says so and offers to show them. If you already chose your filters, they stay as they are. Reset filters still shows everything.
 - Photos only no longer hides videos. Use the Images tab to see images only. Trackers with Photos only still skip videos, and the Track page panel says so.
 - Scan CSS background images only when "Include background images on the next scan" is turned on. It is now off unless you turned it on.

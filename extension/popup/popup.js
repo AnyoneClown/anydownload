@@ -1120,6 +1120,7 @@
       "clear-gallery-button",
       "refresh-media-button",
       "load-entire-page-button",
+      "stream-video-button",
       "stop-gallery-button",
       "gallery-status",
       "download-button",
@@ -2558,6 +2559,30 @@
     } catch (error) {
       setNotice(t("The media items are restored for now, but Firefox could not clear the stored rules: {error}", { error: errorText(error) }), "error");
     }
+  }
+
+  // Streaming video (HLS/DASH) is handled on its own page: it looks for the
+  // manifests this tab has requested and saves the chosen quality as one file.
+  async function openStreamingVideo() {
+    const launcher = globalThis.AnyDownloadStreamLauncher;
+    if (!launcher) {
+      throw new Error(t("Streaming video is unavailable."));
+    }
+    const folder = Core.validateFolderPath(elements["folder-input"].value);
+    const opened = await launcher.openStreamPage({
+      tabId: state.sourceTabId,
+      windowId: state.sourceWindowId,
+      incognito: state.incognito,
+      pageUrl: state.pageUrl,
+      pageTitle: state.pageTitle,
+      folder: folder.ok ? folder.value : ""
+    });
+    setNotice(
+      opened.candidates
+        ? tn(opened.candidates, "Opened Streaming video with {count} stream found on this page.", "Opened Streaming video with {count} streams found on this page.")
+        : t("Opened Streaming video. No stream was found yet: start the video on the page, then scan it again there."),
+      "success"
+    );
   }
 
   function createPreviewId() {
@@ -7629,6 +7654,10 @@
     elements["refresh-media-button"].addEventListener("click", () => {
       hidePanel("collection-actions-panel");
       return refreshMedia().catch((error) => setNotice(error.message || String(error), "error"));
+    });
+    elements["stream-video-button"].addEventListener("click", () => {
+      hidePanel("collection-actions-panel");
+      return openStreamingVideo().catch((error) => setNotice(error.message || String(error), "error"));
     });
     elements["clear-gallery-button"].addEventListener("click", () => {
       hidePanel("collection-actions-panel");

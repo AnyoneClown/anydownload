@@ -154,6 +154,7 @@
       <button id="tracker-button" class="secondary-button tracker-button" type="button" popovertarget="tracker-panel" aria-expanded="false" aria-controls="tracker-panel" disabled>Track page</button>
       <button id="load-entire-page-button" class="secondary-button" type="button" aria-describedby="load-entire-page-help" title="Scroll the page to its end, click its Load more buttons, and follow Next links to collect everything. You can stop at any time." disabled>Load entire page</button>
       <p id="load-entire-page-help" class="field-help load-entire-page-help">Scrolls the page and follows Next links to collect everything.</p>
+      <button id="stream-video-button" class="secondary-button" type="button" title="Find HLS and DASH video streams on this page and save one as a single video file. Start the video first so the page requests its stream.">Streaming video…</button>
       <button id="refresh-media-button" class="secondary-button" type="button" title="Clear this website's remembered media and selections, then scan the current page again. Downloaded files and history are kept." disabled>Clear collection and rescan…</button>
       <label class="option-row scan-backgrounds" title="Include CSS background images on the next scan">
         <input id="backgrounds-input" type="checkbox"><span>Include background images on the next scan</span>
@@ -368,6 +369,9 @@
     <script src="../shared/variants.js"></script>
     <script src="../shared/immich.js"></script>
     <script src="../shared/integrations.js"></script>
+    <script src="../shared/streams.js"></script>
+    <script src="../shared/stream-detect.js"></script>
+    <script src="../stream/launcher.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>

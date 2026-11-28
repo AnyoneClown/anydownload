@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Check streaming-video downloads in a real Firefox against local streams.
+
+Generates small HLS and DASH streams with ffmpeg, serves them from a loopback
+fixture server, loads the extension into a disposable Firefox profile and
+drives the Streaming video page: detection, quality choice, download, private
+windows, cancellation, DRM/live refusal and scratch-file cleanup. Nothing
+outside 127.0.0.1 is contacted.
+
+Usage: python3 scripts/stream-firefox-check.py [--firefox PATH] [--visible] [--keep]
+Requires Python 3.9+, ffmpeg/ffprobe and desktop Firefox.
+"""
+import argparse
+import http.server
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+ADDON_ID = 'page-image-downloader@local.invalid'
+FOLDER = 'stream-check'
+
+spec = importlib.util.spec_from_file_location('anydownload_bench', ROOT / 'scripts/benchmark-firefox.py')
+bench = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bench)
+
+
+def run(args, cwd):
+    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f"{' '.join(args[:3])}… failed:\n{result.stderr[-2000:]}")
+
+
+def make_fixtures(directory):
+    """Six seconds of test video in every packaging the downloader supports."""
+    source = ['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25',
+              '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100', '-t', '6']
+    encode = ['-c:v', 'libx264', '-preset', 'ultrafast', '-g', '25', '-keyint_min', '25', '-sc_threshold', '0',
+              '-pix_fmt', 'yuv420p', '-b:v', '300k', '-c:a', 'aac', '-b:a', '64k', '-ac', '2']
+    hls = ['-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod']
+    ffmpeg = ['ffmpeg', '-loglevel', 'error', '-y']
+    for name in ('ts', 'sep', 'aes', 'dash', 'slow', 'bad'):
+        (directory / name).mkdir()
+    run(ffmpeg + source + encode + hls + ['-hls_segment_filename', 'ts/seg%03d.ts', 'ts/index.m3u8'], directory)
+    run(ffmpeg + source + encode + ['-map', '0:v', '-map', '1:a'] + hls + [
+        '-hls_segment_type', 'fmp4', '-var_stream_map', 'v:0,agroup:aud a:0,agroup:aud,default:yes',
+        '-master_pl_name', 'master.m3u8', '-hls_segment_filename', 'sep/s%v_%03d.m4s',
+        '-hls_fmp4_init_filename', 'init_%v.mp4', 'sep/s%v.m3u8'], directory)
+    (directory / 'aes/key.bin').write_bytes(os.urandom(16))
+    (directory / 'aes/keyinfo').write_text(f"key.bin\n{directory / 'aes/key.bin'}\n")
+    run(ffmpeg + source + encode + hls + ['-hls_key_info_file', 'aes/keyinfo',
+                                           '-hls_segment_filename', 'aes/seg%03d.ts', 'aes/index.m3u8'], directory)
+    run(ffmpeg + source + encode + ['-map', '0:v', '-map', '1:a', '-f', 'dash', '-seg_duration', '2',
+                                    '-use_template', '1', '-use_timeline', '1', 'dash/manifest.mpd'], directory)
+    # /slow/ repeats the TS playlist; the server delays each of its segments.
+    segments = [line for line in (directory / 'ts/index.m3u8').read_text().splitlines() if line and not line.startswith('#')]
+    slow = ['#EXTM3U', '#EXT-X-TARGETDURATION:2']
+    for index in range(40):
+        slow += ['#EXTINF:2,', f'../slowseg/{segments[index % len(segments)]}?n={index}']
+    (directory / 'slow/index.m3u8').write_text('\n'.join(slow + ['#EXT-X-ENDLIST', '']))
+    (directory / 'bad/drm.m3u8').write_text(
+        '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
+        '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://key",KEYFORMAT="com.apple.streamingkeydelivery"\n'
+        '#EXTINF:2,\n../ts/seg000.ts\n#EXT-X-ENDLIST\n')
+    (directory / 'bad/live.m3u8').write_text('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n../ts/seg000.ts\n')
+
+
+PLAYER = b'''<!doctype html><meta charset="utf-8"><title>Stream fixture: caf\xc3\xa9 / "video"</title>
+<video controls width="320"><source src="/dash/manifest.mpd" type="application/dash+xml"></video>
+<a href="/aes/index.m3u8">encrypted</a> <a href="/bad/drm.m3u8">protected</a> <a href="/bad/live.m3u8">live</a>
+<script>
+  // A Media Source player shows only a blob: URL; its manifest request is
+  // visible to the extension through Resource Timing.
+  fetch("/sep/master.m3u8").then(() => fetch("/guarded/ts/index.m3u8")).then(() => { document.title += " ready"; });
+</script>'''
+
+# Plain pages a site extractor has to read: nothing here is requested by
+# script, so only the video engine (yt-dlp's generic extractor) finds them.
+WATCH = {
+    '/watch-hls.html': b'<!doctype html><meta charset="utf-8"><title>Engine fixture HLS ready</title>'
+                       b'<video controls src="/sep/master.m3u8"></video>',
+    '/watch-dash.html': b'<!doctype html><meta charset="utf-8"><title>Engine fixture DASH ready</title>'
+                        b'<video controls><source src="/dash/manifest.mpd" type="application/dash+xml"></video>',
+}
+
+TYPES = {'.m3u8': 'application/vnd.apple.mpegurl', '.mpd': 'application/dash+xml', '.ts': 'video/mp2t',
+         '.m4s': 'video/iso.segment', '.mp4': 'video/mp4', '.bin': 'application/octet-stream'}
+
+
+def make_handler(directory, log):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *_args):
+            pass
+
+        def reply(self, status, body=b'', content_type='text/plain', headers=None):
+            self.send_response(status)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = self.path.split('?', 1)[0]
+            log.append({'path': path, 'referer': self.headers.get('Referer'), 'cookie': self.headers.get('Cookie'),
+                        'range': self.headers.get('Range')})
+            if path == '/player.html':
+                return self.reply(200, PLAYER, 'text/html')
+            if path in ('/watch-hls.html', '/watch-dash.html'):
+                return self.reply(200, WATCH[path], 'text/html')
+            if path == '/login':
+                return self.reply(200, b'<title>login</title>signed in', 'text/html', {'Set-Cookie': 'session=fixture; Path=/'})
+            if path.startswith('/guarded/'):
+                # Needs both the site's cookie and a Referer from the site.
+                if 'session=fixture' not in (self.headers.get('Cookie') or '') or '127.0.0.1' not in (self.headers.get('Referer') or ''):
+                    return self.reply(403, b'forbidden')
+                path = path[len('/guarded'):]
+            if path.startswith('/slowseg/'):
+                time.sleep(0.35)
+                path = '/ts/' + path[len('/slowseg/'):]
+            file = (directory / path.lstrip('/')).resolve()
+            if directory.resolve() not in file.parents or not file.is_file():
+                return self.reply(404, b'not found')
+            data = file.read_bytes()
+            content_type = TYPES.get(file.suffix, 'application/octet-stream')
+            match = re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers.get('Range') or '')
+            if match:
+                start = int(match.group(1))
+                end = min(len(data) - 1, int(match.group(2)) if match.group(2) else len(data) - 1)
+                return self.reply(206, data[start:end + 1], content_type,
+                                  {'Content-Range': f'bytes {start}-{end}/{len(data)}'})
+            return self.reply(200, data, content_type)
+    return Handler
+
+
+def probe(file):
+    result = subprocess.run(['ffprobe', '-v', 'error', '-count_packets', '-show_entries',
+                             'format=duration:stream=codec_name,nb_read_packets', '-of', 'json', str(file)],
+                            capture_output=True, text=True, check=True)
+    parsed = json.loads(result.stdout)
+    decode = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(file), '-f', 'null', '-'], capture_output=True, text=True)
+    return {'duration': float(parsed['format']['duration']),
+            'streams': {stream['codec_name']: int(stream['nb_read_packets']) for stream in parsed['streams']},
+            'decodeErrors': decode.stderr.strip()}
+
+
+SOURCES = '''return Array.from(document.querySelectorAll("#sources-list > li"), (item, index) => ({
+  index, title: item.querySelector(".stream-title").textContent, detail: item.querySelector(".stream-detail").textContent,
+  status: item.querySelector(".stream-status").textContent, failed: item.classList.contains("failed"),
+  options: Array.from(item.querySelectorAll("select option"), option => option.textContent),
+  canDownload: !item.querySelector(".primary-button").hidden, needsAccess: !item.querySelector(".quiet-button").hidden
+}));'''
+
+
+class Check:
+    def __init__(self, driver, origin, downloads, uuid):
+        self.driver = driver
+        self.origin = origin
+        self.downloads = downloads
+        self.uuid = uuid
+        self.results = []
+
+    def ok(self, name, condition, detail=''):
+        self.results.append((name, bool(condition), detail))
+        print(('  ok   ' if condition else '  FAIL ') + name + (f' — {detail}' if detail and not condition else ''), flush=True)
+
+    def handles(self):
+        return self.driver.command('WebDriver:GetWindowHandles')
+
+    def switch(self, handle):
+        self.driver.command('WebDriver:SwitchToWindow', {'handle': handle})
+
+    def open_source_tab(self, window_id=None, page='/player.html'):
+        script = '''
+          const properties = {url: arguments[0] + arguments[2], active: false};
+          if (arguments[1] !== null) properties.windowId = arguments[1];
+          const tab = await browser.tabs.create(properties);
+          for (let tries = 0; tries < 200; tries++) {
+            const current = await browser.tabs.get(tab.id);
+            // Without a host permission Firefox hides the tab's title.
+            const ready = current.title === undefined ? tries > 30 : /ready$/.test(current.title);
+            if (current.status === "complete" && ready) return {id: current.id, windowId: current.windowId, title: current.title || ""};
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          throw new Error("The fixture page did not finish loading");'''
+        return self.driver.async_execute(script, self.origin, window_id, page)
+
+    def open_stream_page(self, tab, incognito, page='/player.html'):
+        before = set(self.handles())
+        opened = self.driver.async_execute('''
+          return await AnyDownloadStreamLauncher.openStreamPage({
+            tabId: arguments[0], windowId: arguments[1], incognito: arguments[2],
+            pageUrl: arguments[3] + arguments[6], pageTitle: arguments[4], folder: arguments[5]});''',
+            tab['id'], tab['windowId'], incognito, self.origin, tab['title'], FOLDER, page)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            new = [handle for handle in self.handles() if handle not in before]
+            if new:
+                self.switch(new[0])
+                self.driver.wait('return document.readyState === "complete" && location.pathname.endsWith("/stream/stream.html");')
+                return opened, new[0]
+            time.sleep(.1)
+        raise RuntimeError('The Streaming video page did not open')
+
+    def wait_sources(self, count):
+        deadline = time.monotonic() + 30
+        sources = []
+        while time.monotonic() < deadline:
+            sources = self.driver.execute(SOURCES)
+            if len(sources) >= count and all(source['canDownload'] or source['failed'] or source['needsAccess'] for source in sources):
+                return sources
+            time.sleep(.1)
+        raise RuntimeError(f'Sources did not settle: {sources}')
+
+    def download(self, index, option=None, timeout=90):
+        self.driver.execute('''
+          const item = document.querySelectorAll("#sources-list > li")[arguments[0]];
+          if (arguments[1] !== null) item.querySelector("select").value = String(arguments[1]);
+          item.querySelector(".primary-button").click();''', index, option)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.driver.execute('''return {heading: document.getElementById("status-heading").textContent,
+              description: document.getElementById("progress-description").textContent,
+              busy: !document.getElementById("cancel-button").hidden,
+              parts: document.getElementById("parts-done").textContent + "/" + document.getElementById("parts-total").textContent,
+              results: Array.from(document.querySelectorAll("#downloads-list > li"), item => ({text: item.textContent, complete: item.classList.contains("complete")}))};''')
+            if not state['busy'] and state['heading'] not in ('Preparing…', 'Downloading…', 'Saving…'):
+                return state
+            time.sleep(.1)
+        raise RuntimeError('The download did not finish')
+
+    def scratch_files(self):
+        return self.driver.async_execute('''
+          try { const directory = await navigator.storage.getDirectory(); const names = [];
+            for await (const name of directory.keys()) names.push(name); return names; }
+          catch (error) { return "unavailable: " + error.name; }''')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--firefox', default='/Applications/Firefox.app/Contents/MacOS/firefox')
+    parser.add_argument('--visible', action='store_true', help='show the browser instead of running headless')
+    parser.add_argument('--keep', action='store_true', help='keep the working directory')
+    args = parser.parse_args()
+    for tool in ('ffmpeg', 'ffprobe'):
+        if not shutil.which(tool):
+            sys.exit(f'{tool} is required')
+    if not args.visible:
+        popen = subprocess.Popen
+
+        def headless(arguments, *rest, **keywords):
+            if arguments and str(arguments[0]) == args.firefox:
+                arguments = list(arguments) + ['--headless']
+            return popen(arguments, *rest, **keywords)
+        bench.subprocess.Popen = headless
+
+    work = Path(tempfile.mkdtemp(prefix='anydownload-stream-check-'))
+    fixtures = work / 'fixtures'
+    fixtures.mkdir()
+    print('Generating streams with ffmpeg…', flush=True)
+    make_fixtures(fixtures)
+    log = []
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), make_handler(fixtures, log))
+    # Cancelled downloads reset their connections; that is expected here.
+    server.handle_error = lambda *_args: None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f'http://127.0.0.1:{server.server_address[1]}'
+    extension = work / 'extension'
+    # Leave out what `web-ext build` leaves out, so this tests the files a
+    # release actually contains.
+    shutil.copytree(ROOT / 'extension', extension, ignore=shutil.ignore_patterns('*.zip', '*.xpi', '.*', 'node_modules'))
+    driver = bench.Firefox(args.firefox, work / 'firefox', 2879)
+    failed = True
+    try:
+        version = driver.capabilities.get('browserVersion')
+        print(f"Firefox {version} on {driver.capabilities.get('platformName')}", flush=True)
+        driver.context('chrome')
+        # The checks read interface text, so pin the browser to English
+        # whatever language this Firefox was installed in.
+        driver.execute('Services.prefs.setCharPref("intl.locale.requested", "en-US");')
+        driver.command('Addon:Install', {'path': str(extension), 'temporary': True, 'allowPrivateBrowsing': True})
+        uuid = driver.execute('return JSON.parse(Services.prefs.getStringPref("extensions.webextensions.uuids"))[arguments[0]];', ADDON_ID)
+        grant = '''
+          const {ExtensionPermissions} = ChromeUtils.importESModule('resource://gre/modules/ExtensionPermissions.sys.mjs');
+          const extension = WebExtensionPolicy.getByID(arguments[0]).extension;
+          await ExtensionPermissions.add(arguments[0], {permissions: [], origins: ['http://127.0.0.1/*']}, extension);
+          return true;'''
+        downloads = work / 'firefox' / 'downloads'
+        check = Check(driver, origin, downloads, uuid)
+        blank = f'moz-extension://{uuid}/stream/stream.html'
+        driver.navigate(blank)
+        main_handle = driver.command('WebDriver:GetWindowHandle')
+        driver.wait('return typeof AnyDownloadStreamLauncher === "object";')
+        check.ok('A page without a job explains itself', driver.execute('return !document.getElementById("fatal-panel").hidden;'))
+
+        print('Without host permission', flush=True)
+        tab = check.open_source_tab()
+        _opened, handle = check.open_stream_page(tab, False)
+        # Nothing could be inspected without activeTab or a host permission:
+        # a pasted address must lead to the permission request, not a fetch.
+        driver.execute('document.getElementById("manual-input").value = arguments[0] + "/ts/index.m3u8"; document.getElementById("manual-button").click();', origin)
+        sources = check.wait_sources(1)
+        check.ok('A stream on a site without permission asks for access', sources[0]['needsAccess'] and '127.0.0.1' in sources[0]['status'], str(sources))
+        before = len([entry for entry in log if entry['path'].endswith('.m3u8') and entry['referer'] is None])
+        check.ok('No stream request was sent before access was granted',
+                 not any(entry['path'] == '/ts/index.m3u8' for entry in log), str(before))
+        driver.command('WebDriver:CloseWindow')
+        check.switch(main_handle)
+
+        driver.context('chrome')
+        driver.async_execute(grant, ADDON_ID)
+        driver.context('content')
+        driver.async_execute('const tab = await browser.tabs.create({url: arguments[0] + "/login", active: false}); await new Promise(resolve => setTimeout(resolve, 800)); await browser.tabs.remove(tab.id); return true;', origin)
+
+        print('Normal window', flush=True)
+        tab = check.open_source_tab()
+        opened, handle = check.open_stream_page(tab, False)
+        check.ok('The launcher reports the streams it found', opened['candidates'] == 6, str(opened))
+        sources = check.wait_sources(6)
+        by_path = {re.sub(r'^https?://[^/]+', '', source['detail']): source for source in sources}
+        check.ok('Markup and Resource Timing manifests are both detected',
+                 set(by_path) == {'/dash/manifest.mpd', '/aes/index.m3u8', '/bad/drm.m3u8', '/bad/live.m3u8', '/sep/master.m3u8', '/guarded/ts/index.m3u8'}, str(sorted(by_path)))
+        check.ok('A DRM stream is refused with a clear message', by_path['/bad/drm.m3u8']['failed'] and 'DRM' in by_path['/bad/drm.m3u8']['status'], by_path['/bad/drm.m3u8']['status'])
+        check.ok('A live stream is refused with a clear message', by_path['/bad/live.m3u8']['failed'] and 'Live' in by_path['/bad/live.m3u8']['status'], by_path['/bad/live.m3u8']['status'])
+        check.ok('Readable streams offer a download', all(by_path[path]['canDownload'] for path in ('/dash/manifest.mpd', '/aes/index.m3u8', '/sep/master.m3u8', '/guarded/ts/index.m3u8')), str(sources))
+
+        expected = {}
+        for path, label in (('/sep/master.m3u8', 'HLS fMP4 with separate audio'), ('/aes/index.m3u8', 'HLS TS with AES-128'),
+                            ('/dash/manifest.mpd', 'DASH SegmentTemplate'), ('/guarded/ts/index.m3u8', 'HLS behind cookie and Referer')):
+            known = set(downloads.rglob('*.mp4')) if downloads.exists() else set()
+            state = check.download(by_path[path]['index'])
+            saved = [file for file in downloads.rglob('*.mp4') if file not in known]
+            good = state['heading'] == 'Saved' and len(saved) == 1
+            check.ok(f'{label}: saved', good, json.dumps(state)[:600])
+            if good:
+                details = probe(saved[0])
+                expected[path] = saved[0]
+                check.ok(f'{label}: complete and decodable',
+                         details['streams'].get('h264') == 150 and details['streams'].get('aac', 0) > 200 and not details['decodeErrors'] and abs(details['duration'] - 6) < 0.3,
+                         json.dumps(details))
+        check.ok('Files go to the chosen folder with a safe name',
+                 all(file.parent.name == FOLDER and re.fullmatch(r'[^/\\:*?"<>|]+\.mp4', file.name) for file in expected.values()),
+                 str([str(file) for file in expected.values()]))
+        guarded = [entry for entry in log if entry['path'].startswith('/guarded/') and entry['path'].endswith('.ts')]
+        check.ok('Segments carry the site cookie and a Referer', guarded and all('session=fixture' in (entry['cookie'] or '') and entry['referer'] for entry in guarded), str(guarded[:2]))
+        check.ok('No scratch file is left after finished downloads', check.scratch_files() == [], str(check.scratch_files()))
+
+        print('Cancellation and cleanup', flush=True)
+        driver.execute('document.getElementById("manual-input").value = arguments[0] + "/slow/index.m3u8"; document.getElementById("manual-button").click();', origin)
+        sources = check.wait_sources(7)
+        slow_index = next(source['index'] for source in sources if source['detail'].endswith('/slow/index.m3u8'))
+        known = set(downloads.rglob('*'))
+        driver.execute('document.querySelectorAll("#sources-list > li")[arguments[0]].querySelector(".primary-button").click();', slow_index)
+        driver.wait('return Number(document.getElementById("parts-done").textContent) >= 3;', timeout=60)
+        during = check.scratch_files()
+        check.ok('A running download owns one scratch file', isinstance(during, list) and len(during) == 1 and during[0].endswith('.part'), str(during))
+        check.ok('Other downloads wait while one is running', driver.execute('return Array.from(document.querySelectorAll("#sources-list .primary-button")).every(button => button.disabled);'))
+        driver.execute('document.getElementById("cancel-button").click();')
+        driver.wait('return document.getElementById("cancel-button").hidden;', timeout=30)
+        check.ok('Cancelling reports a stopped download', driver.execute('return document.getElementById("status-heading").textContent;') == 'Stopped')
+        check.ok('Cancelling removes the scratch file', check.scratch_files() == [], str(check.scratch_files()))
+        check.ok('Cancelling saves no partial file', set(downloads.rglob('*')) == known)
+
+        # A scratch file left by a crashed page is removed when the page opens.
+        driver.async_execute('const directory = await navigator.storage.getDirectory(); const handle = await directory.getFileHandle("stream-orphan-1.part", {create: true}); const writable = await handle.createWritable(); await writable.write(new Uint8Array(1024)); await writable.close(); return true;')
+        driver.navigate(blank)
+        driver.wait('return typeof AnyDownloadStreamCleanup === "object";')
+        driver.async_execute('await AnyDownloadStreamCleanup.removeOrphanedScratchFiles(); return true;')
+        check.ok('Orphaned scratch files are removed', check.scratch_files() == [], str(check.scratch_files()))
+        main_handle = driver.command('WebDriver:GetWindowHandle')
+
+        if (extension / 'engine/runtime/manifest.json').exists():
+            print('Video engine (yt-dlp in Pyodide)', flush=True)
+            driver.context('chrome')
+            driver.async_execute(grant.replace("'http://127.0.0.1/*'", "'<all_urls>'"), ADDON_ID)
+            driver.context('content')
+            for page_path, label in (('/watch-dash.html', 'DASH'), ('/watch-hls.html', 'HLS')):
+                tab = check.open_source_tab(page=page_path)
+                _opened, handle = check.open_stream_page(tab, False, page=page_path)
+                driver.wait('return !document.getElementById("engine-panel").hidden && !document.getElementById("engine-button").disabled;', timeout=30)
+                before_sources = len(driver.execute(SOURCES))
+                if label == 'DASH':
+                    check.ok('The engine is off until it is turned on', driver.execute('return document.getElementById("engine-button").textContent;') == 'Turn on the video engine')
+                    check.ok('No engine worker starts before that', driver.execute('return performance.getEntriesByType("resource").filter(entry => /engine\\/runtime/.test(entry.name)).length;') <= 1)
+                started = time.monotonic()
+                element = driver.command('WebDriver:FindElement', {'using': 'css selector', 'value': '#engine-button'})
+                driver.command('WebDriver:ElementClick', {'id': list(element.values())[0]})
+                driver.wait('return /found|could not|cannot|stopped|not /i.test(document.getElementById("engine-status").textContent) && !document.getElementById("engine-button").disabled;', timeout=150)
+                status = driver.execute('return document.getElementById("engine-status").textContent;')
+                elapsed = time.monotonic() - started
+                check.ok(f'Engine {label}: yt-dlp finds the video ({elapsed:.1f} s)', 'found 1 video' in status, status)
+                sources = driver.execute(SOURCES)
+                engine_sources = sources[before_sources:]
+                check.ok(f'Engine {label}: the result is offered as a download', len(engine_sources) == 1 and engine_sources[0]['canDownload'], str(engine_sources))
+                if engine_sources:
+                    known = set(downloads.rglob('*.mp4'))
+                    state = check.download(engine_sources[0]['index'])
+                    saved = [file for file in downloads.rglob('*.mp4') if file not in known]
+                    good = state['heading'] == 'Saved' and len(saved) == 1
+                    check.ok(f'Engine {label}: saved', good, json.dumps(state)[:600])
+                    if good:
+                        details = probe(saved[0])
+                        check.ok(f'Engine {label}: complete with video and audio',
+                                 details['streams'].get('h264') == 150 and details['streams'].get('aac', 0) > 200 and not details['decodeErrors'], json.dumps(details))
+                        check.ok(f'Engine {label}: the file is named after the video title', 'Engine fixture' in saved[0].name, saved[0].name)
+                rules = driver.async_execute('return (await browser.declarativeNetRequest.getSessionRules()).length;')
+                check.ok(f'Engine {label}: no header rule is left behind', rules == 0, str(rules))
+                driver.command('WebDriver:CloseWindow')
+                check.switch(main_handle)
+            check.ok('The engine setting is remembered', driver.async_execute('return (await browser.storage.local.get("videoEngineEnabled")).videoEngineEnabled === true;'))
+        else:
+            print('Video engine: not installed (run node scripts/fetch-video-engine.cjs); skipped', flush=True)
+
+        print('Private window', flush=True)
+        private = driver.async_execute('const created = await browser.windows.create({incognito: true, url: arguments[0] + "/login"}); await new Promise(resolve => setTimeout(resolve, 1000)); return {windowId: created.id};', origin)
+        tab = check.open_source_tab(private['windowId'])
+        _opened, handle = check.open_stream_page(tab, True)
+        check.ok('The page runs inside the private window', driver.execute('return browser.extension.inIncognitoContext;'))
+        sources = check.wait_sources(6)
+        by_path = {re.sub(r'^https?://[^/]+', '', source['detail']): source for source in sources}
+        known = set(downloads.rglob('*.mp4'))
+        log_mark = len(log)
+        state = check.download(by_path['/guarded/ts/index.m3u8']['index'])
+        saved = [file for file in downloads.rglob('*.mp4') if file not in known]
+        good = state['heading'] == 'Saved' and len(saved) == 1
+        check.ok('Private window: saved without scratch storage', good, json.dumps(state)[:600])
+        if good:
+            details = probe(saved[0])
+            check.ok('Private window: complete and decodable', details['streams'].get('h264') == 150 and not details['decodeErrors'], json.dumps(details))
+        check.ok('Private window: the private session cookie is used',
+                 any('session=fixture' in (entry['cookie'] or '') for entry in log[log_mark:] if entry['path'].startswith('/guarded/')))
+        check.ok('Private window: nothing is written to scratch storage', str(check.scratch_files()).startswith('unavailable'), str(check.scratch_files()))
+        private_downloads = driver.async_execute('return (await browser.downloads.search({})).filter(item => item.incognito).length;')
+        check.ok('Private window: the download is recorded as private', private_downloads == 1, str(private_downloads))
+        check.switch(main_handle)
+        stored = driver.async_execute('const local = await browser.storage.local.get(null); return JSON.stringify(local).includes("guarded") || JSON.stringify(local).includes("stream/");')
+        check.ok('Nothing about streams is written to persistent storage', stored is False, str(stored))
+
+        failures = [name for name, passed, _detail in check.results if not passed]
+        failed = bool(failures)
+        print(f"\n{len(check.results) - len(failures)} of {len(check.results)} checks passed in Firefox {version}.", flush=True)
+        if failures:
+            print('Failed: ' + '; '.join(failures), flush=True)
+    finally:
+        driver.close()
+        server.shutdown()
+        if args.keep or failed:
+            print(f'Working directory kept: {work}', flush=True)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()
