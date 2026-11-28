@@ -25,7 +25,9 @@ const LIMITS = Object.freeze({
   caption: 280,
   tags: 10,
   screenshots: 10,
-  screenshotBytes: 4 * 1024 * 1024
+  screenshotBytes: 4 * 1024 * 1024,
+  throttleRetries: 5,
+  throttleWaitSeconds: 300
 });
 const IMAGE_TYPES = Object.freeze({ ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png" });
 
@@ -157,12 +159,14 @@ async function syncListing(options) {
   const api = String(options.api || DEFAULT_API).replace(/\/+$/, "");
   const fetchImpl = options.fetch || fetch;
   const log = options.log || (() => {});
+  const sleep = options.sleep || ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
   if (!issuer || !secret) {
     throw new Error("WEB_EXT_API_KEY and WEB_EXT_API_SECRET are required.");
   }
   const base = `${api}/addons/addon/${encodeURIComponent(listing.addon)}/`;
 
-  async function call(method, url, body) {
+  async function call(method, url, body, attempt = 0) {
+    // A token is single use, so a repeated request gets a new one.
     const headers = { Authorization: `JWT ${createToken(issuer, secret)}`, Accept: "application/json" };
     let payload;
     if (body instanceof FormData) {
@@ -173,6 +177,14 @@ async function syncListing(options) {
     }
     const response = await fetchImpl(url, { method, headers, body: payload, signal: AbortSignal.timeout(120000) });
     const text = await response.text();
+    if (response.status === 429 && attempt < LIMITS.throttleRetries) {
+      // AMO limits how often an add-on may be changed and says how long to wait.
+      const stated = Number(response.headers.get("Retry-After")) || Number((/in (\d+) seconds?/.exec(text) || [])[1]) || 60;
+      const seconds = Math.min(Math.max(stated, 1), LIMITS.throttleWaitSeconds) + 2;
+      log(`AMO asked to wait ${seconds} s before the next change.`);
+      await sleep(seconds * 1000);
+      return call(method, url, body, attempt + 1);
+    }
     if (!response.ok) {
       throw new Error(`${method} ${url} answered HTTP ${response.status}: ${text.slice(0, 1000)}`);
     }
