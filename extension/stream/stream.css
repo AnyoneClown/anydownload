@@ -29,12 +29,12 @@
 .stream-status {
   display: block;
   overflow-wrap: anywhere;
-  color: var(--muted);
+  color: var(--ink-muted);
   font-size: 0.9rem;
 }
 
 .stream-item.failed .stream-status {
-  color: var(--danger, #b3261e);
+  color: var(--danger);
 }
 
 .stream-controls {
@@ -47,7 +47,7 @@
 
 .stream-controls select {
   max-width: min(320px, 70vw);
-  min-height: 36px;
+  min-height: 44px;
   padding: 4px 8px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -57,20 +57,46 @@
 }
 
 .primary-button {
-  min-height: 36px;
-  padding: 6px 14px;
+  min-height: 44px;
+  padding: 8px 16px;
   border: 1px solid transparent;
-  border-radius: 8px;
-  color: var(--accent-ink, #fff);
-  background: var(--accent, #2f6fed);
+  border-radius: var(--radius-sm);
+  color: var(--on-brand);
+  background: var(--brand);
   font: inherit;
   font-weight: 650;
+  cursor: pointer;
+}
+
+.primary-button:hover:not(:disabled),
+.primary-button:focus-visible {
+  border-color: var(--brand-hover);
+  color: var(--on-brand);
+  background: var(--brand-hover);
 }
 
 .primary-button:disabled,
 .quiet-button:disabled {
   cursor: default;
   opacity: 0.55;
+}
+
+.catcher-panel {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.catcher-panel .field-help {
+  flex: 1 1 320px;
+  margin: 0;
 }
 
 .manual-form label {
@@ -99,7 +125,7 @@
 
 .field-help {
   margin-top: 10px;
-  color: var(--muted);
+  color: var(--ink-muted);
   font-size: 0.9rem;
 }
 

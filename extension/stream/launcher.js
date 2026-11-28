@@ -8,6 +8,10 @@
     typeof module === "object" && module.exports ? require("../shared/stream-detect.js") : null
   );
 
+  const Catcher = root.AnyDownloadStreamCatcher || (
+    typeof module === "object" && module.exports ? require("../shared/stream-catcher.js") : null
+  );
+
   const REQUEST_PREFIX = "streamJobRequest:";
 
   function createJobId(cryptoObject) {
@@ -19,14 +23,16 @@
     return `${Date.now().toString(36)}-${random[0].toString(36)}-${random[1].toString(36)}-${random[2].toString(36)}`;
   }
 
-  // Scans the source tab for stream manifests. Frames the extension may not
-  // inspect are skipped; the scan as a whole never throws.
+  // Scans the source tab for stream manifests: what the page itself exposes,
+  // plus what network detection caught for this tab when the user has turned
+  // it on. Frames the extension may not inspect are skipped; the scan as a
+  // whole never throws.
   async function scanTab(browserObject, tabId) {
-    const result = { candidates: [], pageUrl: "", pageTitle: "", inspected: false };
+    const result = { candidates: [], pageUrl: "", pageTitle: "", inspected: false, caught: 0 };
     if (!Number.isInteger(tabId)) {
       return result;
     }
-    let frames;
+    let frames = [];
     try {
       frames = await browserObject.scripting.executeScript({
         target: { tabId, allFrames: true },
@@ -36,10 +42,11 @@
       try {
         frames = await browserObject.scripting.executeScript({ target: { tabId }, func: detectStreamCandidates });
       } catch (_error) {
-        return result;
+        frames = [];
       }
     }
     const collected = [];
+    let startedAt = 0;
     for (const frame of Array.isArray(frames) ? frames : []) {
       const value = frame && frame.result;
       if (!value || typeof value !== "object") {
@@ -50,11 +57,19 @@
         result.pageUrl = String(value.pageUrl || "");
         result.pageTitle = String(value.pageTitle || "");
       }
+      if (value.topFrame) {
+        startedAt = Number(value.startedAt) || 0;
+      }
       if (Array.isArray(value.candidates)) {
         collected.push(...value.candidates.slice(0, Streams.LIMITS.MAX_CANDIDATES));
       }
     }
-    result.candidates = Streams.normalizeCandidates(collected);
+    let caught = [];
+    if (Catcher) {
+      caught = await Catcher.caughtForTab(browserObject, tabId, { since: startedAt }).catch(() => []);
+    }
+    result.caught = caught.length;
+    result.candidates = Streams.normalizeCandidates([...collected, ...caught]);
     return result;
   }
 

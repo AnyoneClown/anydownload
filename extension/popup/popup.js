@@ -967,6 +967,7 @@
     smartFilters: Filters.normalizeFilters(DEFAULT_MANAGER_FILTERS),
     sourceWindowId: null,
     sourceTabId: launchSourceTabId,
+    streams: [],
     tracker: null,
     trackerBusy: false,
     trackerPageUrl: ""
@@ -1092,7 +1093,8 @@
 
   function cacheElements() {
     const ids = [
-      "media-workspace", "workspace-frame", "media-button", "skip-to-content",
+      "media-workspace", "workspace-frame", "media-button", "skip-to-content", "settings-button",
+      "stream-strip", "stream-strip-label", "stream-strip-button",
       "collection-actions-button", "collection-actions-panel",
       "download-options-button", "download-options-panel", "archive-selection-help",
       "media-actions-panel", "media-actions-heading",
@@ -1933,9 +1935,10 @@
     tracking: ["tracking-dashboard-button", t("Trackers")],
     sync: ["sync-button", t("Account")],
     integrations: ["integrations-button", t("Integrations")],
-    upload: ["integrations-button", t("Uploads")]
+    upload: ["integrations-button", t("Uploads")],
+    settings: ["settings-button", t("Settings")]
   };
-  const navigationWorkspaces = ["media", "history", "tracking", "sync", "integrations"];
+  const navigationWorkspaces = ["media", "history", "tracking", "sync", "integrations", "settings"];
   const UPLOAD_ROUTE_ID = /^[a-z0-9_-]{1,128}$/i;
 
   function showWorkspace(view, route = "", creatingTracker = false) {
@@ -2559,6 +2562,78 @@
     } catch (error) {
       setNotice(t("The media items are restored for now, but Firefox could not clear the stored rules: {error}", { error: errorText(error) }), "error");
     }
+  }
+
+  // A video that is played as a stream has no file the collection could list.
+  // When the page (or network detection) reveals such a stream, a strip above
+  // the collection says so and leads to the Streaming video page.
+  const STREAM_SCAN_INTERVAL_MS = 5000;
+  const STREAM_SKIPPED_WARNING = /^\d+ streaming video manifests? (?:was|were) skipped\b/;
+  let streamScanAt = 0;
+  let streamScanGeneration = 0;
+  let streamScanPageUrl = "";
+
+  function renderStreamStrip() {
+    const strip = elements["stream-strip"];
+    if (!strip) {
+      return;
+    }
+    const count = state.streams.length;
+    strip.hidden = !count || state.smartFilters.mediaType === "image" || state.showSelected || state.showIgnored;
+    if (!count) {
+      return;
+    }
+    const hosts = Array.from(new Set(state.streams.map((stream) => hostFromUrl(stream.url)).filter(Boolean)));
+    const label = tn(count, "{count} video stream found on this page", "{count} video streams found on this page",
+      { count: count.toLocaleString() });
+    const text = hosts.length ? `${label} · ${hosts.slice(0, 2).join(", ")}${hosts.length > 2 ? "…" : ""}` : label;
+    if (elements["stream-strip-label"].textContent !== text) {
+      elements["stream-strip-label"].textContent = text;
+    }
+  }
+
+  function clearStreamStrip() {
+    streamScanGeneration += 1;
+    streamScanAt = 0;
+    streamScanPageUrl = "";
+    if (state.streams.length) {
+      state.streams = [];
+    }
+    renderStreamStrip();
+  }
+
+  // Looks for streams on the source tab, at most once every few seconds. The
+  // pages that have their own collector are left to it and to the video engine.
+  async function refreshStreamStrip() {
+    const launcher = globalThis.AnyDownloadStreamLauncher;
+    const tabId = state.sourceTabId;
+    if (!launcher || !Number.isInteger(tabId) || !/^https?:/i.test(state.pageUrl) || siteCollectorName(state.pageUrl)) {
+      if (state.streams.length) clearStreamStrip();
+      return;
+    }
+    const pageChanged = streamScanPageUrl !== state.pageUrl;
+    const now = Date.now();
+    if (!pageChanged && now - streamScanAt < STREAM_SCAN_INTERVAL_MS) {
+      return;
+    }
+    if (pageChanged && state.streams.length) {
+      state.streams = [];
+      renderStreamStrip();
+    }
+    streamScanAt = now;
+    streamScanPageUrl = state.pageUrl;
+    const generation = ++streamScanGeneration;
+    let scan;
+    try {
+      scan = await launcher.scanTab(browser, tabId);
+    } catch (_error) {
+      return;
+    }
+    if (generation !== streamScanGeneration || tabId !== state.sourceTabId) {
+      return;
+    }
+    state.streams = scan.candidates;
+    renderStreamStrip();
   }
 
   // Streaming video (HLS/DASH) is handled on its own page: it looks for the
@@ -4202,6 +4277,7 @@
     updateMediaTypeTabs();
     updateInstagramCollectionTabs();
     renderActiveFilterChips();
+    renderStreamStrip();
     updateMediaActions();
     for (const records of renderedNameNodes.values()) {
       for (const record of records) {
@@ -6333,7 +6409,11 @@
       const instagramSummary = instagramResultSummary(instagramRun);
       // Collector warnings arrive in English and are joined into one notice,
       // so each one is translated on its own first.
-      const warnings = merged.warnings.map((warning) => localize(warning));
+      // A stream the collector left out is offered by the strip above the
+      // collection, so saying that it was skipped would only contradict it.
+      const warnings = merged.warnings
+        .filter((warning) => !(globalThis.AnyDownloadStreamLauncher && STREAM_SKIPPED_WARNING.test(warning)))
+        .map((warning) => localize(warning));
       const foundCount = { count: merged.images.length.toLocaleString() };
       if (instagramRun.failure) {
         setNotice(
@@ -6436,6 +6516,7 @@
       state.busy = false;
       renderImages();
       if (succeeded) {
+        refreshStreamStrip();
         await saveCurrentGallery();
       }
       if (succeeded && state.trackerPageUrl !== state.pageUrl) {
@@ -7060,6 +7141,8 @@
           : Math.min(LIVE_FORCE_SCAN_MAX_MS, liveForceScanMs * 2);
       }
       liveFingerprint = fingerprint.fingerprint;
+      // A player requests its stream when the video starts, not when the page loads.
+      refreshStreamStrip();
       scheduleLiveCapturePoll(generation);
     } catch (error) {
       if (!state.liveCapture || generation !== liveCaptureGeneration) {
@@ -7158,6 +7241,7 @@
     }
     state.sourceTabId = Number.isInteger(tabId) ? tabId : null;
     state.sourceWindowId = tab && Number.isInteger(tab.windowId) ? tab.windowId : null;
+    clearStreamStrip();
     if (tab) {
       setIncognitoContext(tab.incognito);
     }
@@ -7659,6 +7743,8 @@
       hidePanel("collection-actions-panel");
       return openStreamingVideo().catch((error) => setNotice(error.message || String(error), "error"));
     });
+    elements["stream-strip-button"].addEventListener("click", () =>
+      openStreamingVideo().catch((error) => setNotice(error.message || String(error), "error")));
     elements["clear-gallery-button"].addEventListener("click", () => {
       hidePanel("collection-actions-panel");
       return clearSiteGallery();
@@ -7777,6 +7863,22 @@
         !event.target.closest("button")) {
         event.preventDefault();
       }
+    });
+    // "/" moves to the filter box, as on most pages with a search field.
+    document.addEventListener("keydown", (event) => {
+      if (event.defaultPrevented || event.key !== "/" || event.altKey || event.ctrlKey || event.metaKey ||
+        state.workspace !== "media") {
+        return;
+      }
+      const target = event.target && typeof event.target.closest === "function" ? event.target : null;
+      const input = elements["filter-input"];
+      if ((target && target.closest("input:not([type='checkbox']), textarea, select, [contenteditable]")) ||
+        document.querySelector("dialog[open], :popover-open") || !input.getClientRects().length) {
+        return;
+      }
+      event.preventDefault();
+      input.focus();
+      input.select();
     });
     document.addEventListener("keydown", (event) => {
       if (event.defaultPrevented || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey) ||

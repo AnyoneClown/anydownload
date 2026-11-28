@@ -5,6 +5,8 @@ const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 const I18n = require("../extension/shared/i18n.js");
+const Streams = require("../extension/shared/streams.js");
+const StreamJobs = require("../extension/shared/stream-jobs.js");
 
 const historySource = fs.readFileSync(
   path.resolve(__dirname, "../extension/history/history.js"),
@@ -169,7 +171,7 @@ function descendants(element) {
   return found;
 }
 
-async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads, settings, notifications, i18n }) {
+async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads, settings, notifications, i18n, streams }) {
   const document = new FakeDocument();
   const messages = [];
   const storedSettings = {
@@ -198,6 +200,18 @@ async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads, 
           }
           return { ok: true, settings: { ...storedSettings } };
         }
+        if (streams && message.type === StreamJobs.MESSAGE) {
+          if (message.action === "list") {
+            return { ok: true, jobs: streams.jobs.filter((job) => job.incognito === message.incognito) };
+          }
+          if (message.action === "clear") {
+            streams.jobs = streams.jobs.filter((job) => StreamJobs.isActive(job));
+          }
+          return { ok: true };
+        }
+        if (streams && message.type === StreamJobs.CANCEL_MESSAGE) {
+          return streams.cancelAnswer;
+        }
         return { ok: true, snapshot };
       }
     },
@@ -207,6 +221,12 @@ async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads, 
   const context = {
     addEventListener() {},
     AnyDownloadI18n: i18n || I18n,
+    // Streaming downloads are an optional part of the page.
+    ...(streams ? {
+      AnyDownloadStreams: Streams,
+      AnyDownloadStreamJobs: StreamJobs,
+      navigator: { locks: { query: async () => ({ held: streams.held.map((name) => ({ name })) }) } }
+    } : {}),
     browser,
     clearTimeout() {},
     document,
@@ -940,7 +960,166 @@ async function exerciseUkrainianText() {
   assert.equal(empty.document.getElementById("history-empty-title").textContent, "Завантажень ще немає");
 }
 
+async function exerciseCollapsedFinishedBatches() {
+  const task = (index, status) => ({
+    id: `file-${index}`, filename: `set/photo-${index}.jpg`, status, bytesReceived: 1000, totalBytes: 1000, downloadId: index
+  });
+  const finished = {
+    id: "done", label: "Finished set", folder: "set", source: "https://gallery.example/set", status: "complete", createdAt: 1000, finishedAt: 2000,
+    counts: { total: 5, complete: 5, failed: 0, cancelled: 0, pending: 0, active: 0, queued: 0, paused: 0 },
+    tasks: [1, 2, 3, 4, 5].map((index) => task(index, "complete"))
+  };
+  const small = {
+    id: "small", label: "Small set", folder: "small", status: "complete", createdAt: 900, finishedAt: 950,
+    counts: { total: 3, complete: 3, failed: 0, cancelled: 0, pending: 0, active: 0, queued: 0, paused: 0 },
+    tasks: [6, 7, 8].map((index) => task(index, "complete"))
+  };
+  const partial = {
+    id: "partial", label: "Partial set", folder: "partial", status: "partial", createdAt: 800, finishedAt: 850,
+    counts: { total: 5, complete: 4, failed: 1, cancelled: 0, pending: 0, active: 0, queued: 0, paused: 0 },
+    tasks: [9, 10, 11, 12].map((index) => task(index, "complete")).concat(task(13, "failed"))
+  };
+  const page = await loadHistoryPage({
+    snapshot: emptySnapshot({ jobs: [finished, small, partial] }),
+    downloads: { show: async () => undefined }
+  });
+  const list = page.document.getElementById("job-list");
+  const rowsOf = (card) => descendants(card).filter((element) => element.className === "task-row").length;
+  const moreOf = (card) => descendants(card).find((element) => element.className === "show-more-button");
+  assert.deepEqual(list.children.map(rowsOf), [0, 3, 5],
+    "Only a large batch whose files all arrived is folded into its summary");
+  assert.equal(moreOf(list.children[0]).textContent, "Show 5 files");
+  assert.equal(moreOf(list.children[0])["aria-expanded"], "false");
+  assert.equal(moreOf(list.children[1]), undefined);
+  await moreOf(list.children[0]).dispatch("click");
+  assert.equal(rowsOf(list.children[0]), 5);
+  assert.equal(moreOf(list.children[0]).textContent, "Hide files");
+  await moreOf(list.children[0]).dispatch("click");
+  assert.equal(rowsOf(list.children[0]), 0);
+
+  // A search or a status filter shows what it found instead of the summary.
+  const search = page.document.getElementById("search-input");
+  search.value = "photo-2";
+  await search.dispatch("input");
+  assert.deepEqual(descendants(list).filter((element) => element.className === "task-title").map((element) => element.textContent), ["photo-2.jpg"]);
+}
+
+async function exerciseStreamingDownloads() {
+  const now = Date.now();
+  const base = {
+    incognito: false, title: "A lecture", filename: "", quality: "1080p · 6.1 Mbit/s",
+    source: "https://video.example/watch/42", folder: "Website media/video.example", error: "",
+    bytes: 0, partsDone: 0, partsTotal: 0, seconds: 0, durationSeconds: 0, finishedAt: 0, tabId: null, downloadId: null
+  };
+  const running = StreamJobs.normalizeJob({
+    ...base, id: "running-job-0001", state: "downloading", bytes: 28416409, partsDone: 9, partsTotal: 24,
+    seconds: 36, durationSeconds: 96, createdAt: now - 5000, updatedAt: now, tabId: 77
+  });
+  const saved = StreamJobs.normalizeJob({
+    ...base, id: "saved-job-0001", state: "complete", filename: "A lecture 720p.mp4", bytes: 5242880,
+    durationSeconds: 96, createdAt: 1500, updatedAt: 1800, finishedAt: 1800, downloadId: 31
+  });
+  const lost = StreamJobs.normalizeJob({
+    ...base, id: "lost-job-0001", state: "downloading", partsDone: 2, partsTotal: 24, createdAt: 1200, updatedAt: 1300, tabId: 78
+  });
+  const privateJob = StreamJobs.normalizeJob({ ...base, id: "private-job-0001", incognito: true, state: "complete", createdAt: 1, updatedAt: 2 });
+  const streams = { jobs: [running, saved, lost, privateJob], held: [StreamJobs.lockName(running.id)], cancelAnswer: { ok: true } };
+  const batch = {
+    id: "older", label: "Older batch", folder: "old", status: "complete", createdAt: 1000, finishedAt: 1100,
+    counts: { total: 1, complete: 1, failed: 0, cancelled: 0, pending: 0, active: 0, queued: 0, paused: 0 },
+    tasks: [{ id: "one", filename: "old/one.jpg", status: "complete", bytesReceived: 10, totalBytes: 10 }]
+  };
+  const newer = { ...batch, id: "newer", label: "Newer batch", createdAt: 3000, finishedAt: 3100, tasks: [{ ...batch.tasks[0], id: "two" }] };
+  const shown = [];
+  const updated = [];
+  const page = await loadHistoryPage({
+    snapshot: emptySnapshot({ jobs: [newer, batch] }),
+    streams,
+    downloads: { show: async (id) => shown.push(id) },
+    tabs: {
+      async getCurrent() { return { incognito: false }; },
+      async update(id, properties) { updated.push([id, properties]); return { windowId: 4 }; }
+    },
+    windows: { async update(id, properties) { updated.push(["window", id, properties]); } }
+  });
+  const list = page.document.getElementById("job-list");
+  const titles = () => list.children.map((card) => descendants(card).find((element) => element.className === "job-title").textContent);
+  assert.deepEqual(titles(), ["A lecture", "Newer batch", "A lecture 720p.mp4", "A lecture", "Older batch"],
+    "A running video leads; finished ones sit among the batches by time; a private job is not shown");
+  const text = (card, className) => descendants(card).filter((element) => element.className === className).map((element) => element.textContent);
+  const [runningCard, , savedCard, lostCard] = list.children;
+  assert.deepEqual(text(runningCard, "job-kind"), ["Streaming video"]);
+  assert.deepEqual(text(runningCard, "status-pill in_progress"), ["Downloading"]);
+  assert.deepEqual(text(runningCard, "job-count"), ["9 / 24 parts"]);
+  assert.deepEqual(text(runningCard, "job-duration"), ["0:36 / 1:36"]);
+  assert.deepEqual(text(runningCard, "job-size"), ["27.1 MiB received"]);
+  assert.deepEqual(text(runningCard, "history-note"), ["Keep the Streaming video tab open until the video is saved."]);
+  const progress = descendants(runningCard).find((element) => element.className === "job-progress");
+  assert.equal(progress.max, 24);
+  assert.equal(progress.value, 9);
+  const button = (card, key) => descendants(card).find((element) => String(element.dataset.focusKey || "").endsWith(`:${key}`));
+  assert.equal(button(runningCard, "open").textContent, "Open tab");
+  assert.equal(button(runningCard, "cancel").textContent, "Cancel");
+  assert.equal(button(runningCard, "show"), undefined);
+
+  assert.deepEqual(text(savedCard, "status-pill complete"), ["Complete"]);
+  assert.deepEqual(text(savedCard, "job-size"), ["5 MiB"]);
+  assert.equal(button(savedCard, "cancel"), undefined);
+  await button(savedCard, "show").dispatch("click");
+  assert.deepEqual(shown, [31]);
+
+  // Its tab is gone: shown as failed, and the background is told to close it.
+  assert.deepEqual(text(lostCard, "status-pill failed"), ["Failed"]);
+  assert.deepEqual(text(lostCard, "history-note"), [StreamJobs.CLOSED_TAB_ERROR]);
+  assert.equal(button(lostCard, "cancel"), undefined);
+  assert.deepEqual(page.messages.filter((message) => message.action === "interrupt"), [
+    { type: StreamJobs.MESSAGE, action: "interrupt", id: lost.id }
+  ]);
+
+  await button(runningCard, "open").dispatch("click");
+  // Copied out of the page's realm so deep comparison works.
+  assert.deepEqual(JSON.parse(JSON.stringify(updated)), [[77, { active: true }], ["window", 4, { focused: true }]]);
+  await button(list.children[0], "cancel").dispatch("click");
+  assert.deepEqual(page.messages.filter((message) => message.type === StreamJobs.CANCEL_MESSAGE), [
+    { type: StreamJobs.CANCEL_MESSAGE, id: running.id }
+  ]);
+  // No Streaming video tab answers: the job is closed instead.
+  streams.cancelAnswer = undefined;
+  await button(list.children[0], "cancel").dispatch("click");
+  assert.equal(page.messages.filter((message) => message.action === "interrupt" && message.id === running.id).length, 1);
+
+  // Filters and search cover videos too.
+  const filter = page.document.getElementById("status-filter");
+  filter.value = "active";
+  await filter.dispatch("change");
+  assert.deepEqual(titles(), ["A lecture"]);
+  filter.value = "all";
+  const search = page.document.getElementById("search-input");
+  search.value = "720P";
+  await search.dispatch("input");
+  assert.deepEqual(titles(), ["A lecture 720p.mp4"]);
+  search.value = "";
+  await search.dispatch("input");
+
+  // Clear history removes finished videos as well as finished batches.
+  await page.document.getElementById("clear-history-button").dispatch("click");
+  await page.document.getElementById("clear-history-confirm-button").dispatch("click");
+  assert.deepEqual(page.messages.filter((message) => message.action === "clear"), [
+    { type: StreamJobs.MESSAGE, action: "clear", incognito: false }
+  ]);
+
+  // A private window lists its own jobs only.
+  const privatePage = await loadHistoryPage({
+    snapshot: emptySnapshot(),
+    streams: { jobs: [running, privateJob], held: [], cancelAnswer: { ok: true } },
+    tabs: { async getCurrent() { return { incognito: true }; } }
+  });
+  assert.equal(privatePage.document.getElementById("job-list").children.length, 1);
+}
+
 Promise.resolve()
+  .then(exerciseCollapsedFinishedBatches)
+  .then(exerciseStreamingDownloads)
   .then(exerciseCompactEmptyAndStatistics)
   .then(exerciseUsefulBatchRowsAndIndeterminateSizes)
   .then(exerciseConditionalActionsAndFilterRecovery)

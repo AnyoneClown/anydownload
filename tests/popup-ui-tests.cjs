@@ -208,7 +208,7 @@ source = source.replace(entry, `  globalThis.ui = { cacheElements, wireEvents, a
     filteredImages, selectedDownloadableImages, resetMediaFilters, openGalleryPreview, openImagePreview,
     moveGalleryPreview, initializeTrackerEditor, initializeTrackerCreator, saveTracker, focusIgnoredToggle, persistSettings, ignoreStorageArea,
     handleSettingsStorageChanges, showWorkspace, setIncognitoContext, beginSidebarTransition, loadIgnoredKeys, state, elements,
-    selectImage, updateTrackerUi, trackerFiltersFromControls };
+    selectImage, updateTrackerUi, trackerFiltersFromControls, refreshStreamStrip, clearStreamStrip };
 ${entry}`);
 vm.runInContext(source, context);
 const ui = context.ui;
@@ -258,10 +258,10 @@ assert.equal(ui.state.selected.size, 2, "Searching must preserve existing select
 
 const workspaceButtons = {
   media: "media-button", history: "history-button", tracking: "tracking-dashboard-button",
-  integrations: "integrations-button", sync: "sync-button"
+  integrations: "integrations-button", sync: "sync-button", settings: "settings-button"
 };
 const workspaceFrame = get("workspace-frame");
-for (const view of ["history", "tracking", "integrations", "sync", "media"]) {
+for (const view of ["history", "tracking", "integrations", "sync", "settings", "media"]) {
   get(workspaceButtons[view]).click();
   assert.equal(ui.state.workspace, view, `${view} opens in the popup workspace`);
   assert.equal(get("media-workspace").hidden, view !== "media");
@@ -553,6 +553,74 @@ for (const embedded of [false, true]) {
 }
 
 (async () => {
+  // --- A stream the page plays is offered above the collection ---------------------
+  {
+    const strip = get("stream-strip");
+    const scans = [];
+    const previous = { pageUrl: ui.state.pageUrl, tabId: ui.state.sourceTabId, mediaType: ui.state.smartFilters.mediaType };
+    assert.equal(strip.hidden, true, "Nothing is offered before a stream was found");
+    await ui.refreshStreamStrip();
+    assert.equal(strip.hidden, true, "Without the launcher the strip stays out of the way");
+
+    let found = [{ url: "https://cdn.example/film/master.m3u8", kind: "hls" }];
+    context.AnyDownloadStreamLauncher = {
+      scanTab: async (_browser, tabId) => {
+        scans.push(tabId);
+        return { candidates: found };
+      },
+      openStreamPage: async (options) => {
+        scans.push(options);
+        return { candidates: found.length };
+      }
+    };
+    ui.state.sourceTabId = 7;
+    ui.state.pageUrl = "https://films.example/watch/1";
+    await ui.refreshStreamStrip();
+    assert.deepEqual(scans, [7]);
+    assert.equal(strip.hidden, false);
+    assert.equal(get("stream-strip-label").textContent, "1 video stream found on this page · cdn.example");
+
+    // Scans are spaced out: a second call right away asks nothing.
+    await ui.refreshStreamStrip();
+    assert.deepEqual(scans, [7]);
+
+    // The Images tab is about images; the strip returns with the other tabs.
+    get("media-type-image-button").listeners.click();
+    assert.equal(strip.hidden, true);
+    get("media-type-any-button").listeners.click();
+    assert.equal(strip.hidden, false);
+
+    // Another page of the same tab is scanned at once and starts empty.
+    found = [
+      { url: "https://a.example/one.m3u8", kind: "hls" }, { url: "https://b.example/two.mpd", kind: "dash" },
+      { url: "https://c.example/three.m3u8", kind: "hls" }
+    ];
+    ui.state.pageUrl = "https://films.example/watch/2";
+    await ui.refreshStreamStrip();
+    assert.deepEqual(scans, [7, 7]);
+    assert.equal(get("stream-strip-label").textContent, "3 video streams found on this page · a.example, b.example…");
+
+    await get("stream-strip-button").listeners.click();
+    assert.equal(scans.at(-1).tabId, 7, "The button opens Streaming video for the source tab");
+    assert.equal(scans.at(-1).pageUrl, "https://films.example/watch/2");
+
+    // Pages with their own collector are left to it.
+    ui.state.pageUrl = "https://www.instagram.com/someone/";
+    await ui.refreshStreamStrip();
+    assert.equal(strip.hidden, true);
+    assert.equal(scans.filter((entry) => entry === 7).length, 2);
+
+    ui.state.pageUrl = "https://films.example/watch/3";
+    await ui.refreshStreamStrip();
+    assert.equal(strip.hidden, false);
+    ui.clearStreamStrip();
+    assert.equal(strip.hidden, true, "Leaving the tab clears what was found there");
+
+    delete context.AnyDownloadStreamLauncher;
+    ui.state.pageUrl = previous.pageUrl;
+    ui.state.sourceTabId = previous.tabId;
+    get("notice-dismiss-button").listeners.click();
+  }
   ui.renderImages();
   const previewOpener = get("image-list").querySelectorAll("button")
     .find(button => button.dataset.focusKey === previewButton.dataset.focusKey);

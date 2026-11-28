@@ -91,6 +91,15 @@ WATCH = {
                         b'<video controls><source src="/dash/manifest.mpd" type="application/dash+xml"></video>',
 }
 
+# The manifest is requested by a worker, so the page's own Resource Timing
+# never lists it: only network detection can find this stream.
+WORKER_PAGE = b'''<!doctype html><meta charset="utf-8"><title>Worker fixture</title>
+<script>
+  const worker = new Worker("/worker.js");
+  worker.onmessage = () => { document.title += " ready"; };
+</script>'''
+WORKER_SCRIPT = b'fetch("/ts/index.m3u8?from=worker").then(() => postMessage("done"));'
+
 TYPES = {'.m3u8': 'application/vnd.apple.mpegurl', '.mpd': 'application/dash+xml', '.ts': 'video/mp2t',
          '.m4s': 'video/iso.segment', '.mp4': 'video/mp4', '.bin': 'application/octet-stream'}
 
@@ -120,6 +129,10 @@ def make_handler(directory, log):
                 return self.reply(200, PLAYER, 'text/html')
             if path in ('/watch-hls.html', '/watch-dash.html'):
                 return self.reply(200, WATCH[path], 'text/html')
+            if path == '/worker-player.html':
+                return self.reply(200, WORKER_PAGE, 'text/html')
+            if path == '/worker.js':
+                return self.reply(200, WORKER_SCRIPT, 'text/javascript')
             if path == '/login':
                 return self.reply(200, b'<title>login</title>signed in', 'text/html', {'Set-Cookie': 'session=fixture; Path=/'})
             if path.startswith('/guarded/'):
@@ -241,6 +254,24 @@ class Check:
             time.sleep(.1)
         raise RuntimeError('The download did not finish')
 
+    def jobs(self, incognito=False):
+        return self.driver.async_execute(
+            'return (await browser.runtime.sendMessage({type: "STREAM_JOB", action: "list", incognito: arguments[0]})).jobs;',
+            incognito)
+
+    def open_extension_tab(self, path):
+        before = set(self.handles())
+        self.driver.async_execute('await browser.tabs.create({url: browser.runtime.getURL(arguments[0]), active: true}); return true;', path)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            new = [handle for handle in self.handles() if handle not in before]
+            if new:
+                self.switch(new[0])
+                self.driver.wait(f'return document.readyState === "complete" && location.pathname.endsWith("/{path}");')
+                return new[0]
+            time.sleep(.1)
+        raise RuntimeError(f'{path} did not open')
+
     def scratch_files(self):
         return self.driver.async_execute('''
           try { const directory = await navigator.storage.getDirectory(); const names = [];
@@ -356,6 +387,13 @@ def main():
         guarded = [entry for entry in log if entry['path'].startswith('/guarded/') and entry['path'].endswith('.ts')]
         check.ok('Segments carry the site cookie and a Referer', guarded and all('session=fixture' in (entry['cookie'] or '') and entry['referer'] for entry in guarded), str(guarded[:2]))
         check.ok('No scratch file is left after finished downloads', check.scratch_files() == [], str(check.scratch_files()))
+        jobs = check.jobs()
+        check.ok('Finished videos are recorded for the Downloads page',
+                 len(jobs) == 4 and all(job['state'] == 'complete' and job['downloadId'] is not None and job['filename'].endswith('.mp4') for job in jobs),
+                 json.dumps(jobs)[:600])
+        check.ok('A record names the page, never the stream address',
+                 all(job['source'].endswith('/player.html') for job in jobs) and not re.search(r'm3u8|\.mpd|guarded', json.dumps(jobs)),
+                 json.dumps(jobs)[:600])
 
         print('Cancellation and cleanup', flush=True)
         driver.execute('document.getElementById("manual-input").value = arguments[0] + "/slow/index.m3u8"; document.getElementById("manual-button").click();', origin)
@@ -367,11 +405,49 @@ def main():
         during = check.scratch_files()
         check.ok('A running download owns one scratch file', isinstance(during, list) and len(during) == 1 and during[0].endswith('.part'), str(during))
         check.ok('Other downloads wait while one is running', driver.execute('return Array.from(document.querySelectorAll("#sources-list .primary-button")).every(button => button.disabled);'))
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            running = [job for job in check.jobs() if job['state'] == 'downloading']
+            if running and running[0]['partsDone'] >= 1:
+                break
+            time.sleep(.2)
+        check.ok('A running video is reported with its progress',
+                 len(running) == 1 and running[0]['partsTotal'] == 40 and running[0]['partsDone'] >= 1 and isinstance(running[0]['tabId'], int),
+                 json.dumps(running))
         driver.execute('document.getElementById("cancel-button").click();')
         driver.wait('return document.getElementById("cancel-button").hidden;', timeout=30)
         check.ok('Cancelling reports a stopped download', driver.execute('return document.getElementById("status-heading").textContent;') == 'Stopped')
+        cancelled = [job for job in check.jobs() if job['state'] == 'cancelled']
+        check.ok('A cancelled video is recorded as cancelled', len(cancelled) == 1 and not [job for job in check.jobs() if job['state'] == 'downloading'], json.dumps(cancelled))
         check.ok('Cancelling removes the scratch file', check.scratch_files() == [], str(check.scratch_files()))
         check.ok('Cancelling saves no partial file', set(downloads.rglob('*')) == known)
+
+        print('Downloads page', flush=True)
+        stream_handle = driver.command('WebDriver:GetWindowHandle')
+        driver.execute('document.querySelectorAll("#sources-list > li")[arguments[0]].querySelector(".primary-button").click();', slow_index)
+        driver.wait('return Number(document.getElementById("parts-done").textContent) >= 2;', timeout=60)
+        history_handle = check.open_extension_tab('history/history.html')
+        driver.wait('return document.querySelectorAll(".job-kind").length >= 6;', timeout=30)
+        cards = driver.execute('''return Array.from(document.querySelectorAll(".job-card"), card => ({
+          kind: card.querySelector(".job-kind") ? card.querySelector(".job-kind").textContent : "",
+          title: card.querySelector(".job-title").textContent, pill: card.querySelector(".status-pill").textContent,
+          buttons: Array.from(card.querySelectorAll("button"), button => button.textContent),
+          progress: Boolean(card.querySelector("progress"))}));''')
+        check.ok('Downloads lists the running video first, with its progress',
+                 cards and cards[0]['kind'] == 'Streaming video' and cards[0]['pill'] == 'Downloading' and cards[0]['progress'] and cards[0]['buttons'] == ['Open tab', 'Cancel'],
+                 json.dumps(cards[:2]))
+        check.ok('Downloads lists finished and cancelled videos',
+                 sorted(card['pill'] for card in cards[1:]) == ['Cancelled'] + ['Complete'] * 4 and all('Show' in card['buttons'] for card in cards if card['pill'] == 'Complete'),
+                 json.dumps(cards))
+        driver.execute('Array.from(document.querySelector(".job-card").querySelectorAll("button")).find(button => button.textContent === "Cancel").click();')
+        driver.wait('return document.querySelector(".job-card .status-pill").textContent === "Cancelled";', timeout=30)
+        check.ok('A video can be cancelled from the Downloads page', True)
+        driver.command('WebDriver:CloseWindow')
+        check.switch(stream_handle)
+        driver.wait('return document.getElementById("cancel-button").hidden;', timeout=30)
+        check.ok('The Streaming video page stops when Downloads cancels it',
+                 driver.execute('return document.getElementById("status-heading").textContent;') == 'Stopped' and check.scratch_files() == [],
+                 str(check.scratch_files()))
 
         # A scratch file left by a crashed page is removed when the page opens.
         driver.async_execute('const directory = await navigator.storage.getDirectory(); const handle = await directory.getFileHandle("stream-orphan-1.part", {create: true}); const writable = await handle.createWritable(); await writable.write(new Uint8Array(1024)); await writable.close(); return true;')
@@ -423,6 +499,56 @@ def main():
         else:
             print('Video engine: not installed (run node scripts/fetch-video-engine.cjs); skipped', flush=True)
 
+        print('Network detection', flush=True)
+        scan_tab = 'return await AnyDownloadStreamLauncher.scanTab(browser, arguments[0]);'
+        tab = check.open_source_tab(page='/worker-player.html')
+        scan = driver.async_execute(scan_tab, tab['id'])
+        check.ok('A manifest requested by a worker is invisible to the page scan', scan['inspected'] and scan['candidates'] == [], json.dumps(scan))
+        check.ok('Network detection is off until access is granted',
+                 driver.async_execute('return await AnyDownloadStreamCatcher.isEnabled(browser);') is False)
+        driver.context('chrome')
+        driver.async_execute(grant.replace("permissions: []", "permissions: ['webRequest']").replace("'http://127.0.0.1/*'", "'<all_urls>'"), ADDON_ID)
+        driver.context('content')
+        synced = driver.async_execute('return await browser.runtime.sendMessage({type: "STREAM_CATCHER_SYNC"});')
+        check.ok('Network detection starts once access is granted',
+                 driver.async_execute('return await AnyDownloadStreamCatcher.isEnabled(browser);') is True and synced and synced.get('listening') is True, json.dumps(synced))
+        tab = check.open_source_tab(page='/worker-player.html')
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            scan = driver.async_execute(scan_tab, tab['id'])
+            if scan['candidates']:
+                break
+            time.sleep(.2)
+        check.ok('Network detection finds the manifest a worker requested',
+                 scan['candidates'] == [{'url': origin + '/ts/index.m3u8?from=worker', 'kind': 'hls'}] and scan['caught'] == 1, json.dumps(scan))
+        _opened, handle = check.open_stream_page(tab, False, page='/worker-player.html')
+        sources = check.wait_sources(1)
+        check.ok('A stream found on the network can be read and offered', len(sources) == 1 and sources[0]['canDownload'], str(sources))
+        check.ok('The page says network detection is on',
+                 driver.execute('return !document.getElementById("catcher-panel").hidden && document.getElementById("catcher-button").hidden && /is on/.test(document.getElementById("catcher-status").textContent);'))
+        caught = driver.async_execute('return (await browser.storage.session.get("streamCatches:v1"))["streamCatches:v1"];')
+        own_tab = driver.async_execute('return (await browser.tabs.getCurrent()).id;')
+        check.ok("The Streaming video page's own requests are not recorded",
+                 caught and str(tab['id']) in caught['tabs'] and str(own_tab) not in caught['tabs'], json.dumps(caught)[:400])
+        driver.command('WebDriver:CloseWindow')
+        check.switch(main_handle)
+
+        print('Settings page', flush=True)
+        settings_handle = check.open_extension_tab('settings/settings.html')
+        driver.wait('return !document.getElementById("concurrency-select").disabled && !document.getElementById("stream-concurrency-select").disabled && !document.getElementById("catcher-button").disabled;', timeout=30)
+        shortcuts = driver.execute('return Array.from(document.querySelectorAll("#shortcut-list > div"), row => [row.querySelector("dt").textContent, row.querySelector("dd").textContent]);')
+        check.ok('Settings lists the keyboard shortcuts Firefox registered',
+                 len(shortcuts) == 4 and [row[1] for row in shortcuts[:3]] == ['Alt+Shift+D', 'Alt+Shift+S', 'Alt+Shift+M'] and shortcuts[3][1] == 'Not set', json.dumps(shortcuts))
+        driver.execute('const select = document.getElementById("concurrency-select"); select.value = "5"; select.dispatchEvent(new Event("change"));')
+        driver.wait('return document.getElementById("download-status").textContent === "Saved.";', timeout=15)
+        driver.execute('const select = document.getElementById("stream-concurrency-select"); select.value = "2"; select.dispatchEvent(new Event("change"));')
+        driver.wait('return document.getElementById("stream-status").textContent === "Saved.";', timeout=15)
+        saved_settings = driver.async_execute('const stored = await browser.storage.local.get(["downloadSettings:v1", "streamSettings:v1"]); return [stored["downloadSettings:v1"].concurrency, stored["streamSettings:v1"].concurrency];')
+        check.ok('Settings saves both download limits', saved_settings == [5, 2], str(saved_settings))
+        check.ok('Settings shows network detection as on', driver.execute('return document.getElementById("catcher-state").textContent === "On" && document.getElementById("catcher-button").textContent === "Turn off";'))
+        driver.command('WebDriver:CloseWindow')
+        check.switch(main_handle)
+
         print('Private window', flush=True)
         private = driver.async_execute('const created = await browser.windows.create({incognito: true, url: arguments[0] + "/login"}); await new Promise(resolve => setTimeout(resolve, 1000)); return {windowId: created.id};', origin)
         tab = check.open_source_tab(private['windowId'])
@@ -444,9 +570,14 @@ def main():
         check.ok('Private window: nothing is written to scratch storage', str(check.scratch_files()).startswith('unavailable'), str(check.scratch_files()))
         private_downloads = driver.async_execute('return (await browser.downloads.search({})).filter(item => item.incognito).length;')
         check.ok('Private window: the download is recorded as private', private_downloads == 1, str(private_downloads))
+        private_jobs = check.jobs(True)
+        check.ok('Private window: the video is listed for private windows only',
+                 len(private_jobs) == 1 and private_jobs[0]['state'] == 'complete' and not [job for job in check.jobs() if job['incognito']],
+                 json.dumps(private_jobs)[:400])
         check.switch(main_handle)
-        stored = driver.async_execute('const local = await browser.storage.local.get(null); return JSON.stringify(local).includes("guarded") || JSON.stringify(local).includes("stream/");')
-        check.ok('Nothing about streams is written to persistent storage', stored is False, str(stored))
+        stored = driver.async_execute('''const local = await browser.storage.local.get(null); const text = JSON.stringify(local);
+          return /guarded|m3u8|\\.mpd|stream\\//.test(text) || (local["streamHistory:v1"] || []).some(job => job.incognito);''')
+        check.ok('No stream address and no private video is written to persistent storage', stored is False, str(stored))
 
         failures = [name for name, passed, _detail in check.results if not passed]
         failed = bool(failures)

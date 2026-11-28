@@ -28,7 +28,8 @@ assert.deepEqual(
   Array.from(html.matchAll(/<script src="([^"]+)"><\/script>/g), (match) => match[1]),
   [
     "../locales/uk.js", "../shared/i18n.js", "../shared/navigation.js", "../shared/core.js", "../shared/streams.js", "../shared/hls.js", "../shared/dash.js",
-    "../shared/stream-detect.js", "../shared/stream-cleanup.js", "pipeline.js", "launcher.js",
+    "../shared/stream-detect.js", "../shared/stream-cleanup.js", "../shared/stream-catcher.js", "../shared/stream-jobs.js",
+    "pipeline.js", "launcher.js",
     "../engine/formats.js", "../engine/engine-page.js", "stream.js"
   ],
   "Streaming video scripts must load in dependency order"
@@ -262,7 +263,7 @@ function fakeFetcher(files) {
   assert.equal((await Launcher.scanTab(partial, 5)).candidates.length, 1, "A frame that cannot be inspected does not hide the page's own streams");
   assert.equal(partial.calls.executeScript.length, 2);
   const blocked = await Launcher.scanTab(fakeBrowser([], { scriptFails: true }), 5);
-  assert.deepEqual(blocked, { candidates: [], pageUrl: "", pageTitle: "", inspected: false });
+  assert.deepEqual(blocked, { candidates: [], pageUrl: "", pageTitle: "", inspected: false, caught: 0 });
   assert.equal((await Launcher.scanTab(fakeBrowser(frames), undefined)).inspected, false);
   const failing = fakeBrowser(frames, { createFails: true });
   await assert.rejects(Launcher.openStreamPage({ browser: failing, tabId: 5, incognito: false }), /No window/);

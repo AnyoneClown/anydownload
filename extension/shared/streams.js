@@ -332,8 +332,24 @@
     return result;
   }
 
+  // What the user can change about streaming downloads (Settings page).
+  const SETTINGS_KEY = "streamSettings:v1";
+  const MAX_FETCH_CONCURRENCY = 8;
+
+  function normalizeSettings(value) {
+    const stored = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    const concurrency = Number(stored.concurrency);
+    return {
+      concurrency: Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= MAX_FETCH_CONCURRENCY
+        ? concurrency
+        : LIMITS.FETCH_CONCURRENCY
+    };
+  }
+
   const api = Object.freeze({
     LIMITS,
+    MAX_FETCH_CONCURRENCY,
+    SETTINGS_KEY,
     StreamError,
     boundedText,
     byteRange,
@@ -344,6 +360,7 @@
     isHttpUrl,
     manifestKind,
     normalizeCandidates,
+    normalizeSettings,
     qualityLabel,
     resolveHttpUrl,
     sortByQuality,

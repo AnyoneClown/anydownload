@@ -2,9 +2,16 @@
   "use strict";
 
   const { t, tn, localize } = globalThis.AnyDownloadI18n;
+  // Streaming video downloads report here; without the modules the page
+  // simply shows the download queue.
+  const Streams = globalThis.AnyDownloadStreams || null;
+  const StreamJobs = Streams && globalThis.AnyDownloadStreamJobs || null;
   const POLL_ACTIVE_MS = 1000;
   const POLL_IDLE_MS = 4000;
   const INITIAL_TASK_LIMIT = 12;
+  // A finished batch with more files than this shows one summary line until
+  // it is opened; small batches keep their files and Show buttons in view.
+  const COLLAPSE_COMPLETE_ABOVE = 3;
   const DEFAULT_AUTO_RETRY_LIMIT = 2;
   const MAX_RETRY_COUNTDOWN_MS = 60000;
   const SETTING_CONTROL_IDS = Object.freeze([
@@ -16,6 +23,7 @@
   const elements = {};
   const expandedJobs = new Set();
   let snapshot = null;
+  let streamJobs = [];
   let renderedSnapshotSignature = "";
   let pollTimer = null;
   let refreshing = false;
@@ -212,10 +220,199 @@
 
   function snapshotSignature(value) {
     try {
-      return JSON.stringify(value);
+      const queue = JSON.stringify(value);
+      return streamJobs.length ? `${queue}\n${JSON.stringify(streamJobs)}` : queue;
     } catch (_error) {
       return null;
     }
+  }
+
+  function streamJobStatus(job) {
+    return StreamJobs && StreamJobs.isActive(job) ? "active" : job.state;
+  }
+
+  // Running streaming downloads and, for normal windows, the finished ones.
+  // A job whose Streaming video tab is gone is shown as failed and closed.
+  async function loadStreamJobs() {
+    if (!StreamJobs) {
+      return [];
+    }
+    try {
+      const response = await browser.runtime.sendMessage({
+        type: StreamJobs.MESSAGE,
+        action: "list",
+        incognito: privateContext
+      });
+      const jobs = response && response.ok && Array.isArray(response.jobs) ? response.jobs : [];
+      const held = jobs.some(StreamJobs.isActive) ? await StreamJobs.heldLocks(root.navigator) : null;
+      return jobs.map((job) => {
+        const live = StreamJobs.withLiveness(job, held, Date.now());
+        if (live.orphaned) {
+          Promise.resolve(browser.runtime.sendMessage({ type: StreamJobs.MESSAGE, action: "interrupt", id: job.id }))
+            .catch(() => undefined);
+        }
+        return live.job;
+      });
+    } catch (_error) {
+      return streamJobs;
+    }
+  }
+
+  async function cancelStreamJob(job) {
+    setError("");
+    try {
+      const answer = await browser.runtime.sendMessage({ type: StreamJobs.CANCEL_MESSAGE, id: job.id });
+      if (!answer || !answer.ok) {
+        // No Streaming video tab answered: the job has no owner any more.
+        await browser.runtime.sendMessage({ type: StreamJobs.MESSAGE, action: "interrupt", id: job.id });
+      }
+    } catch (error) {
+      setError(error && error.message ? error.message : String(error));
+    }
+    await refresh();
+  }
+
+  async function openStreamTab(job) {
+    setError("");
+    try {
+      const tab = await browser.tabs.update(job.tabId, { active: true });
+      if (tab && Number.isInteger(tab.windowId) && browser.windows && typeof browser.windows.update === "function") {
+        await browser.windows.update(tab.windowId, { focused: true });
+      }
+    } catch (_error) {
+      setError(t("The Streaming video tab is no longer open."));
+    }
+  }
+
+  function renderStreamJob(job) {
+    const card = document.createElement("article");
+    card.className = "job-card";
+    card.dataset.focusScope = `stream:${job.id}`;
+    card.tabIndex = -1;
+    const active = StreamJobs.isActive(job);
+    const header = document.createElement("div");
+    header.className = "job-header";
+    const copy = document.createElement("div");
+    copy.className = "job-copy";
+    const title = document.createElement("h2");
+    title.className = "job-title";
+    // A file name or the page's own title: shown as it is.
+    const name = job.filename || job.title || t("Streaming video");
+    title.textContent = name;
+    title.title = name;
+    copy.append(title);
+    const location = document.createElement("div");
+    location.className = "job-location";
+    const kind = document.createElement("span");
+    kind.className = "job-kind";
+    kind.textContent = t("Streaming video");
+    location.append(kind);
+    if (job.source) {
+      let sourceUrl = null;
+      try {
+        sourceUrl = new URL(job.source);
+      } catch (_error) { /* The record keeps only http(s) addresses. */ }
+      if (sourceUrl) {
+        const source = document.createElement("a");
+        source.className = "job-source";
+        source.textContent = `${sourceUrl.hostname}${sourceUrl.pathname === "/" ? "" : sourceUrl.pathname}`;
+        source.title = job.source;
+        source.dataset.focusKey = `stream:${job.id}:source`;
+        source.href = sourceUrl.href;
+        source.target = "_blank";
+        source.rel = "noopener noreferrer";
+        location.append(source);
+      }
+    }
+    if (job.folder) {
+      const folder = document.createElement("span");
+      folder.className = "job-folder";
+      folder.textContent = t("Downloads/{folder}", { folder: job.folder });
+      location.append(folder);
+    }
+    copy.append(location);
+    const pill = document.createElement("span");
+    pill.className = `status-pill ${active ? "in_progress" : job.state}`;
+    pill.textContent = job.state === "saving" ? t("Saving") : statusLabel(active ? "in_progress" : job.state);
+    const actions = document.createElement("div");
+    actions.className = "job-actions";
+    const action = (label, key, className, accessibleName, handler) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = className;
+      button.textContent = label;
+      button.setAttribute("aria-label", accessibleName);
+      button.dataset.focusKey = `stream:${job.id}:${key}`;
+      button.addEventListener("click", handler);
+      actions.append(button);
+    };
+    if (active && Number.isInteger(job.tabId) && browser.tabs && typeof browser.tabs.update === "function") {
+      action(t("Open tab"), "open", "quiet-button", t("Open the tab that is downloading {name}", { name }), () => openStreamTab(job));
+    }
+    if (active) {
+      action(t("Cancel"), "cancel", "danger-button", t("Cancel {name}", { name }), () => cancelStreamJob(job));
+    }
+    if (job.state === "complete" && job.downloadId != null && browser.downloads && typeof browser.downloads.show === "function") {
+      action(t("Show"), "show", "quiet-button", t("Show {name}", { name }), () => performDownloadsAction(
+        "show",
+        [job.downloadId],
+        t("Firefox cannot reveal this downloaded file.")
+      ));
+    }
+    header.append(copy, pill, actions);
+    card.append(header);
+    const meta = document.createElement("div");
+    meta.className = "job-meta";
+    const fact = (className, text) => {
+      if (!text) {
+        return;
+      }
+      const element = document.createElement("span");
+      element.className = className;
+      element.textContent = text;
+      meta.append(element);
+    };
+    fact("job-count", active && job.partsTotal
+      ? t("{done} / {total} parts", { done: job.partsDone.toLocaleString(), total: job.partsTotal.toLocaleString() })
+      : "");
+    fact("job-duration", job.durationSeconds
+      ? active
+        ? `${Streams.formatDuration(job.seconds)} / ${Streams.formatDuration(job.durationSeconds)}`
+        : Streams.formatDuration(job.durationSeconds)
+      : "");
+    fact("job-size", job.bytes ? active ? t("{size} received", { size: formatBytes(job.bytes) }) : formatBytes(job.bytes) : "");
+    fact("job-quality", job.quality);
+    const dateValue = job.finishedAt || job.createdAt;
+    const dateText = formatDate(dateValue);
+    if (dateText) {
+      const date = document.createElement("time");
+      date.className = "job-time";
+      date.dateTime = new Date(Number(dateValue)).toISOString();
+      date.textContent = job.finishedAt ? t("Finished {date}", { date: dateText }) : t("Added {date}", { date: dateText });
+      meta.append(date);
+    }
+    card.append(meta);
+    if (active) {
+      const progress = document.createElement("progress");
+      progress.className = "job-progress";
+      const total = job.partsTotal || Math.round(job.durationSeconds);
+      if (job.state === "downloading" && total > 0) {
+        progress.max = total;
+        progress.value = Math.min(total, job.partsTotal ? job.partsDone : Math.round(job.seconds));
+      }
+      progress.setAttribute("aria-label", t("{name}: download progress", { name }));
+      card.append(progress);
+      const note = document.createElement("p");
+      note.className = "history-note";
+      note.textContent = t("Keep the Streaming video tab open until the video is saved.");
+      card.append(note);
+    } else if (job.error) {
+      const note = document.createElement("p");
+      note.className = "history-note";
+      note.textContent = localize(job.error);
+      card.append(note);
+    }
+    return card;
   }
 
   async function performDownloadsAction(method, args, unsupportedMessage) {
@@ -501,6 +698,9 @@
       return card;
     }
     const expanded = expandedJobs.has(job.id);
+    // Every file of the batch arrived: one line says so until it is opened.
+    const collapsed = job.status === "complete" && tasks.length === allTasks.length &&
+      tasks.length > COLLAPSE_COMPLETE_ABOVE;
     if (tasks.length !== (job.tasks || []).length) {
       const note = document.createElement("p");
       note.className = "history-note";
@@ -511,20 +711,24 @@
       note.textContent = `${shown} · ${t("Batch actions affect all files.")}`;
       card.append(note);
     }
-    const visible = expanded ? tasks : tasks.slice(0, INITIAL_TASK_LIMIT);
-    const list = document.createElement("ol");
-    list.className = "task-list";
-    visible.forEach((task) => list.append(renderTask(task)));
-    card.append(list);
-    if (tasks.length > INITIAL_TASK_LIMIT) {
+    const visible = expanded ? tasks : collapsed ? [] : tasks.slice(0, INITIAL_TASK_LIMIT);
+    if (visible.length) {
+      const list = document.createElement("ol");
+      list.className = "task-list";
+      visible.forEach((task) => list.append(renderTask(task)));
+      card.append(list);
+    }
+    if (collapsed || tasks.length > INITIAL_TASK_LIMIT) {
       const more = document.createElement("button");
       more.type = "button";
       more.className = "show-more-button";
       more.dataset.focusKey = `job:${job.id}:expand`;
       more.setAttribute("aria-expanded", String(expanded));
       more.textContent = expanded
-        ? t("Show fewer files")
-        : tn(tasks.length - INITIAL_TASK_LIMIT, "Show {count} more files", "Show {count} more files");
+        ? collapsed ? t("Hide files") : t("Show fewer files")
+        : collapsed
+          ? tn(tasks.length, "Show {count} file", "Show {count} files")
+          : tn(tasks.length - INITIAL_TASK_LIMIT, "Show {count} more files", "Show {count} more files");
       more.addEventListener("click", () => {
         if (expanded) {
           expandedJobs.delete(job.id);
@@ -615,7 +819,8 @@
     elements["clear-completed-button"].hidden = !canClear;
     // Only batches with nothing left to do can be cleared; anything queued,
     // running, paused or waiting to retry still counts as pending.
-    const canClearHistory = allJobs.some((job) => job.historyOnly ||
+    const finishedStreams = streamJobs.filter((job) => streamJobStatus(job) !== "active");
+    const canClearHistory = finishedStreams.length > 0 || allJobs.some((job) => job.historyOnly ||
       !(Number(job.counts && job.counts.pending) > 0));
     if (!canClearHistory) {
       confirmingClearHistory = false;
@@ -626,8 +831,9 @@
 
     const filter = elements["status-filter"].value;
     const query = elements["search-input"].value.trim().toLocaleLowerCase();
-    const fileCount = allJobs.reduce((sum, job) => sum + (Number(job.counts && job.counts.total) || 0), 0);
-    const statuses = new Set();
+    const fileCount = allJobs.reduce((sum, job) => sum + (Number(job.counts && job.counts.total) || 0), 0) +
+      streamJobs.length;
+    const statuses = new Set(streamJobs.map(streamJobStatus));
     for (const job of allJobs) {
       if (!(job.tasks || []).length) statuses.add(job.status);
       for (const task of job.tasks || []) {
@@ -635,7 +841,8 @@
           statusMatchesFilter(task.status, "failed") ? "failed" : task.status);
       }
     }
-    elements["history-search"].hidden = !query && allJobs.length < 2 && fileCount < 8;
+    const batchCount = allJobs.length + streamJobs.length;
+    elements["history-search"].hidden = !query && batchCount < 2 && fileCount < 8;
     elements["history-status"].hidden = filter === "all" && statuses.size < 2;
     elements["history-tools"].hidden = elements["history-search"].hidden && elements["history-status"].hidden &&
       elements["retry-failed-button"].hidden && elements["clear-completed-button"].hidden &&
@@ -651,7 +858,27 @@
       (!(job.tasks || []).length && matchesBatch && statusMatchesFilter(job.status, filter)));
     jobs.sort((left, right) => Number(Number(right.job.counts && right.job.counts.pending) > 0) -
       Number(Number(left.job.counts && left.job.counts.pending) > 0));
-    elements["job-list"].replaceChildren(...jobs.map(({ job, tasks }) => renderJob(job, tasks)));
+    const cards = jobs.map(({ job, tasks }) => ({
+      pending: Number(job.counts && job.counts.pending) > 0,
+      time: Number(job.finishedAt || job.createdAt) || 0,
+      render: () => renderJob(job, tasks)
+    }));
+    const streams = streamJobs.filter((job) =>
+      statusMatchesFilter(streamJobStatus(job), filter) &&
+      [job.title, job.filename, job.source, job.folder].some((value) =>
+        String(value || "").toLocaleLowerCase().includes(query)));
+    // Running videos lead the list. A finished one goes above the first
+    // finished batch that is older, which leaves the batches in their order.
+    for (const job of streams.slice().reverse()) {
+      const card = { pending: StreamJobs.isActive(job), time: job.finishedAt || job.createdAt, render: () => renderStreamJob(job) };
+      if (card.pending) {
+        cards.unshift(card);
+        continue;
+      }
+      const index = cards.findIndex((other) => !other.pending && other.time <= card.time);
+      cards.splice(index < 0 ? cards.length : index, 0, card);
+    }
+    elements["job-list"].replaceChildren(...cards.map((card) => card.render()));
     const fallback = fallbackFocusTarget();
     if (focusedScope) {
       const controls = Array.from(elements["job-list"].querySelectorAll("[data-focus-key], [data-focus-scope]"));
@@ -669,14 +896,14 @@
         .some((id) => elements[id] === focused);
       (queueControl && nextQueueAction || fallback).focus({ preventScroll: true });
     }
-    elements["history-empty"].hidden = jobs.length > 0;
-    elements["history-empty-title"].textContent = allJobs.length ? t("No matching downloads")
+    elements["history-empty"].hidden = cards.length > 0;
+    elements["history-empty-title"].textContent = batchCount ? t("No matching downloads")
       : finished ? t("No recent downloads") : t("No downloads yet");
-    elements["history-empty-detail"].textContent = allJobs.length
+    elements["history-empty-detail"].textContent = batchCount
       ? t("Try another filename or clear the filters.")
       : t("Select files in Media to start downloading.");
-    elements["history-empty-detail"].hidden = jobs.length > 0;
-    elements["reset-filters-button"].hidden = jobs.length > 0 || !allJobs.length;
+    elements["history-empty-detail"].hidden = cards.length > 0;
+    elements["reset-filters-button"].hidden = cards.length > 0 || !batchCount;
 
   }
 
@@ -690,7 +917,8 @@
       return;
     }
     const summary = snapshot && snapshot.summary || {};
-    const active = Number(summary.active || 0) + Number(summary.queued || 0) + Number(summary.paused || 0);
+    const active = Number(summary.active || 0) + Number(summary.queued || 0) + Number(summary.paused || 0) +
+      streamJobs.filter((job) => streamJobStatus(job) === "active").length;
     pollTimer = setTimeout(refresh, active ? POLL_ACTIVE_MS : POLL_IDLE_MS);
   }
 
@@ -707,13 +935,17 @@
       elements["refresh-button"].setAttribute("aria-busy", "true");
     }
     try {
-      const response = await browser.runtime.sendMessage({
-        type: "GET_DOWNLOAD_DASHBOARD",
-        incognito: privateContext
-      });
+      const [response, nextStreamJobs] = await Promise.all([
+        browser.runtime.sendMessage({
+          type: "GET_DOWNLOAD_DASHBOARD",
+          incognito: privateContext
+        }),
+        loadStreamJobs()
+      ]);
       if (!response || !response.ok || !response.snapshot) {
         throw new Error(response && response.error || t("The download queue did not respond."));
       }
+      streamJobs = nextStreamJobs;
       const nextSnapshot = response.snapshot;
       const nextSignature = snapshotSignature(nextSnapshot);
       snapshot = nextSnapshot;
@@ -858,6 +1090,13 @@
     });
     elements["clear-history-confirm-button"].addEventListener("click", async () => {
       confirmingClearHistory = false;
+      if (StreamJobs) {
+        await Promise.resolve(browser.runtime.sendMessage({
+          type: StreamJobs.MESSAGE,
+          action: "clear",
+          incognito: privateContext
+        })).catch(() => undefined);
+      }
       await performAction("clear_history", "all", "");
       setClearHistoryConfirmation(false);
     });

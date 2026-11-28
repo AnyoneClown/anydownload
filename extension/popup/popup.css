@@ -506,6 +506,49 @@ html.responsive-surface .app-shell {
   padding-top: 6px;
 }
 
+/* A stream the page plays has no file to list: this row offers it instead. */
+.stream-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 6px;
+  padding: 6px 6px 6px 10px;
+  border-radius: 8px;
+  color: var(--brand-ink);
+  background: var(--brand-soft);
+  font-size: 12.5px;
+}
+
+.stream-strip[hidden] {
+  display: none;
+}
+
+.stream-strip svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.stream-strip-label {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.stream-strip .toolbar-button {
+  flex: none;
+  border-color: color-mix(in srgb, var(--brand) 45%, var(--line));
+  color: var(--brand-ink);
+  background: var(--surface);
+}
+
 .active-filter-chips:empty {
   display: none;
 }

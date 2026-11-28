@@ -9,6 +9,8 @@
   const Pipeline = root.AnyDownloadStreamPipeline || (inNode ? require("./pipeline.js") : null);
   const Launcher = root.AnyDownloadStreamLauncher || (inNode ? require("./launcher.js") : null);
   const Cleanup = root.AnyDownloadStreamCleanup || (inNode ? require("../shared/stream-cleanup.js") : null);
+  const Catcher = root.AnyDownloadStreamCatcher || (inNode ? require("../shared/stream-catcher.js") : null);
+  const StreamJobs = root.AnyDownloadStreamJobs || (inNode ? require("../shared/stream-jobs.js") : null);
   const { LIMITS, StreamError, fail } = Streams;
 
   const { t, tn, localize } = root.AnyDownloadI18n || (inNode ? require("../shared/i18n.js") : null);
@@ -18,6 +20,7 @@
   const MAX_PERMISSION_ORIGINS = 40;
   const DOWNLOAD_POLL_MS = 500;
   const DOWNLOAD_WAIT_MAX_MS = 24 * 60 * 60 * 1000;
+  const JOB_REPORT_INTERVAL_MS = 1000;
 
   function validateJobId(value) {
     return typeof value === "string" && JOB_ID_PATTERN.test(value) ? value : "";
@@ -335,7 +338,8 @@
       active: null,
       jobCounter: 0,
       mediaLibrary: null,
-      engine: null
+      engine: null,
+      tabId: null
     };
 
     function showFatal(message) {
@@ -580,12 +584,84 @@
       byId("downloads-list").prepend(item);
     }
 
+    async function readStreamSettings() {
+      try {
+        const stored = await browserObject.storage.local.get(Streams.SETTINGS_KEY);
+        return Streams.normalizeSettings(stored && stored[Streams.SETTINGS_KEY]);
+      } catch (_error) {
+        return Streams.normalizeSettings(null);
+      }
+    }
+
+    // Tells the Downloads page how a job is doing. A job is listed there from
+    // the moment it starts downloading; progress is reported about once a
+    // second, changes of state at once.
+    function createJobReporter(record) {
+      const runtime = browserObject.runtime;
+      const canSend = Boolean(StreamJobs && runtime && typeof runtime.sendMessage === "function");
+      let lastSent = 0;
+      let timer = null;
+      const send = () => {
+        if (timer !== null) {
+          windowObject.clearTimeout(timer);
+          timer = null;
+        }
+        lastSent = Date.now();
+        record.updatedAt = lastSent;
+        return Promise.resolve(runtime.sendMessage({ type: StreamJobs.MESSAGE, action: "update", job: { ...record } }))
+          .catch(() => undefined);
+      };
+      return (changes, force) => {
+        Object.assign(record, changes);
+        if (!canSend) {
+          return Promise.resolve();
+        }
+        const wait = JOB_REPORT_INTERVAL_MS - (Date.now() - lastSent);
+        if (force || wait <= 0) {
+          return send();
+        }
+        // The latest progress is sent when the interval ends, even if the
+        // download reports nothing more until then.
+        if (timer === null && typeof windowObject.setTimeout === "function") {
+          timer = windowObject.setTimeout(() => {
+            timer = null;
+            send();
+          }, wait);
+        }
+        return Promise.resolve();
+      };
+    }
+
     async function runDownload(source, option, permission, requestedOrigins) {
       const controller = new AbortController();
-      const job = { controller, source, sink: null, releaseLock: null, bytes: 0, lastPaint: 0 };
+      const job = { controller, source, sink: null, releaseLock: null, releaseJobLock: null, bytes: 0, lastPaint: 0, id: "" };
       state.active = job;
       state.jobCounter += 1;
       const privateContext = Boolean(browserObject.extension && browserObject.extension.inIncognitoContext);
+      const record = {
+        id: `${state.jobId}-${state.jobCounter}`,
+        incognito: privateContext,
+        state: "downloading",
+        title: source.title,
+        filename: "",
+        quality: option.label,
+        source: state.request.pageUrl,
+        folder: state.request.folder,
+        error: "",
+        bytes: 0,
+        partsDone: 0,
+        partsTotal: 0,
+        seconds: 0,
+        durationSeconds: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        finishedAt: 0,
+        tabId: state.tabId,
+        downloadId: null
+      };
+      job.id = record.id;
+      const report = createJobReporter(record);
+      let reported = false;
       byId("progress-panel").hidden = false;
       byId("cancel-button").hidden = false;
       byId("keep-open-notice").hidden = false;
@@ -622,6 +698,9 @@
             job.lastPaint = now;
             byId("byte-count").textContent = Streams.formatBytes(job.bytes);
           }
+          if (reported) {
+            report({ bytes: job.bytes });
+          }
         };
         const fetcher = makeFetcher(controller.signal, onBytes, resolved.headers);
         const MB = await loadMediaLibrary();
@@ -643,7 +722,24 @@
           job.sink = Pipeline.createMemorySink(LIMITS.MAX_MEMORY_OUTPUT_BYTES);
         }
         setProgress(t("Downloading…"), option.label);
+        // From here on the job is listed on the Downloads page. The lock tells
+        // that page this tab is still working on it.
+        if (StreamJobs && navigatorObject && navigatorObject.locks && typeof navigatorObject.locks.request === "function") {
+          navigatorObject.locks.request(StreamJobs.lockName(record.id), () => new Promise((resolve) => {
+            job.releaseJobLock = resolve;
+          })).catch(() => undefined);
+        }
+        reported = true;
+        report({ title: resolved.title || state.request.pageTitle || source.title }, true);
+        const streamSettings = await readStreamSettings();
         const onProgress = (progress) => {
+          report({
+            partsDone: Number.isFinite(progress.segmentsDone) ? progress.segmentsDone : 0,
+            partsTotal: Number.isFinite(progress.segmentsTotal) ? progress.segmentsTotal : 0,
+            seconds: progress.seconds || 0,
+            durationSeconds: progress.durationSeconds || 0,
+            bytes: job.bytes
+          });
           if (Number.isFinite(progress.segmentsTotal)) {
             byId("job-progress").max = Math.max(1, progress.segmentsTotal);
             byId("job-progress").value = progress.segmentsDone;
@@ -659,7 +755,12 @@
         };
         const common = { MB, sink: job.sink, fetcher, signal: controller.signal, fragmented, onProgress };
         const result = resolved.mode === "segments"
-          ? await Pipeline.downloadSegments({ ...common, plan: resolved.plan, subtle: windowObject.crypto && windowObject.crypto.subtle })
+          ? await Pipeline.downloadSegments({
+            ...common,
+            plan: resolved.plan,
+            subtle: windowObject.crypto && windowObject.crypto.subtle,
+            concurrency: streamSettings.concurrency
+          })
           : await Pipeline.downloadFiles({
             ...common,
             files: resolved.files,
@@ -670,6 +771,7 @@
         const file = await job.sink.finish(result.mimeType);
         filename = outputFilename(resolved.title || state.request.pageTitle || hostOf(state.request.pageUrl), option.suffix || "", result.extension);
         const targetPath = Core.buildDownloadPath(state.request.folder, filename);
+        report({ state: "saving", filename, bytes: file.size }, true);
         const objectUrl = windowObject.URL.createObjectURL(file);
         try {
           const downloadId = await browserObject.downloads.download({
@@ -694,6 +796,7 @@
           );
           setProgress(t("Saved"), filename);
           source.status = t("Saved as {filename}", { filename });
+          await report({ state: "complete", downloadId, bytes: file.size, finishedAt: Date.now() }, true);
         } finally {
           windowObject.URL.revokeObjectURL(objectUrl);
         }
@@ -704,6 +807,14 @@
         source.status = message;
         if (!cancelled || controller.signal.aborted) {
           appendResult(filename || option.label, message, "interrupted", null);
+        }
+        if (reported) {
+          await report({
+            state: cancelled ? "cancelled" : "failed",
+            // The Downloads page translates what it shows.
+            error: error instanceof StreamError ? error.message : message,
+            finishedAt: Date.now()
+          }, true);
         }
         if (job.sink) {
           await job.sink.abort().catch(() => undefined);
@@ -718,6 +829,9 @@
         }
         if (job.releaseLock) {
           job.releaseLock();
+        }
+        if (job.releaseJobLock) {
+          job.releaseJobLock();
         }
         state.active = null;
         byId("cancel-button").hidden = true;
@@ -772,6 +886,55 @@
       }
       renderAll();
     });
+    // The Downloads page can cancel the job this tab is working on.
+    const runtimeMessages = browserObject.runtime && browserObject.runtime.onMessage;
+    if (StreamJobs && runtimeMessages && typeof runtimeMessages.addListener === "function") {
+      runtimeMessages.addListener((message) => {
+        if (!message || message.type !== StreamJobs.CANCEL_MESSAGE || !state.active || state.active.id !== message.id) {
+          return undefined;
+        }
+        setProgress(t("Stopping…"), t("Cancelling the download and removing the temporary file."));
+        state.active.controller.abort();
+        return Promise.resolve({ ok: true });
+      });
+    }
+
+    // Network detection: an optional, explicit grant that lets the background
+    // notice stream manifests a page scan cannot see.
+    async function setupCatcher() {
+      const panel = byId("catcher-panel");
+      const button = byId("catcher-button");
+      const status = byId("catcher-status");
+      const permissions = browserObject.permissions;
+      if (!Catcher || !panel || !permissions || typeof permissions.request !== "function") {
+        return;
+      }
+      const onText = () => t("Network detection is on. If the stream is missing, reload the page with the video, start it, then choose Scan the page again.");
+      const paint = (enabled) => {
+        button.hidden = enabled;
+        status.textContent = enabled
+          ? onText()
+          : t("Some players load the stream where a page scan cannot see it. Network detection notices the addresses of video streams (.m3u8 and .mpd) that pages request, in every tab. It needs access to all websites; only those addresses are kept, in memory, until Firefox closes.");
+      };
+      paint(await Catcher.isEnabled(browserObject));
+      panel.hidden = false;
+      button.addEventListener("click", () => {
+        // Called directly in the click handler, as Firefox requires.
+        Promise.resolve(permissions.request(Catcher.permissionRequest())).then(async (granted) => {
+          if (!granted) {
+            status.textContent = t("Network detection stays off without access to all websites.");
+            return;
+          }
+          if (browserObject.runtime && typeof browserObject.runtime.sendMessage === "function") {
+            await Promise.resolve(browserObject.runtime.sendMessage({ type: Catcher.SYNC_MESSAGE })).catch(() => undefined);
+          }
+          paint(true);
+        }).catch((error) => {
+          status.textContent = describeError(error);
+        });
+      });
+    }
+
     if (windowObject && typeof windowObject.addEventListener === "function") {
       windowObject.addEventListener("beforeunload", (event) => {
         if (state.active) {
@@ -803,7 +966,16 @@
       showFatal(describeError(error));
       return { state, addSource, renderAll };
     }
+    try {
+      const ownTab = browserObject.tabs && typeof browserObject.tabs.getCurrent === "function"
+        ? await browserObject.tabs.getCurrent()
+        : null;
+      state.tabId = ownTab && Number.isInteger(ownTab.id) ? ownTab.id : null;
+    } catch (_error) {
+      state.tabId = null;
+    }
     Cleanup.removeOrphanedScratchFiles({ navigator: navigatorObject }).catch(() => undefined);
+    setupCatcher().catch(() => undefined);
     for (const candidate of state.request.candidates) {
       addSource(candidate);
     }

@@ -4,9 +4,27 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Network detection for streaming video. A page scan misses the stream on many video sites, because a page lists only its first 250 requests and none made by its workers. With network detection on, AnyDownload notices the stream addresses (.m3u8 and .mpd) that pages request and offers them on the Streaming video page. It is off until you turn it on there or in Settings, which is when it asks for access to all websites; only stream addresses are kept, in memory, until Firefox closes. Reload the page with the video after turning it on.
+- A note above the collection when the page plays a stream, such as "1 video stream found on this page", with a Download video… button. It appears while the manager is open, as soon as the video starts.
+- Streaming videos on the Downloads page: a running video shows its progress with Open tab and Cancel buttons, and finished, failed and cancelled videos stay in the history. Search, the status filter and Clear history cover them. A video whose Streaming video tab was closed is shown as failed.
+- A Settings page, opened with the gear button next to Account and Integrations or from Firefox's add-on preferences. It holds the download settings, the streaming settings and the keyboard shortcuts.
+- Choose how many parts of a streaming video download at once, from 1 to 8, in Settings. The default stays 4.
+- Keyboard shortcuts: Alt+Shift+D opens AnyDownload on the current page, Alt+Shift+S opens or closes the Sidebar and Alt+Shift+M opens the media manager in a tab. A shortcut for Downloads can be assigned. All of them can be changed in Firefox's shortcut settings.
+- Press / in the media manager to move to the filter box.
+- Turn the video engine off in Settings.
+
 ### Changed
 
 - The add-on's short description now mentions streaming video.
+- On the Downloads page a finished batch of more than three files is folded into one line with a "Show files" button, so that long batches no longer push everything else down.
+- The media manager no longer reports that a streaming video manifest was skipped: it offers the stream instead.
+- The extension now declares the optional `webRequest` permission. Firefox grants it without a prompt, and AnyDownload asks for it only together with access to all websites, when you turn network detection on.
+
+### Fixed
+
+- The Download button on the Streaming video page was blue and its secondary text was not dimmed, because the page used colours the theme does not define. It now uses the same colours as the rest of AnyDownload.
 
 ## [1.31.0] - 2026-11-28
 
