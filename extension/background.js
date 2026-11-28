@@ -4041,6 +4041,30 @@
     await browser.tabs.create(details);
   }
 
+  // Keyboard shortcuts (manifest "commands"). Firefox opens the popup and the
+  // Sidebar itself; these two open a tab. A shortcut counts as the user
+  // invoking the extension on the active tab, as a toolbar click does.
+  if (browser.commands && browser.commands.onCommand) {
+    browser.commands.onCommand.addListener((command, commandTab) => {
+      const activeTab = commandTab && Number.isInteger(commandTab.id)
+        ? Promise.resolve(commandTab)
+        : browser.tabs.query({ active: true, currentWindow: true }).then((tabs) => tabs && tabs[0]);
+      if (command === "open-manager") {
+        return activeTab.then((tab) => openManagerTab(tab)).catch((error) => {
+          console.error("AnyDownload could not open the media manager.", error);
+        });
+      }
+      if (command === "open-downloads") {
+        return activeTab.catch(() => null)
+          .then((tab) => openDownloadsPage(Boolean(tab && tab.incognito)))
+          .catch((error) => {
+            console.error("AnyDownload could not open Downloads.", error);
+          });
+      }
+      return undefined;
+    });
+  }
+
   if (browser.notifications && browser.notifications.onClicked) {
     browser.notifications.onClicked.addListener((notificationId) => {
       const id = String(notificationId || "");

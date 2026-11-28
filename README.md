@@ -65,17 +65,33 @@ To load it in your existing Firefox profile:
 
 Use **All / Images / Videos** above the gallery to narrow the collection. Advanced filters appear as removable chips; filtering preserves your selection, and the footer identifies selected files hidden by filters.
 
-Use **Download** for individual files, or its arrow menu for an image-only ZIP or an Immich upload. Each card's **More** menu offers download and ignore/restore actions. The three main tabs are **Media**, **Downloads**, and **Trackers**; the small buttons at the top right open **Account** and **Integrations**. In **Trackers**, choose **Add tracker** to enter a page URL and set its check interval and action. **Page actions** contains tracking for the current page, **Load entire page** (scrolls the page and follows its Load more and Next links), scan options, and **Clear collection and rescan…**, which resets the saved collection while keeping downloaded files and history. **Photos only** is on for a first scan, so icons and logos are hidden until you remove that filter chip. On **Downloads**, the settings button sets how many files download at once, automatic retries, what happens to a file with the same name, and the notification for a finished batch.
+Use **Download** for individual files, or its arrow menu for an image-only ZIP or an Immich upload. Each card's **More** menu offers download and ignore/restore actions. The three main tabs are **Media**, **Downloads**, and **Trackers**; the small buttons at the top right open **Account**, **Integrations** and **Settings**. In **Trackers**, choose **Add tracker** to enter a page URL and set its check interval and action. **Page actions** contains tracking for the current page, **Load entire page** (scrolls the page and follows its Load more and Next links), scan options, and **Clear collection and rescan…**, which resets the saved collection while keeping downloaded files and history. **Photos only** is on for a first scan, so icons and logos are hidden until you remove that filter chip. On **Downloads**, a finished batch of more than three files is folded into one line until you open it, and streaming videos are listed with their progress.
 
 The same manager opens in the Firefox Sidebar, with a compact list at narrow widths.
 
+## Settings and keyboard shortcuts
+
+**Settings** (the gear at the top right, or Firefox's add-on preferences) gathers the choices that apply everywhere:
+
+- **Downloads**: how many files download at once (1 to 6), automatic retries, what happens to a file with the same name, and the notification for a finished batch. The same controls remain behind the settings button on **Downloads**.
+- **Streaming video**: how many parts of a stream download at once (1 to 8), network detection, and the video engine.
+- **Keyboard shortcuts**: `Alt+Shift+D` opens AnyDownload on the current page, `Alt+Shift+S` opens or closes the Sidebar, and `Alt+Shift+M` opens the media manager in a tab; a shortcut for **Downloads** can be assigned. **Change shortcuts…** opens Firefox's own shortcut settings. In the media manager, `/` moves to the filter box and `Ctrl+A` selects everything shown.
+
 ## Streaming video
 
-Many players do not expose a video file: they request an HLS (`.m3u8`) or DASH (`.mpd`) stream in small parts. Start the video, then choose **Page actions → Streaming video…**. The page that opens lists the streams the tab has requested, lets you choose a quality, and saves the video with its audio as one file in your download folder. If nothing is listed, choose **Scan the page again** after the video starts, or paste the stream address.
+Many players do not expose a video file: they request an HLS (`.m3u8`) or DASH (`.mpd`) stream in small parts. Start the video, then choose **Page actions → Streaming video…**. The page that opens lists the streams the tab has requested, lets you choose a quality, and saves the video with its audio as one file in your download folder. If nothing is listed, choose **Scan the page again** after the video starts, or paste the stream address. When the page or the network reveals a stream, the media manager also says so above the collection, with a **Download video…** button.
+
+A video being downloaded appears on **Downloads** with its progress, an **Open tab** button and **Cancel**; finished videos stay in the history there.
 
 - AnyDownload asks for access only to the sites that serve the stream, when you read or download it.
 - Streams protected by DRM and live broadcasts are refused. Streams with a plain AES-128 key from the playlist work.
 - A video can be up to 4 hours and 4 GiB. While it downloads it needs about twice its size in free disk space, and the tab must stay open. In a private window the video is assembled in memory and limited to 512 MiB.
+
+### Network detection
+
+A page scan cannot see every stream: a page's own list of requests holds 250 entries and leaves out what its workers request, so on a busy video site the stream is often missing. **Network detection** closes that gap. When it is on, AnyDownload notices the addresses of streams (`.m3u8` and `.mpd`) that pages request, in every tab, and offers them like the ones found on the page.
+
+It is off until you choose **Turn on network detection** on the Streaming video page or in **Settings**. Firefox only reports a request to an add-on that may access both the page and the server, so this asks for access to all websites. Only the addresses of streams are kept, per tab, in memory; they are gone when Firefox closes, and nothing else about your requests is read or stored. After turning it on, reload the page with the video and start it. A stream whose address does not end in `.m3u8` or `.mpd` is still not found this way.
 
 ### Video engine
 

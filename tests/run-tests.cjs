@@ -90,7 +90,9 @@ assert.equal(Core.MAX_BATCH_TOTAL_URL_LENGTH, 2000000);
 // no prompt and only acts on sites the user has granted. The video engine
 // uses it for temporary Referer/Origin rules on its own requests.
 assert.deepEqual(manifest.permissions.sort(), ["activeTab", "alarms", "declarativeNetRequestWithHostAccess", "downloads", "menus", "notifications", "scripting", "storage"]);
-assert.equal(manifest.optional_permissions, undefined, "Streaming video must not add optional API permissions");
+// webRequest is optional and promptless. Only network detection uses it, and
+// only after the user turns that on together with access to all websites.
+assert.deepEqual(manifest.optional_permissions, ["webRequest"], "Network detection is the only optional API permission");
 assert.deepEqual(manifest.optional_host_permissions, ["<all_urls>"]);
 assert.deepEqual(
   manifest.background.scripts,
@@ -115,9 +117,29 @@ assert.deepEqual(
     "shared/integrations.js",
     "shared/cloud-sync-runtime.js",
     "shared/stream-cleanup.js",
+    "shared/streams.js",
+    "shared/stream-catcher.js",
+    "shared/stream-jobs.js",
     "background.js"
   ]
 );
+assert.deepEqual(manifest.options_ui, { page: "settings/settings.html", open_in_tab: true });
+assert.deepEqual(
+  Object.keys(manifest.commands),
+  ["_execute_action", "_execute_sidebar_action", "open-manager", "open-downloads"],
+  "Keyboard shortcuts cover the popup, the Sidebar, the manager tab and Downloads"
+);
+for (const [name, command] of Object.entries(manifest.commands)) {
+  const key = /^__MSG_(\w+)__$/.exec(command.description);
+  assert.ok(key, `${name} has a localized description`);
+  for (const locale of ["en", "uk"]) {
+    const messages = manifestMessages(locale);
+    assert.ok(messages[key[1]] && messages[key[1]].message, `${locale} names the ${name} shortcut`);
+  }
+  if (command.suggested_key) {
+    assert.match(command.suggested_key.default, /^Alt\+Shift\+[A-Z]$/, `${name} uses a shortcut Firefox does not reserve`);
+  }
+}
 assert.match(manifest.content_security_policy.extension_pages, /connect-src 'self' http: https: data: blob:/);
 assert.match(
   manifest.content_security_policy.extension_pages,
@@ -170,6 +192,7 @@ assert.deepEqual(
     "../shared/integrations.js",
     "../shared/streams.js",
     "../shared/stream-detect.js",
+    "../shared/stream-catcher.js",
     "../stream/launcher.js",
     "popup.js"
   ],
@@ -593,6 +616,10 @@ assert.match(backgroundJs, /Tracker\.matchesTrackerRules/);
 assert.match(backgroundJs, /function trackerBackoffMinutes/);
 assert.match(backgroundJs, /browser\.notifications\.create/);
 assert.match(backgroundJs, /browser\.permissions\.onRemoved/);
+assert.match(backgroundJs, /browser\.commands\.onCommand\.addListener/, "The background answers the keyboard shortcuts that open a tab");
+for (const command of ["open-manager", "open-downloads"]) {
+  assert.ok(backgroundJs.includes(`command === "${command}"`), `The background handles the ${command} shortcut`);
+}
 assert.match(backgroundJs, /"UPSERT_TRACKER"/);
 assert.match(backgroundJs, /"GET_TRACKERS"/);
 assert.match(backgroundJs, /"SET_ALL_TRACKERS_ENABLED"/);
@@ -666,7 +693,10 @@ const historyScriptSources = Array.from(
   historyHtml.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*><\/script>/gi),
   (match) => match[1]
 );
-assert.deepEqual(historyScriptSources, ["../locales/uk.js", "../shared/i18n.js", "../shared/navigation.js", "history.js"]);
+assert.deepEqual(historyScriptSources, [
+  "../locales/uk.js", "../shared/i18n.js", "../shared/navigation.js",
+  "../shared/streams.js", "../shared/stream-jobs.js", "history.js"
+]);
 const historyResourcePaths = [
   ...historyScriptSources,
   ...Array.from(

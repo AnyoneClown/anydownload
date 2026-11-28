@@ -14,6 +14,9 @@
     "scripting",
     "storage"
   ],
+  "optional_permissions": [
+    "webRequest"
+  ],
   "optional_host_permissions": [
     "<all_urls>"
   ],
@@ -33,6 +36,33 @@
       "32": "icons/image-downloader-illustrated-v2-32.png"
     },
     "open_at_install": false
+  },
+  "options_ui": {
+    "page": "settings/settings.html",
+    "open_in_tab": true
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
+      "description": "__MSG_commandOpenPopup__"
+    },
+    "_execute_sidebar_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+S"
+      },
+      "description": "__MSG_commandToggleSidebar__"
+    },
+    "open-manager": {
+      "suggested_key": {
+        "default": "Alt+Shift+M"
+      },
+      "description": "__MSG_commandOpenManager__"
+    },
+    "open-downloads": {
+      "description": "__MSG_commandOpenDownloads__"
+    }
   },
   "icons": {
     "48": "icons/image-downloader-illustrated-v2-48.png",
@@ -60,6 +90,9 @@
       "shared/integrations.js",
       "shared/cloud-sync-runtime.js",
       "shared/stream-cleanup.js",
+      "shared/streams.js",
+      "shared/stream-catcher.js",
+      "shared/stream-jobs.js",
       "background.js"
     ]
   },

@@ -9,7 +9,8 @@
   // DOM, so besides markup this reads the page's Resource Timing entries,
   // which list the manifests the page itself has already requested. That
   // buffer is small (250 entries by default) and does not include requests
-  // made by workers, so a busy page may need a manually pasted URL.
+  // made by workers, so on a busy page this finds nothing: network detection
+  // (shared/stream-catcher.js) or a manually pasted URL covers that case.
   function detectStreamCandidates() {
     const MAX_CANDIDATES = 24;
     const MAX_ELEMENTS = 4000;
@@ -91,6 +92,9 @@
       pageUrl: String(location.href).slice(0, MAX_URL_LENGTH),
       pageTitle: String(document.title || "").slice(0, 300),
       topFrame: window === window.top,
+      // When this document started, so that network detection can leave out
+      // manifests requested by a page the tab has since left.
+      startedAt: Number(performance.timeOrigin) || 0,
       candidates: Array.from(found, ([url, kind]) => ({ url, kind }))
     };
   }

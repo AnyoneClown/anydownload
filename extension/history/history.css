@@ -65,6 +65,7 @@ input, select { min-height: 36px; max-width: 100%; padding: 7px 10px; border: 1p
 .job-source { max-width: 100%; overflow: hidden; color: var(--ink-muted); text-overflow: ellipsis; white-space: nowrap; text-decoration: none; }
 a.job-source:hover { color: var(--brand-ink); text-decoration: underline; }
 .job-folder { min-width: 0; overflow-wrap: anywhere; }
+.job-kind { padding: 1px 7px; border-radius: 999px; color: var(--brand-ink); background: var(--brand-soft); font-weight: 650; }
 .job-meta { flex-wrap: wrap; gap: 6px 14px; margin-top: 10px; color: var(--ink-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .job-count { color: var(--ink); }
 .job-time { margin-left: auto; }

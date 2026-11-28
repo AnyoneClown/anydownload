@@ -14,5 +14,21 @@
   "sidebarTitle": {
     "message": "Медіа AnyDownload",
     "description": "Title of the Firefox Sidebar panel."
+  },
+  "commandOpenPopup": {
+    "message": "Відкрити AnyDownload для поточної сторінки",
+    "description": "Name of a keyboard shortcut, shown in Firefox's Manage Extension Shortcuts."
+  },
+  "commandToggleSidebar": {
+    "message": "Відкрити або закрити бічну панель AnyDownload",
+    "description": "Name of a keyboard shortcut, shown in Firefox's Manage Extension Shortcuts."
+  },
+  "commandOpenManager": {
+    "message": "Відкрити менеджер медіа у вкладці",
+    "description": "Name of a keyboard shortcut, shown in Firefox's Manage Extension Shortcuts."
+  },
+  "commandOpenDownloads": {
+    "message": "Відкрити сторінку «Завантаження»",
+    "description": "Name of a keyboard shortcut, shown in Firefox's Manage Extension Shortcuts."
   }
 }

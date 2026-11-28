@@ -1,0 +1,54 @@
+html, body { min-width: 0; min-height: 100%; margin: 0; }
+body { color: var(--ink); background: var(--canvas); font-size: 13px; line-height: 1.5; }
+button, input, select { color: inherit; font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .45; }
+h1, h2, h3, p { overflow-wrap: anywhere; }
+h1 { margin: 0; font-size: 24px; font-weight: 650; line-height: 1.25; letter-spacing: -.025em; }
+h2 { margin: 0 0 12px; font-size: 15px; font-weight: 650; line-height: 1.4; }
+h3 { margin: 0; font-size: 13px; font-weight: 650; line-height: 1.4; }
+.page-shell { width: min(820px, calc(100% - 48px)); margin: 0 auto; padding: 24px 0 48px; }
+.page-header { margin-bottom: 20px; }
+.settings-section { margin-bottom: 16px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); align-items: start; gap: 14px 24px; }
+.setting-field { display: grid; gap: 4px; min-width: 0; }
+.settings-grid > .setting-field:only-child { max-width: 400px; }
+.setting-field label { color: var(--ink-muted); font-size: 12px; }
+.setting-field select { width: 100%; }
+.setting-field small, .setting-check small, .setting-help { color: var(--ink-muted); font-size: 12px; }
+.setting-check { display: flex; align-items: flex-start; gap: 8px; min-width: 0; cursor: pointer; }
+.setting-check input { flex: none; width: 16px; height: 16px; min-height: 0; margin: 2px 0 0; padding: 0; }
+.setting-check span { min-width: 0; overflow-wrap: anywhere; }
+.setting-check small { display: block; }
+.settings-note { margin: 10px 0 0; color: var(--ink-muted); font-size: 12px; }
+.settings-note:empty { display: none; }
+.setting-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px 20px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.setting-copy { min-width: 0; }
+.setting-copy p { margin: 2px 0 0; }
+.setting-copy p:empty { display: none; }
+.setting-row .quiet-button { flex: none; }
+.quiet-button {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 34px; padding: 6px 12px;
+  border: 1px solid var(--line-strong); border-radius: 6px; color: var(--ink); background: var(--surface);
+  font-size: 12px; font-weight: 550; line-height: 1.4;
+  transition: background-color var(--motion-fast) var(--motion-ease), border-color var(--motion-fast) var(--motion-ease);
+}
+.quiet-button:hover:not(:disabled) { border-color: var(--brand); background: var(--surface-subtle); }
+input, select { min-height: 36px; max-width: 100%; padding: 7px 10px; border: 1px solid var(--control-line); border-radius: 6px; background: var(--surface); font-size: 13px; }
+:is(a, button, input, select):focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
+.shortcut-list { display: grid; gap: 0; margin: 0; }
+.shortcut-list > div { display: flex; align-items: baseline; justify-content: space-between; gap: 6px 16px; padding: 7px 0; border-top: 1px solid var(--line); }
+.shortcut-list > div:first-child { border-top: 0; }
+.shortcut-list dt { min-width: 0; overflow-wrap: anywhere; }
+.shortcut-list dd { flex: none; margin: 0; color: var(--ink-muted); text-align: right; }
+.shortcut-list:empty { display: none; }
+.shortcut-heading { margin: 16px 0 4px; color: var(--ink-muted); font-size: 12px; }
+#shortcut-button { margin-top: 10px; }
+kbd { display: inline-block; min-width: 1.6em; padding: 1px 6px; border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 5px; color: var(--ink); background: var(--surface-subtle); font: inherit; font-size: 12px; text-align: center; }
+
+@media (max-width: 560px) {
+  .page-shell { width: calc(100% - 28px); padding-top: 18px; }
+  .settings-section { padding: 14px; }
+  .setting-row { flex-direction: column; }
+  button, input, select { min-height: 44px; }
+}

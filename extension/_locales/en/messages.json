@@ -14,5 +14,21 @@
   "sidebarTitle": {
     "message": "AnyDownload media",
     "description": "Title of the Firefox Sidebar panel."
+  },
+  "commandOpenPopup": {
+    "message": "Open AnyDownload for the current page",
+    "description": "Name of a keyboard shortcut, shown in Firefox's Manage Extension Shortcuts."
+  },
+  "commandToggleSidebar": {
+    "message": "Open or close the AnyDownload Sidebar",
+    "description": "Name of a keyboard shortcut, shown in Firefox's Manage Extension Shortcuts."
+  },
+  "commandOpenManager": {
+    "message": "Open the media manager in a tab",
+    "description": "Name of a keyboard shortcut, shown in Firefox's Manage Extension Shortcuts."
+  },
+  "commandOpenDownloads": {
+    "message": "Open the Downloads page",
+    "description": "Name of a keyboard shortcut, shown in Firefox's Manage Extension Shortcuts."
   }
 }

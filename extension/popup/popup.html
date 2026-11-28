@@ -31,6 +31,7 @@
         <div class="workspace-utilities" role="group" aria-label="Account and integrations">
           <button id="sync-button" class="utility-button" type="button" aria-label="Account" title="Account and sync" disabled><svg aria-hidden="true" viewBox="0 0 20 20"><circle cx="10" cy="6" r="3"/><path d="M4 17v-2a6 6 0 0 1 12 0v2"/></svg></button>
           <button id="integrations-button" class="utility-button" type="button" aria-label="Integrations" title="External connections" disabled><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M7 2v4m6-4v4M5 6h10v3a5 5 0 0 1-10 0V6Zm5 8v4"/></svg></button>
+          <button id="settings-button" class="utility-button" type="button" aria-label="Settings" title="Settings"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M8.6 4.3 8.9 2.5 11.1 2.5 11.4 4.3 13.1 5 14.5 3.9 16.1 5.5 15 6.9 15.7 8.6 17.5 8.9 17.5 11.1 15.7 11.4 15 13.1 16.1 14.5 14.5 16.1 13.1 15 11.4 15.7 11.1 17.5 8.9 17.5 8.6 15.7 6.9 15 5.5 16.1 3.9 14.5 5 13.1 4.3 11.4 2.5 11.1 2.5 8.9 4.3 8.6 5 6.9 3.9 5.5 5.5 3.9 6.9 5Z"/><circle cx="10" cy="10" r="2.6"/></svg></button>
         </div>
       </header>
 
@@ -116,6 +117,11 @@
           <div id="instagram-collection-tabs" class="collection-tabs" role="group" aria-label="Instagram collection" hidden></div>
           <button id="instagram-collections-button" class="toolbar-button instagram-collections-button" type="button" title="Collect the profile owner's active story and highlights" hidden>Stories &amp; highlights</button>
           <button id="sidebar-follow-button" class="toolbar-button sidebar-follow-button" type="button" title="Allow the Sidebar to follow every active webpage" hidden>Enable auto-follow</button>
+        </div>
+        <div id="stream-strip" class="stream-strip" hidden>
+          <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="m8.5 7.5 4 2.5-4 2.5Z"/></svg>
+          <span id="stream-strip-label" class="stream-strip-label" role="status"></span>
+          <button id="stream-strip-button" class="toolbar-button" type="button" title="Choose a quality and save the stream as one video file">Download video…</button>
         </div>
         <strong id="summary-label" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">0 media files</strong>
       </section>
@@ -371,6 +377,7 @@
     <script src="../shared/integrations.js"></script>
     <script src="../shared/streams.js"></script>
     <script src="../shared/stream-detect.js"></script>
+    <script src="../shared/stream-catcher.js"></script>
     <script src="../stream/launcher.js"></script>
     <script src="popup.js"></script>
   </body>
