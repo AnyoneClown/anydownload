@@ -210,7 +210,7 @@ Configure the repository secrets `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` before re
 
 ## Store listing and screenshots
 
-The add-on's page on addons.mozilla.org is kept in `amo/`: `listing.json` holds the summary, tags and screenshot captions, and `description.*.md` the description in each language. To change the page, edit those files, then run the **Update AMO listing** workflow from the Actions tab. It uses the same AMO credentials as a release; `npm run amo:listing -- --dry-run` checks the files locally without sending anything.
+The add-on's page on addons.mozilla.org is kept in `amo/`: `listing.json` holds the summary, tags and screenshot captions, and `description.*.md` the description in each language. To change the page, edit those files, then run the **Update AMO listing** workflow from the Actions tab. It uses the same AMO credentials as a release; `npm run amo:listing -- --dry-run` checks the files locally without sending anything. AMO allows an author 3 changes a minute, 10 an hour and 24 a day, so the workflow sleeps between changes, keeps screenshots that are already on the page, and continues where it stopped when it is run again. After retaking screenshots, start it with **Upload every screenshot again**.
 
 `npm run screenshots` retakes `docs/screenshots/` in a headless Firefox (ffmpeg and Python 3.9+ required). It opens the extension on a demo site served from your computer, whose photos are downloaded once from picsum.photos. Run it after a visible change to the interface, then update the listing. `docs/screenshots/social-preview.jpg` is the repository's social preview; GitHub only accepts it through **Settings → General → Social preview**.
 

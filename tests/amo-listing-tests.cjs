@@ -92,8 +92,13 @@ assert.notEqual(Listing.createToken("user:1:2", "secret"), Listing.createToken("
     return answer({});
   }
   const lines = [];
-  await Listing.syncListing({ listing, issuer: "user:1:2", secret: "secret", api: "https://amo.test/api/v5/", fetch: fakeFetch, log: (line) => lines.push(line) });
   const base = "https://amo.test/api/v5/addons/addon/page-image-downloader%40local.invalid/";
+  const run = (extra) => Listing.syncListing({
+    listing, issuer: "user:1:2", secret: "secret", api: "https://amo.test/api/v5/", fetch: fakeFetch, log: (line) => lines.push(line), ...extra
+  });
+
+  // Replacing everything: text, then old screenshots out and all new ones in.
+  await run({ replaceScreenshots: true });
   assert.equal(calls.every((call) => call.authorized), true, "Every request is signed");
   assert.deepEqual(calls.slice(0, 5).map((call) => `${call.method} ${call.url}`), [
     "GET https://amo.test/api/v5/addons/tags/", `GET ${base}`, `PATCH ${base}`, `DELETE ${base}previews/7/`, `DELETE ${base}previews/8/`
@@ -112,7 +117,31 @@ assert.notEqual(Listing.createToken("user:1:2", "secret"), Listing.createToken("
     body: { position: 0, caption: listing.screenshots[0].caption }
   });
   assert.equal(uploads[uploads.length - 1].body.position, listing.screenshots.length - 1);
-  assert.equal(lines.length, 2 + listing.screenshots.length);
+
+  // By default the screenshots already there are kept: the two existing ones
+  // only get their captions, and the missing ones are uploaded.
+  calls.length = 0;
+  await run({ text: false });
+  const changes = calls.filter((call) => call.method !== "GET");
+  assert.deepEqual(changes.slice(0, 2).map((call) => `${call.method} ${call.url}`), [`PATCH ${base}previews/7/`, `PATCH ${base}previews/8/`]);
+  assert.deepEqual(changes[0].body, { position: 0, caption: listing.screenshots[0].caption });
+  assert.equal(changes.filter((call) => call.method === "POST").length, listing.screenshots.length - 2);
+  assert.equal(changes.some((call) => call.method === "DELETE" || call.url === base), false);
+
+  // A listing that already matches is left alone.
+  calls.length = 0;
+  const complete = listing.screenshots.map((shot, index) => ({ id: index + 1, position: index, caption: shot.caption }));
+  await Listing.syncListing({
+    listing, issuer: "a", secret: "b", api: "https://amo.test/api/v5", text: false,
+    fetch: async (url, options) => {
+      calls.push(options.method);
+      return new Response(JSON.stringify(url.endsWith("/tags/") ? listing.fields.tags : { previews: complete.concat({ id: 99, position: 99, caption: null }) }));
+    }
+  });
+  assert.deepEqual(calls, ["GET", "GET", "DELETE"], "Only the extra screenshot is removed");
+  calls.length = 0;
+  await run({ screenshots: false });
+  assert.deepEqual(calls.map((call) => call.method), ["GET", "GET", "PATCH"]);
 
   // A tag AMO does not know stops the run before anything is changed.
   calls.length = 0;
@@ -150,10 +179,14 @@ assert.notEqual(Listing.createToken("user:1:2", "secret"), Listing.createToken("
   });
   assert.deepEqual(waits, [59000, 11000]);
   assert.equal(new Set(patches).size, 3, "A repeated request is signed again");
+  // A wait as long as the daily limit is not slept through.
   await assert.rejects(Listing.syncListing({
-    listing: { addon: "x@y.z", fields: {}, screenshots: null }, issuer: "a", secret: "b", api: "https://amo.test/api/v5", sleep: async () => {},
-    fetch: async () => new Response('{"detail":"Request was throttled."}', { status: 429 })
-  }), /HTTP 429/, "It gives up after a few waits");
+    listing: { addon: "x@y.z", fields: { summary: { "en-US": "Text" } }, screenshots: null }, issuer: "a", secret: "b", api: "https://amo.test/api/v5",
+    sleep: async () => assert.fail("must not wait"),
+    fetch: async (_url, options) => (options.method === "PATCH"
+      ? new Response('{"detail":"Request was throttled. Expected available in 40000 seconds."}', { status: 429 })
+      : new Response("{}"))
+  }), /asked to wait 667 min\. Run this again later/);
 
   console.log("All AMO listing checks passed.");
 })().catch((error) => {
