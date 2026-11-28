@@ -153,6 +153,15 @@ assert.notEqual(Listing.createToken("user:1:2", "secret"), Listing.createToken("
   assert.deepEqual(interrupted.calls.filter((call) => call.url.endsWith("previews/64/"))[0].body, { position: 3, caption: listing.screenshots[3].caption });
   assert.equal(interrupted.matches(), true);
 
+  // Screenshots added by hand on the website, in another order and with only
+  // an English caption, are recognised: they get the missing translation and
+  // their place, and nothing is uploaded again.
+  const byHand = fakeAmo(listing.screenshots.map((shot, index) => ({ id: 50 - index, position: count - 1 - index, caption: { "en-US": shot.caption["en-US"] } })));
+  await byHand.run({ text: false });
+  assert.equal(byHand.changes().every((change) => change.startsWith("PATCH previews/")), true);
+  assert.equal(byHand.changes().length, count);
+  assert.equal(byHand.matches(), true);
+
   // A listing that already matches only loses a screenshot it does not list.
   const complete = fakeAmo(listing.screenshots.map((shot, index) => ({ id: index + 1, position: index, caption: shot.caption })).concat({ id: 99, position: 99 }));
   await complete.run({ text: false });

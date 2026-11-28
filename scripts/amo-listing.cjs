@@ -221,7 +221,8 @@ async function syncListing(options) {
       Object.entries(shot.caption).every(([locale, text]) => preview.caption[locale] === text);
     // Every change counts against AMO's limits, so screenshots already on the
     // listing are kept; --replace-screenshots sends them all again after the
-    // images themselves changed. A screenshot is recognised by its caption.
+    // images themselves changed. A screenshot is recognised by its caption in
+    // any one language, so one captioned by hand on the website is kept too.
     // One without a known caption is an upload this script did not finish, and
     // those were made in listing order, so the oldest is the first one missing.
     let existing = (current.previews || []).slice().sort((first, second) => first.id - second.id);
@@ -235,7 +236,8 @@ async function syncListing(options) {
     const placed = shots.map(() => null);
     const unrecognised = [];
     for (const preview of existing) {
-      const index = shots.findIndex((shot, position) => !placed[position] && hasCaption(preview, shot));
+      const index = shots.findIndex((shot, position) => !placed[position] && isRecord(preview.caption) &&
+        Object.entries(shot.caption || {}).some(([locale, text]) => preview.caption[locale] === text));
       if (index >= 0) {
         placed[index] = preview;
       } else {
