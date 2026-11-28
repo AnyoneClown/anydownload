@@ -1,0 +1,71 @@
+{
+  "addon": "page-image-downloader@local.invalid",
+  "fields": {
+    "name": {
+      "uk": "AnyDownload — завантажувач медіа"
+    },
+    "summary": {
+      "en-US": "Save the photos and videos from any page in bulk. Finds full-size images, video files and HLS/DASH streams, lets you preview and filter them, and downloads them to a folder or a ZIP. Instagram collections, page trackers, optional yt-dlp engine.",
+      "uk": "Зберігайте фото й відео з будь-якої сторінки гуртом. Знаходить повнорозмірні зображення, відеофайли й потоки HLS/DASH, дає їх переглянути та відфільтрувати й завантажує в теку або ZIP. Колекції Instagram, трекери сторінок, додатковий рушій yt-dlp."
+    },
+    "description": {
+      "en-US": { "file": "description.en-US.md" },
+      "uk": { "file": "description.uk.md" }
+    },
+    "homepage": {
+      "en-US": "https://github.com/AnyoneClown/anydownload"
+    },
+    "tags": ["download", "video downloader", "streaming", "youtube", "social media"]
+  },
+  "screenshots": [
+    {
+      "file": "../docs/screenshots/01-media-manager.jpg",
+      "caption": {
+        "en-US": "Every photo and video on the page in one place, ready to download in bulk.",
+        "uk": "Усі фото й відео зі сторінки в одному місці, готові до масового завантаження."
+      }
+    },
+    {
+      "file": "../docs/screenshots/02-popup.jpg",
+      "caption": {
+        "en-US": "Open AnyDownload from the toolbar on any page.",
+        "uk": "Відкривайте AnyDownload з панелі інструментів на будь-якій сторінці."
+      }
+    },
+    {
+      "file": "../docs/screenshots/05-streaming-video.jpg",
+      "caption": {
+        "en-US": "Save HLS and DASH streaming video as one MP4 file in the quality you choose.",
+        "uk": "Зберігайте потокове відео HLS і DASH одним MP4-файлом у вибраній якості."
+      }
+    },
+    {
+      "file": "../docs/screenshots/04-filters.jpg",
+      "caption": {
+        "en-US": "Filter by type, format, size and orientation. Photos only hides icons and logos.",
+        "uk": "Фільтри за типом, форматом, розміром та орієнтацією. «Лише фото» ховає значки й логотипи."
+      }
+    },
+    {
+      "file": "../docs/screenshots/03-preview.jpg",
+      "caption": {
+        "en-US": "Preview the full-size file before you download it.",
+        "uk": "Переглядайте повнорозмірний файл перед завантаженням."
+      }
+    },
+    {
+      "file": "../docs/screenshots/07-downloads.jpg",
+      "caption": {
+        "en-US": "A download queue with pause, automatic retries and history.",
+        "uk": "Черга завантажень із паузою, автоматичними повторами та історією."
+      }
+    },
+    {
+      "file": "../docs/screenshots/06-trackers.jpg",
+      "caption": {
+        "en-US": "Trackers check a page on a schedule and review, announce or download new media.",
+        "uk": "Трекери перевіряють сторінку за розкладом і додають нові медіа до перегляду, сповіщають або завантажують."
+      }
+    }
+  ]
+}

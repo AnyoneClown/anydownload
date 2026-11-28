@@ -1,0 +1,242 @@
+#!/usr/bin/env node
+"use strict";
+
+// Update the add-on's page on addons.mozilla.org from amo/listing.json: its
+// summary, description, homepage, tags and screenshots. The texts and images
+// live in the repository so a change to the listing is reviewed like code.
+//
+//   node scripts/amo-listing.cjs --dry-run   check the files and print the plan
+//   node scripts/amo-listing.cjs             apply it (needs WEB_EXT_API_KEY and
+//                                            WEB_EXT_API_SECRET, the same AMO API
+//                                            credentials web-ext sign uses)
+//
+// Screenshots are replaced as a set: the ones on the listing are removed and
+// the ones in listing.json uploaded in order.
+
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const ROOT = path.resolve(__dirname, "..");
+const DEFAULT_LISTING = path.join(ROOT, "amo", "listing.json");
+const DEFAULT_API = "https://addons.mozilla.org/api/v5";
+const LIMITS = Object.freeze({
+  summary: 250,
+  caption: 280,
+  tags: 10,
+  screenshots: 10,
+  screenshotBytes: 4 * 1024 * 1024
+});
+const IMAGE_TYPES = Object.freeze({ ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png" });
+
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function translated(value, name, directory) {
+  if (!isRecord(value) || !Object.keys(value).length) {
+    throw new Error(`${name} must list its text by language, for example {"en-US": "…"}.`);
+  }
+  const result = {};
+  for (const [locale, entry] of Object.entries(value)) {
+    if (!/^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(locale)) {
+      throw new Error(`${name} has an invalid language code: ${locale}`);
+    }
+    let text = entry;
+    if (isRecord(entry) && typeof entry.file === "string") {
+      const file = path.resolve(directory, entry.file);
+      if (!file.startsWith(directory + path.sep)) {
+        throw new Error(`${name}.${locale} must be a file next to the listing.`);
+      }
+      text = fs.readFileSync(file, "utf8").trim();
+    }
+    if (typeof text !== "string" || !text.trim()) {
+      throw new Error(`${name}.${locale} is empty.`);
+    }
+    result[locale] = text;
+  }
+  return result;
+}
+
+function readListing(file = DEFAULT_LISTING) {
+  const directory = path.dirname(path.resolve(file));
+  const source = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (!isRecord(source) || typeof source.addon !== "string" || !/^[\w.@{}-]{3,100}$/.test(source.addon)) {
+    throw new Error("listing.json needs the add-on's id or slug in \"addon\".");
+  }
+  const fields = {};
+  const given = isRecord(source.fields) ? source.fields : {};
+  for (const name of ["name", "summary", "description", "homepage"]) {
+    if (given[name] !== undefined) {
+      fields[name] = translated(given[name], name, directory);
+    }
+  }
+  for (const [locale, text] of Object.entries(fields.summary || {})) {
+    if (text.length > LIMITS.summary) {
+      throw new Error(`The ${locale} summary has ${text.length} characters; the limit is ${LIMITS.summary}.`);
+    }
+  }
+  for (const [locale, url] of Object.entries(fields.homepage || {})) {
+    if (!/^https:\/\/[^\s]+$/.test(url)) {
+      throw new Error(`The ${locale} homepage must be an https address.`);
+    }
+  }
+  if (given.tags !== undefined) {
+    if (!Array.isArray(given.tags) || given.tags.length > LIMITS.tags ||
+      given.tags.some((tag) => typeof tag !== "string" || !tag.trim()) || new Set(given.tags).size !== given.tags.length) {
+      throw new Error(`"tags" must be up to ${LIMITS.tags} different tag names.`);
+    }
+    fields.tags = given.tags.slice();
+  }
+  const screenshots = [];
+  const listed = source.screenshots === undefined ? null : source.screenshots;
+  if (listed !== null) {
+    if (!Array.isArray(listed) || listed.length > LIMITS.screenshots) {
+      throw new Error(`"screenshots" must be a list of up to ${LIMITS.screenshots} images.`);
+    }
+    for (const entry of listed) {
+      if (!isRecord(entry) || typeof entry.file !== "string") {
+        throw new Error("Every screenshot needs a \"file\".");
+      }
+      const imagePath = path.resolve(directory, entry.file);
+      if (!imagePath.startsWith(ROOT + path.sep)) {
+        throw new Error(`${entry.file} is outside the repository.`);
+      }
+      const type = IMAGE_TYPES[path.extname(imagePath).toLowerCase()];
+      if (!type) {
+        throw new Error(`${entry.file} must be a JPEG or PNG image.`);
+      }
+      const bytes = fs.readFileSync(imagePath);
+      if (!bytes.length || bytes.length > LIMITS.screenshotBytes) {
+        throw new Error(`${entry.file} must be between 1 byte and ${LIMITS.screenshotBytes / 1024 / 1024} MiB.`);
+      }
+      const caption = entry.caption === undefined ? null : translated(entry.caption, `${entry.file} caption`, directory);
+      for (const [locale, text] of Object.entries(caption || {})) {
+        if (text.length > LIMITS.caption) {
+          throw new Error(`The ${locale} caption of ${entry.file} is longer than ${LIMITS.caption} characters.`);
+        }
+      }
+      screenshots.push({ name: path.basename(imagePath), type, bytes, caption });
+    }
+  }
+  return { addon: source.addon, fields, screenshots: listed === null ? null : screenshots };
+}
+
+function base64url(value) {
+  return Buffer.from(value).toString("base64url");
+}
+
+// AMO accepts a short-lived HS256 token made from the API key and secret.
+function createToken(issuer, secret, nowSeconds = Math.floor(Date.now() / 1000), nonce = crypto.randomUUID()) {
+  const head = base64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const body = base64url(JSON.stringify({ iss: issuer, jti: nonce, iat: nowSeconds, exp: nowSeconds + 60 }));
+  const signature = crypto.createHmac("sha256", secret).update(`${head}.${body}`).digest("base64url");
+  return `${head}.${body}.${signature}`;
+}
+
+function describe(listing) {
+  const lines = [`Add-on: ${listing.addon}`];
+  for (const [name, value] of Object.entries(listing.fields)) {
+    if (Array.isArray(value)) {
+      lines.push(`${name}: ${value.join(", ")}`);
+    } else {
+      for (const [locale, text] of Object.entries(value)) {
+        lines.push(`${name} [${locale}]: ${text.length} characters`);
+      }
+    }
+  }
+  if (listing.screenshots) {
+    lines.push(`screenshots: ${listing.screenshots.length} (replacing the ones on the listing)`);
+    listing.screenshots.forEach((shot, index) => lines.push(`  ${index + 1}. ${shot.name}, ${(shot.bytes.length / 1024).toFixed(0)} KiB`));
+  }
+  return lines;
+}
+
+async function syncListing(options) {
+  const { listing, issuer, secret } = options;
+  const api = String(options.api || DEFAULT_API).replace(/\/+$/, "");
+  const fetchImpl = options.fetch || fetch;
+  const log = options.log || (() => {});
+  if (!issuer || !secret) {
+    throw new Error("WEB_EXT_API_KEY and WEB_EXT_API_SECRET are required.");
+  }
+  const base = `${api}/addons/addon/${encodeURIComponent(listing.addon)}/`;
+
+  async function call(method, url, body) {
+    const headers = { Authorization: `JWT ${createToken(issuer, secret)}`, Accept: "application/json" };
+    let payload;
+    if (body instanceof FormData) {
+      payload = body;
+    } else if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      payload = JSON.stringify(body);
+    }
+    const response = await fetchImpl(url, { method, headers, body: payload, signal: AbortSignal.timeout(120000) });
+    const text = await response.text();
+    if (!response.ok) {
+      throw new Error(`${method} ${url} answered HTTP ${response.status}: ${text.slice(0, 1000)}`);
+    }
+    return text ? JSON.parse(text) : null;
+  }
+
+  if (listing.fields.tags) {
+    const allowed = await call("GET", `${api}/addons/tags/`);
+    const unknown = listing.fields.tags.filter((tag) => !allowed.includes(tag));
+    if (unknown.length) {
+      throw new Error(`AMO does not have these tags: ${unknown.join(", ")}`);
+    }
+  }
+  const current = await call("GET", base);
+  if (Object.keys(listing.fields).length) {
+    await call("PATCH", base, listing.fields);
+    log(`Updated ${Object.keys(listing.fields).join(", ")}.`);
+  }
+  if (listing.screenshots) {
+    for (const preview of current.previews || []) {
+      await call("DELETE", `${base}previews/${preview.id}/`);
+    }
+    log(`Removed ${(current.previews || []).length} old screenshot(s).`);
+    for (const [index, shot] of listing.screenshots.entries()) {
+      const form = new FormData();
+      form.append("image", new Blob([shot.bytes], { type: shot.type }), shot.name);
+      const created = await call("POST", `${base}previews/`, form);
+      const details = { position: index };
+      if (shot.caption) {
+        details.caption = shot.caption;
+      }
+      await call("PATCH", `${base}previews/${created.id}/`, details);
+      log(`Uploaded ${shot.name}.`);
+    }
+  }
+  return true;
+}
+
+async function main(argv) {
+  const dryRun = argv.includes("--dry-run");
+  const fileArgument = argv.find((value) => value.startsWith("--listing="));
+  const listing = readListing(fileArgument ? path.resolve(fileArgument.slice("--listing=".length)) : DEFAULT_LISTING);
+  for (const line of describe(listing)) {
+    console.log(line);
+  }
+  if (dryRun) {
+    console.log("Dry run: nothing was sent.");
+    return;
+  }
+  await syncListing({
+    listing,
+    api: process.env.AMO_API_URL,
+    issuer: process.env.WEB_EXT_API_KEY,
+    secret: process.env.WEB_EXT_API_SECRET,
+    log: (line) => console.log(line)
+  });
+  console.log("The listing is up to date.");
+}
+
+if (require.main === module) {
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(error.message || error);
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { LIMITS, createToken, describe, readListing, syncListing };

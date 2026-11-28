@@ -31,6 +31,8 @@ The video engine's runtime is not in the repository. `npm run engine:fetch` inst
 
 `npm run check:streams` drives the Streaming video page in a real Firefox against streams generated locally with ffmpeg. With the engine installed, web-ext lint reports warnings for the sandbox policy, the three manifest keys older Firefox versions ignore, and Pyodide's own files; it must report no errors.
 
+`npm run screenshots` retakes `docs/screenshots/` (used by `README.md` and the AMO listing) in a headless Firefox on a local demo site. The AMO listing's text and screenshot list live in `amo/`; the manually started **Update AMO listing** workflow sends them with `scripts/amo-listing.cjs`. A release does not change the listing.
+
 Preserve minimal permissions, strict validation, bounded storage/network work, and normal/private-context separation. Streaming video requests host access per site at the moment of use; only turning on the video engine asks for all websites.
 
 Interface text goes through `t()`, `tn()` or `localize()` from `extension/shared/i18n.js` and needs a Ukrainian entry in `extension/locales/uk.js`; `npm run i18n` reports what is missing. Functions injected into web pages and `extension/shared/` modules keep plain English text, which pages translate with `localize()` when they show it. See **Localization** in `README.md`.

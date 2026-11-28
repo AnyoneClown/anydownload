@@ -1,4 +1,49 @@
-# AnyDownload
+<p align="center">
+  <img src="extension/icons/image-downloader-illustrated-v2-96.png" width="80" height="80" alt="">
+</p>
+
+<h1 align="center">AnyDownload</h1>
+
+<p align="center">
+  <b>Every photo and video on a page, in one click.</b><br>
+  A media downloader for Firefox on desktop and Android.
+</p>
+
+<p align="center">
+  <a href="https://addons.mozilla.org/firefox/addon/anydownload-media-downloader/"><img src="https://img.shields.io/amo/v/anydownload-media-downloader?label=Firefox%20Add-ons&color=c4532d" alt="Version on Firefox Add-ons"></a>
+  <a href="https://addons.mozilla.org/firefox/addon/anydownload-media-downloader/"><img src="https://img.shields.io/amo/users/anydownload-media-downloader?color=c4532d" alt="Users"></a>
+  <a href="https://github.com/AnyoneClown/anydownload/actions/workflows/ci.yml"><img src="https://github.com/AnyoneClown/anydownload/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/AnyoneClown/anydownload?color=4b5563" alt="MIT licence"></a>
+</p>
+
+<p align="center">
+  <a href="https://addons.mozilla.org/firefox/addon/anydownload-media-downloader/"><b>Install from Firefox Add-ons →</b></a>
+</p>
+
+![The media manager lists every photo and video found on a page](docs/screenshots/01-media-manager.jpg)
+
+## What it does
+
+AnyDownload finds the photos and videos on the page you are looking at and saves them in bulk. Open it from the toolbar or the Firefox Sidebar, pick what you want, and choose **Download**.
+
+- **Full-size images and video files.** It prefers the original when a page shows a thumbnail that links to it. **Photos only** hides icons, logos and tracking pixels, and you can filter by type, format, size and orientation.
+- **Streaming video.** It saves HLS (`.m3u8`) and DASH (`.mpd`) streams as one MP4 file with sound, in the quality you choose. An optional video engine runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) inside Firefox for sites that do not show their streams, including YouTube. Streams protected by DRM and live broadcasts are refused.
+- **Bulk downloads.** A queue with pause, resume, automatic retries and history; a folder and filename template of your choice; images as one ZIP archive.
+- **Whole pages and collections.** **Load entire page** scrolls a page and follows its Load more and Next links. Instagram posts, profiles, stories and highlights have their own collectors.
+- **Trackers.** Check a page on a schedule and add new media to a review list, get a notification, or download it.
+- **Minimal access.** It works on a page only when you open it there and asks for access to a site when a feature needs it. Collections, history and settings stay in Firefox, and private windows keep their data separate.
+
+The interface is in English and Ukrainian.
+
+## Screenshots
+
+| | |
+| --- | --- |
+| ![The toolbar popup over a photo page](docs/screenshots/02-popup.jpg) Open it from the toolbar on any page | ![Downloading an HLS stream in 1080p](docs/screenshots/05-streaming-video.jpg) Save streaming video as one MP4 |
+| ![Filters for format, size and orientation](docs/screenshots/04-filters.jpg) Filter by type, format, size and orientation | ![A full-size preview of one photo](docs/screenshots/03-preview.jpg) Preview before you download |
+| ![The download queue with files in progress](docs/screenshots/07-downloads.jpg) A queue with pause, retries and history | ![Three trackers and their review list](docs/screenshots/06-trackers.jpg) Trackers watch pages for new media |
+
+The screenshots are taken on a demo site by `npm run screenshots`; see [the photo credits](docs/screenshots/CREDITS.md).
 
 ## Launch locally
 
@@ -162,6 +207,12 @@ git push origin "v${release_version}"
 ```
 
 Configure the repository secrets `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` before releasing. The [release workflow](.github/workflows/release.yml) tests, lints, builds, submits the listed update to AMO, and publishes the GitHub release with the ZIP and checksum. Firefox distributes the update after Mozilla approval; the GitHub ZIP is unsigned.
+
+## Store listing and screenshots
+
+The add-on's page on addons.mozilla.org is kept in `amo/`: `listing.json` holds the summary, tags and screenshot captions, and `description.*.md` the description in each language. To change the page, edit those files, then run the **Update AMO listing** workflow from the Actions tab. It uses the same AMO credentials as a release; `npm run amo:listing -- --dry-run` checks the files locally without sending anything.
+
+`npm run screenshots` retakes `docs/screenshots/` in a headless Firefox (ffmpeg and Python 3.9+ required). It opens the extension on a demo site served from your computer, whose photos are downloaded once from picsum.photos. Run it after a visible change to the interface, then update the listing. `docs/screenshots/social-preview.jpg` is the repository's social preview; GitHub only accepts it through **Settings → General → Social preview**.
 
 ## Service setup
 

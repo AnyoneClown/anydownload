@@ -4,6 +4,10 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- The add-on's short description now mentions streaming video.
+
 ## [1.31.0] - 2026-11-28
 
 ### Added
