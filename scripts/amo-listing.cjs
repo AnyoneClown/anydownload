@@ -9,9 +9,14 @@
 //   node scripts/amo-listing.cjs             apply it (needs WEB_EXT_API_KEY and
 //                                            WEB_EXT_API_SECRET, the same AMO API
 //                                            credentials web-ext sign uses)
+//   --text-only / --screenshots-only         send one part
+//   --replace-screenshots                    upload every image again; without it
+//                                            images already on the listing are kept
+//                                            and only missing ones and captions sent
 //
-// Screenshots are replaced as a set: the ones on the listing are removed and
-// the ones in listing.json uploaded in order.
+// AMO limits an author to 3 changes a minute, 10 an hour and 24 a day, and a
+// release uses some of them. The script waits when told to and can be run
+// again after it stops: it continues where it stopped.
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -26,8 +31,9 @@ const LIMITS = Object.freeze({
   tags: 10,
   screenshots: 10,
   screenshotBytes: 4 * 1024 * 1024,
-  throttleRetries: 5,
-  throttleWaitSeconds: 300
+  throttleRetries: 8,
+  // The longest wait worth sleeping through is the hourly limit.
+  throttleWaitSeconds: 3900
 });
 const IMAGE_TYPES = Object.freeze({ ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png" });
 
@@ -148,7 +154,7 @@ function describe(listing) {
     }
   }
   if (listing.screenshots) {
-    lines.push(`screenshots: ${listing.screenshots.length} (replacing the ones on the listing)`);
+    lines.push(`screenshots: ${listing.screenshots.length}`);
     listing.screenshots.forEach((shot, index) => lines.push(`  ${index + 1}. ${shot.name}, ${(shot.bytes.length / 1024).toFixed(0)} KiB`));
   }
   return lines;
@@ -177,10 +183,15 @@ async function syncListing(options) {
     }
     const response = await fetchImpl(url, { method, headers, body: payload, signal: AbortSignal.timeout(120000) });
     const text = await response.text();
-    if (response.status === 429 && attempt < LIMITS.throttleRetries) {
-      // AMO limits how often an add-on may be changed and says how long to wait.
+    if (response.status === 429) {
+      // AMO lets an author change an add-on 3 times a minute, 10 times an
+      // hour and 24 times a day, and says how long to wait.
       const stated = Number(response.headers.get("Retry-After")) || Number((/in (\d+) seconds?/.exec(text) || [])[1]) || 60;
-      const seconds = Math.min(Math.max(stated, 1), LIMITS.throttleWaitSeconds) + 2;
+      if (stated > LIMITS.throttleWaitSeconds || attempt >= LIMITS.throttleRetries) {
+        throw new Error(`AMO's limit for changes is used up; it asked to wait ${Math.ceil(stated / 60)} min. ` +
+          "Run this again later: it continues where it stopped.");
+      }
+      const seconds = Math.max(stated, 1) + 2;
       log(`AMO asked to wait ${seconds} s before the next change.`);
       await sleep(seconds * 1000);
       return call(method, url, body, attempt + 1);
@@ -199,25 +210,41 @@ async function syncListing(options) {
     }
   }
   const current = await call("GET", base);
-  if (Object.keys(listing.fields).length) {
+  if (options.text !== false && Object.keys(listing.fields).length) {
     await call("PATCH", base, listing.fields);
     log(`Updated ${Object.keys(listing.fields).join(", ")}.`);
   }
-  if (listing.screenshots) {
-    for (const preview of current.previews || []) {
+  if (options.screenshots !== false && listing.screenshots) {
+    // Every change counts against AMO's limits, so screenshots already on the
+    // listing are kept and matched by position; --replace-screenshots sends
+    // them all again after the images themselves changed.
+    let existing = (current.previews || []).slice().sort((first, second) => first.position - second.position);
+    const stale = options.replaceScreenshots ? existing : existing.slice(listing.screenshots.length);
+    for (const preview of stale) {
       await call("DELETE", `${base}previews/${preview.id}/`);
     }
-    log(`Removed ${(current.previews || []).length} old screenshot(s).`);
+    if (stale.length) {
+      log(`Removed ${stale.length} screenshot(s).`);
+    }
+    existing = existing.filter((preview) => !stale.includes(preview));
     for (const [index, shot] of listing.screenshots.entries()) {
-      const form = new FormData();
-      form.append("image", new Blob([shot.bytes], { type: shot.type }), shot.name);
-      const created = await call("POST", `${base}previews/`, form);
-      const details = { position: index };
-      if (shot.caption) {
-        details.caption = shot.caption;
+      let preview = existing[index];
+      if (!preview) {
+        const form = new FormData();
+        form.append("image", new Blob([shot.bytes], { type: shot.type }), shot.name);
+        preview = await call("POST", `${base}previews/`, form);
+        log(`Uploaded ${shot.name}.`);
       }
-      await call("PATCH", `${base}previews/${created.id}/`, details);
-      log(`Uploaded ${shot.name}.`);
+      const caption = isRecord(preview.caption) ? preview.caption : {};
+      const captionDiffers = Object.entries(shot.caption || {}).some(([locale, text]) => caption[locale] !== text);
+      if (captionDiffers || preview.position !== index) {
+        const details = { position: index };
+        if (shot.caption) {
+          details.caption = shot.caption;
+        }
+        await call("PATCH", `${base}previews/${preview.id}/`, details);
+        log(`Set the caption and place of ${shot.name}.`);
+      }
     }
   }
   return true;
@@ -239,6 +266,9 @@ async function main(argv) {
     api: process.env.AMO_API_URL,
     issuer: process.env.WEB_EXT_API_KEY,
     secret: process.env.WEB_EXT_API_SECRET,
+    text: !argv.includes("--screenshots-only"),
+    screenshots: !argv.includes("--text-only"),
+    replaceScreenshots: argv.includes("--replace-screenshots"),
     log: (line) => console.log(line)
   });
   console.log("The listing is up to date.");

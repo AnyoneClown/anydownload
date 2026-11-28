@@ -10,6 +10,18 @@ on:
         description: Only check the files and print what would be sent
         type: boolean
         default: false
+      part:
+        description: What to send
+        type: choice
+        options:
+          - text and screenshots
+          - text only
+          - screenshots only
+        default: text and screenshots
+      replace_screenshots:
+        description: Upload every screenshot again (after retaking them)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,8 +34,9 @@ jobs:
   listing:
     name: Update the add-on's page
     runs-on: ubuntu-latest
-    # AMO allows about one screenshot upload a minute.
-    timeout-minutes: 30
+    # AMO allows an author 3 changes a minute and 10 an hour; the script
+    # sleeps until the next one is allowed.
+    timeout-minutes: 300
 
     steps:
       - name: Check out source
@@ -45,4 +58,13 @@ jobs:
         env:
           WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
           WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
-        run: node scripts/amo-listing.cjs
+          PART: ${{ inputs.part }}
+          REPLACE: ${{ inputs.replace_screenshots }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          options=()
+          if [[ "${PART}" == "text only" ]]; then options+=(--text-only); fi
+          if [[ "${PART}" == "screenshots only" ]]; then options+=(--screenshots-only); fi
+          if [[ "${REPLACE}" == "true" ]]; then options+=(--replace-screenshots); fi
+          node scripts/amo-listing.cjs "${options[@]}"
