@@ -4,7 +4,7 @@
     "description": "Name of the extension, shown in the add-ons manager."
   },
   "extensionDescription": {
-    "message": "Завантажуйте й відстежуйте медіа зі сторінок, колекції Instagram і прості відео YouTube з надійними чергами завантажень.",
+    "message": "Завантажуйте фото й відео зі сторінок гуртом: повнорозмірні зображення, потокове відео HLS/DASH, Instagram, ZIP і трекери.",
     "description": "Short description of the extension."
   },
   "actionTitle": {

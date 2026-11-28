@@ -4,7 +4,7 @@
     "description": "Name of the extension, shown in the add-ons manager."
   },
   "extensionDescription": {
-    "message": "Download and track page media, Instagram collections, and basic progressive YouTube videos with safe bulk queues.",
+    "message": "Download photos and videos from any page in bulk: full-size images, HLS/DASH streaming video, Instagram, ZIP and trackers.",
     "description": "Short description of the extension."
   },
   "actionTitle": {

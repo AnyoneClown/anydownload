@@ -13,6 +13,8 @@
     "check": "npm test && npm run lint",
     "release:version": "node scripts/set-version.cjs",
     "engine:fetch": "node scripts/fetch-video-engine.cjs",
-    "check:streams": "python3 scripts/stream-firefox-check.py"
+    "check:streams": "python3 scripts/stream-firefox-check.py",
+    "screenshots": "python3 scripts/screenshots.py",
+    "amo:listing": "node scripts/amo-listing.cjs"
   }
 }

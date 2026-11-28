@@ -1,0 +1,47 @@
+name: Update AMO listing
+
+# Sends the summary, description, tags and screenshots in amo/listing.json to
+# the add-on's page on addons.mozilla.org. Started by hand; a release does not
+# change the listing.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only check the files and print what would be sent
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amo-listing
+  cancel-in-progress: false
+
+jobs:
+  listing:
+    name: Update the add-on's page
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          # The project has no dependencies to cache, and a job holding AMO
+          # credentials should not restore a shared cache.
+          package-manager-cache: false
+
+      - name: Check the listing files
+        run: node scripts/amo-listing.cjs --dry-run
+
+      - name: Update the listing
+        if: ${{ !inputs.dry_run }}
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: node scripts/amo-listing.cjs
