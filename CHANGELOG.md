@@ -4,6 +4,8 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.31.0] - 2026-11-28
+
 ### Added
 
 - Download streaming video. **Page actions → Streaming video…** finds the HLS and DASH streams a page has requested, lets you pick a quality, and saves the video with its audio as one MP4 file. Start the video first so the page requests its stream; you can also paste a stream address.
