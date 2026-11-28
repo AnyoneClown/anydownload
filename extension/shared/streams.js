@@ -1,0 +1,357 @@
+(function attachAnyDownloadStreams(root) {
+  "use strict";
+
+  // Shared model for streaming video (HLS and DASH): limits, typed errors,
+  // strict URL and byte-range validation, and the plan the downloader runs.
+  //
+  // A plan is what the playlist and manifest parsers hand to the downloader:
+  //
+  //   {
+  //     kind: "hls" | "dash",
+  //     durationSeconds: number,
+  //     tracks: [{
+  //       type: "video" | "audio" | "muxed",
+  //       container: "ts" | "fmp4" | "webm" | "unknown",
+  //       segments: [{
+  //         url, range: null | { start, end },        // end is inclusive
+  //         duration: seconds,
+  //         init: null | { url, range },             // fMP4/WebM initialization
+  //         key: null | { url, iv },                 // AES-128: iv is 32 hex digits
+  //         discontinuity: boolean
+  //       }]
+  //     }]
+  //   }
+
+  const MIB = 1024 * 1024;
+  const LIMITS = Object.freeze({
+    MAX_URL_LENGTH: 16384,
+    MAX_PLAYLIST_BYTES: 2 * MIB,
+    MAX_MANIFEST_BYTES: 4 * MIB,
+    MAX_INDEX_BYTES: 4 * MIB,
+    MAX_VARIANTS: 64,
+    MAX_RENDITIONS: 64,
+    MAX_SEGMENTS: 8000,
+    MAX_DURATION_SECONDS: 4 * 60 * 60,
+    MAX_KEYS: 16,
+    MAX_SEGMENT_BYTES: 64 * MIB,
+    MAX_OUTPUT_BYTES: 4 * 1024 * MIB,
+    MAX_MEMORY_OUTPUT_BYTES: 512 * MIB,
+    MAX_TRACKS: 2,
+    FETCH_CONCURRENCY: 4,
+    FETCH_RETRIES: 3,
+    FETCH_TIMEOUT_MS: 60 * 1000,
+    MAX_CANDIDATES: 24,
+    MAX_JOB_AGE_MS: 10 * 60 * 1000
+  });
+
+  const ERROR_CODES = Object.freeze([
+    "cancelled", "drm", "invalid", "live", "network", "too-large", "unsupported"
+  ]);
+
+  class StreamError extends Error {
+    constructor(code, message) {
+      super(message);
+      this.name = "StreamError";
+      this.code = ERROR_CODES.includes(code) ? code : "invalid";
+    }
+  }
+
+  function fail(code, message) {
+    throw new StreamError(code, message);
+  }
+
+  // Accepts only http(s) URLs without embedded credentials. Relative
+  // references are resolved against an already validated base URL.
+  function resolveHttpUrl(value, baseUrl) {
+    if (typeof value !== "string" || !value || value.length > LIMITS.MAX_URL_LENGTH) {
+      fail("invalid", "The stream refers to a missing or overly long URL.");
+    }
+    if (/[\u0000- \u007f]/.test(value.trim()) || value !== value.trim()) {
+      fail("invalid", "The stream refers to a URL containing whitespace or control characters.");
+    }
+    let parsed;
+    try {
+      parsed = baseUrl === undefined ? new URL(value) : new URL(value, baseUrl);
+    } catch (_error) {
+      fail("invalid", "The stream refers to a URL that cannot be parsed.");
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      fail("invalid", "Only http and https stream URLs are supported.");
+    }
+    if (parsed.username || parsed.password) {
+      fail("invalid", "Stream URLs with embedded credentials are not supported.");
+    }
+    if (!parsed.hostname) {
+      fail("invalid", "The stream refers to a URL without a host.");
+    }
+    parsed.hash = "";
+    if (parsed.href.length > LIMITS.MAX_URL_LENGTH) {
+      fail("invalid", "The stream refers to an overly long URL.");
+    }
+    return parsed.href;
+  }
+
+  function isHttpUrl(value) {
+    try {
+      resolveHttpUrl(value);
+      return true;
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  // Inclusive byte range with safe-integer bounds.
+  function byteRange(start, end) {
+    if (
+      !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+      start < 0 || end < start
+    ) {
+      fail("invalid", "The stream declares an invalid byte range.");
+    }
+    if (end - start + 1 > LIMITS.MAX_SEGMENT_BYTES) {
+      fail("too-large", "A stream segment is larger than the 64 MiB per-segment limit.");
+    }
+    return Object.freeze({ start, end });
+  }
+
+  function finiteNumber(value, fallback) {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : fallback;
+  }
+
+  function boundedText(value, maximum) {
+    return String(value == null ? "" : value)
+      .replace(/[\u0000-\u001f\u007f‪-‮⁦-⁩]/g, " ")
+      .trim()
+      .slice(0, maximum);
+  }
+
+  const TRACK_TYPES = new Set(["video", "audio", "muxed"]);
+  const CONTAINERS = new Set(["ts", "fmp4", "webm", "unknown"]);
+  const HEX_IV = /^[0-9a-f]{32}$/;
+
+  function validateLocator(value, label) {
+    if (!value || typeof value !== "object") {
+      fail("invalid", `${label} is missing.`);
+    }
+    const url = resolveHttpUrl(value.url);
+    const range = value.range == null ? null : byteRange(value.range.start, value.range.end);
+    return { url, range };
+  }
+
+  // Re-validates a plan from any producer (parser, another extension context,
+  // or session storage) and enforces every size, count and duration limit.
+  function validatePlan(plan) {
+    if (!plan || typeof plan !== "object" || (plan.kind !== "hls" && plan.kind !== "dash")) {
+      fail("invalid", "The stream plan is not valid.");
+    }
+    if (!Array.isArray(plan.tracks) || !plan.tracks.length || plan.tracks.length > LIMITS.MAX_TRACKS) {
+      fail("unsupported", "A stream download needs one video track and at most one separate audio track.");
+    }
+    const keyUrls = new Set();
+    let longest = 0;
+    const tracks = plan.tracks.map((track) => {
+      if (!track || !TRACK_TYPES.has(track.type)) {
+        fail("invalid", "The stream plan contains an unknown track type.");
+      }
+      if (!Array.isArray(track.segments) || !track.segments.length) {
+        fail("invalid", "The stream has no media segments.");
+      }
+      if (track.segments.length > LIMITS.MAX_SEGMENTS) {
+        fail("too-large", `The stream has more than ${LIMITS.MAX_SEGMENTS} segments.`);
+      }
+      let duration = 0;
+      const inits = new Map();
+      const segments = track.segments.map((segment) => {
+        const locator = validateLocator(segment, "A media segment");
+        const segmentDuration = finiteNumber(segment && segment.duration, NaN);
+        if (!(segmentDuration >= 0) || segmentDuration > LIMITS.MAX_DURATION_SECONDS) {
+          fail("invalid", "A media segment declares an invalid duration.");
+        }
+        duration += segmentDuration;
+        let init = null;
+        if (segment.init != null) {
+          const initLocator = validateLocator(segment.init, "A segment initialization section");
+          const initKey = `${initLocator.url}\n${initLocator.range ? `${initLocator.range.start}-${initLocator.range.end}` : ""}`;
+          init = inits.get(initKey);
+          if (!init) {
+            init = Object.freeze(initLocator);
+            inits.set(initKey, init);
+          }
+        }
+        let key = null;
+        if (segment.key != null) {
+          const keyUrl = resolveHttpUrl(segment.key.url);
+          const iv = String(segment.key.iv || "").toLowerCase();
+          if (!HEX_IV.test(iv)) {
+            fail("invalid", "An encrypted segment declares an invalid initialization vector.");
+          }
+          keyUrls.add(keyUrl);
+          if (keyUrls.size > LIMITS.MAX_KEYS) {
+            fail("too-large", `The stream uses more than ${LIMITS.MAX_KEYS} encryption keys.`);
+          }
+          key = Object.freeze({ url: keyUrl, iv });
+        }
+        return Object.freeze({
+          url: locator.url,
+          range: locator.range,
+          duration: segmentDuration,
+          init,
+          key,
+          discontinuity: Boolean(segment.discontinuity)
+        });
+      });
+      longest = Math.max(longest, duration);
+      return Object.freeze({
+        type: track.type,
+        container: CONTAINERS.has(track.container) ? track.container : "unknown",
+        segments: Object.freeze(segments)
+      });
+    });
+    if (longest > LIMITS.MAX_DURATION_SECONDS) {
+      fail("too-large", "The stream is longer than the 4 hour limit.");
+    }
+    const videoTracks = tracks.filter((track) => track.type !== "audio").length;
+    if (videoTracks > 1) {
+      fail("unsupported", "A stream download can contain only one video track.");
+    }
+    return Object.freeze({
+      kind: plan.kind,
+      durationSeconds: longest,
+      tracks: Object.freeze(tracks)
+    });
+  }
+
+  function formatDuration(seconds) {
+    const total = Math.max(0, Math.round(finiteNumber(seconds, 0)));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const rest = total % 60;
+    const pad = (value) => String(value).padStart(2, "0");
+    return hours ? `${hours}:${pad(minutes)}:${pad(rest)}` : `${minutes}:${pad(rest)}`;
+  }
+
+  function formatBytes(value) {
+    const bytes = Math.max(0, finiteNumber(value, 0));
+    if (bytes < 1024) {
+      return `${Math.round(bytes)} B`;
+    }
+    const units = ["KiB", "MiB", "GiB", "TiB"];
+    let scaled = bytes / 1024;
+    let unit = 0;
+    while (scaled >= 1024 && unit < units.length - 1) {
+      scaled /= 1024;
+      unit += 1;
+    }
+    return `${scaled >= 100 ? scaled.toFixed(0) : scaled.toFixed(1)} ${units[unit]}`;
+  }
+
+  // "1080p · 4.2 Mbit/s" style label for a variant or representation.
+  function qualityLabel(option) {
+    const parts = [];
+    const height = finiteNumber(option && option.height, 0);
+    const width = finiteNumber(option && option.width, 0);
+    if (height > 0) {
+      const frameRate = finiteNumber(option.frameRate, 0);
+      parts.push(`${Math.round(height)}p${frameRate >= 49 ? Math.round(frameRate) : ""}`);
+    } else if (width > 0) {
+      parts.push(`${Math.round(width)}w`);
+    }
+    const bandwidth = finiteNumber(option && option.bandwidth, 0);
+    if (bandwidth > 0) {
+      parts.push(bandwidth >= 1e6
+        ? `${(bandwidth / 1e6).toFixed(1)} Mbit/s`
+        : `${Math.round(bandwidth / 1e3)} kbit/s`);
+    }
+    return parts.join(" · ") || "Default quality";
+  }
+
+  // Highest resolution first, then bitrate; entries without video last.
+  function sortByQuality(options) {
+    return options.slice().sort((left, right) =>
+      (finiteNumber(right.height, 0) - finiteNumber(left.height, 0)) ||
+      (finiteNumber(right.width, 0) - finiteNumber(left.width, 0)) ||
+      (finiteNumber(right.bandwidth, 0) - finiteNumber(left.bandwidth, 0)));
+  }
+
+  const MANIFEST_PATH = /\.(m3u8|mpd)$/i;
+  const HLS_MIME = /(?:mpegurl)$/i;
+  const DASH_MIME = /(?:dash\+xml)$/i;
+
+  // Classifies a URL (and optional MIME type) as an HLS or DASH manifest.
+  function manifestKind(url, mimeType) {
+    const mime = String(mimeType || "").split(";", 1)[0].trim().toLowerCase();
+    if (HLS_MIME.test(mime)) {
+      return "hls";
+    }
+    if (DASH_MIME.test(mime)) {
+      return "dash";
+    }
+    try {
+      const parsed = new URL(url);
+      const match = MANIFEST_PATH.exec(parsed.pathname);
+      if (match) {
+        return match[1].toLowerCase() === "mpd" ? "dash" : "hls";
+      }
+      const format = (parsed.searchParams.get("format") || parsed.searchParams.get("fm") || "").toLowerCase();
+      if (["m3u8", "hls", "mpegurl", "x-mpegurl", "vnd.apple.mpegurl"].includes(format.replace(/^(?:application|video)\//, ""))) {
+        return "hls";
+      }
+      if (["mpd", "dash", "dash+xml"].includes(format.replace(/^(?:application|video)\//, ""))) {
+        return "dash";
+      }
+    } catch (_error) {
+      return "";
+    }
+    return "";
+  }
+
+  // Normalizes manifest candidates found on a page into a bounded, unique list.
+  function normalizeCandidates(values) {
+    const seen = new Set();
+    const result = [];
+    for (const value of Array.isArray(values) ? values : []) {
+      const rawUrl = typeof value === "string" ? value : value && value.url;
+      let url;
+      try {
+        url = resolveHttpUrl(rawUrl);
+      } catch (_error) {
+        continue;
+      }
+      const declared = value && typeof value === "object" ? value.kind : "";
+      const kind = declared === "hls" || declared === "dash" ? declared : manifestKind(url, value && value.mimeType);
+      if (!kind || seen.has(url)) {
+        continue;
+      }
+      seen.add(url);
+      result.push({ url, kind });
+      if (result.length >= LIMITS.MAX_CANDIDATES) {
+        break;
+      }
+    }
+    return result;
+  }
+
+  const api = Object.freeze({
+    LIMITS,
+    StreamError,
+    boundedText,
+    byteRange,
+    fail,
+    finiteNumber,
+    formatBytes,
+    formatDuration,
+    isHttpUrl,
+    manifestKind,
+    normalizeCandidates,
+    qualityLabel,
+    resolveHttpUrl,
+    sortByQuality,
+    validatePlan
+  });
+
+  root.AnyDownloadStreams = api;
+  if (typeof module === "object" && module.exports) {
+    module.exports = api;
+  }
+})(typeof globalThis === "object" ? globalThis : this);

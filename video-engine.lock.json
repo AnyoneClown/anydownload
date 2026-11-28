@@ -1,0 +1,46 @@
+{
+  "target": "extension/engine/runtime",
+  "components": [
+    {
+      "name": "pyodide",
+      "version": "314.0.8",
+      "licence": "MPL-2.0",
+      "source": "https://github.com/pyodide/pyodide",
+      "url": "https://registry.npmjs.org/pyodide/-/pyodide-314.0.8.tgz",
+      "integrity": "sha512-74Wq1kXOC+CCEzAfxuRAO701nAcCMLjf8NrwvWpu8S41dVMXwXmLQ05dYB+F4e46AdnGo0oq7YHSVUpHsoarLQ==",
+      "archive": "npm",
+      "installAs": {
+        "python_stdlib.zip": "python_stdlib.bin"
+      },
+      "files": {
+        "pyodide.mjs": "1bb8cc14f9405aaa7cd4e00c12edd0a8539de9cc026618d6ee5a9663f367dc70",
+        "pyodide.asm.mjs": "22514b8be6980e28a02c8b1d6387ce8dfe666fc4edf8d547cff5dce29ff4d972",
+        "pyodide.asm.wasm": "e14d49ceca9b4a0e274ea918f3a898de2d3880b6e5573a6cfe1a2267ecc70329",
+        "python_stdlib.zip": "2bd3394a145bfbbe5bbc9d9d6ab9136abbb986c6fef6c142b3a2962227aa5c28",
+        "pyodide-lock.json": "5dc2fc119108bc148c7457dc86e7675b5c87e1cafd420b9c34c1eaef7b36c010"
+      }
+    },
+    {
+      "name": "yt-dlp",
+      "version": "2026.11.23",
+      "licence": "Unlicense",
+      "source": "https://github.com/yt-dlp/yt-dlp",
+      "url": "https://files.pythonhosted.org/packages/30/1e/f4bf64ca733135e609696c6df77a6c22c6d4909b6e293e4563ae51ea335c/yt_dlp-2026.11.23-py3-none-any.whl",
+      "archive": "wheel",
+      "files": {
+        "yt_dlp-2026.11.23-py3-none-any.whl": "e9188e0c559905f7ee05acc1ba0b6fb3f310e7565bf6dea5f62b5300e0775e35"
+      }
+    },
+    {
+      "name": "yt-dlp-ejs",
+      "version": "0.8.0",
+      "licence": "Unlicense AND MIT AND ISC",
+      "source": "https://github.com/yt-dlp/ejs",
+      "url": "https://files.pythonhosted.org/packages/e3/bd/520769863744b669440a924271a6159ddd82ad5ae26b4ac4d4b69e9f8d44/yt_dlp_ejs-0.8.0-py3-none-any.whl",
+      "archive": "wheel",
+      "files": {
+        "yt_dlp_ejs-0.8.0-py3-none-any.whl": "79300e5fca7f937a1eeede11f0456862c1b41107ce1d726871e0207424f4bdb4"
+      }
+    }
+  ]
+}

@@ -7,6 +7,7 @@
   "permissions": [
     "activeTab",
     "alarms",
+    "declarativeNetRequestWithHostAccess",
     "downloads",
     "menus",
     "notifications",
@@ -58,6 +59,7 @@
       "shared/cloud-sync.js",
       "shared/integrations.js",
       "shared/cloud-sync-runtime.js",
+      "shared/stream-cleanup.js",
       "background.js"
     ]
   },
@@ -82,7 +84,13 @@
       "strict_min_version": "142.0"
     }
   },
+  "sandbox": {
+    "pages": [
+      "engine/sandbox.html"
+    ]
+  },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; img-src 'self' http: https: data: blob:; media-src 'self' http: https: data: blob:; style-src 'self'; connect-src http: https: data: blob:"
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; img-src 'self' http: https: data: blob:; media-src 'self' http: https: data: blob:; style-src 'self'; connect-src 'self' http: https: data: blob:",
+    "sandbox": "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-eval'"
   }
 }

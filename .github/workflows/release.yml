@@ -64,6 +64,12 @@ jobs:
             exit 1
           fi
 
+      # Unmodified Pyodide and yt-dlp releases, pinned and verified by
+      # checksum in video-engine.lock.json. Without this step the package is
+      # built without the optional video engine.
+      - name: Install the video engine
+        run: node scripts/fetch-video-engine.cjs
+
       - name: Run tests
         run: npm test
 

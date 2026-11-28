@@ -24,6 +24,28 @@ Use **Download** for individual files, or its arrow menu for an image-only ZIP o
 
 The same manager opens in the Firefox Sidebar, with a compact list at narrow widths.
 
+## Streaming video
+
+Many players do not expose a video file: they request an HLS (`.m3u8`) or DASH (`.mpd`) stream in small parts. Start the video, then choose **Page actions → Streaming video…**. The page that opens lists the streams the tab has requested, lets you choose a quality, and saves the video with its audio as one file in your download folder. If nothing is listed, choose **Scan the page again** after the video starts, or paste the stream address.
+
+- AnyDownload asks for access only to the sites that serve the stream, when you read or download it.
+- Streams protected by DRM and live broadcasts are refused. Streams with a plain AES-128 key from the playlist work.
+- A video can be up to 4 hours and 4 GiB. While it downloads it needs about twice its size in free disk space, and the tab must stay open. In a private window the video is assembled in memory and limited to 512 MiB.
+
+### Video engine
+
+Some sites, YouTube among them, do not show their stream addresses on the page. The optional video engine runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) inside Firefox to find them; the download is then done by the same Streaming video page. It is off until you choose **Turn on the video engine**, which asks for access to all websites because sites keep video on many servers. It needs Firefox 154 or newer and has not been tested on Firefox for Android. Nothing is sent to AnyDownload or any other service: the engine talks only to the site you are on.
+
+For YouTube, yt-dlp has to run a script taken from the site's own player. That script runs only in a sandboxed page that has no network access, no cookies and no extension permissions.
+
+The engine is not stored in the repository. Install the pinned releases before building or loading the extension:
+
+```bash
+npm run engine:fetch   # Pyodide and yt-dlp from npm and PyPI, verified against video-engine.lock.json
+```
+
+Without it everything else works and the engine section is hidden.
+
 ## Test and lint
 
 The Node tests require no dependency installation.
@@ -36,6 +58,12 @@ npm run check         # both
 ```
 
 `tests/run-all.cjs` finds every `tests/*-tests.cjs` file, so a new test file needs no registration. Files ending in `-live-tests.cjs` call real services and only run when named, for example `npm test -- cloud-sync-live`. [CI](.github/workflows/ci.yml) runs `npm run check` on every push to `main` and on pull requests.
+
+When ffmpeg is installed, `npm test` also remuxes locally generated streams. To check the Streaming video page in a real Firefox (ffmpeg and Python 3.9+ required; nothing outside `127.0.0.1` is contacted):
+
+```bash
+npm run check:streams
+```
 
 ## Localization
 
@@ -109,6 +137,7 @@ Every opening retained all 5,000 selections. Full initialization includes galler
 ## Build
 
 ```bash
+npm run engine:fetch   # optional: include the video engine (about 9.5 MB more)
 npx --yes web-ext@10.8.0 build --source-dir extension --artifacts-dir release-artifacts
 ```
 

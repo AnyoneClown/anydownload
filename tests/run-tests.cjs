@@ -86,7 +86,11 @@ for (const locale of fs.readdirSync(path.join(root, "_locales"))) {
 assert.equal(manifest.version, require("../package.json").version, "manifest.json and package.json versions match");
 assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
 assert.equal(Core.MAX_BATCH_TOTAL_URL_LENGTH, 2000000);
-assert.deepEqual(manifest.permissions.sort(), ["activeTab", "alarms", "downloads", "menus", "notifications", "scripting", "storage"]);
+// declarativeNetRequestWithHostAccess cannot be optional in Firefox; it shows
+// no prompt and only acts on sites the user has granted. The video engine
+// uses it for temporary Referer/Origin rules on its own requests.
+assert.deepEqual(manifest.permissions.sort(), ["activeTab", "alarms", "declarativeNetRequestWithHostAccess", "downloads", "menus", "notifications", "scripting", "storage"]);
+assert.equal(manifest.optional_permissions, undefined, "Streaming video must not add optional API permissions");
 assert.deepEqual(manifest.optional_host_permissions, ["<all_urls>"]);
 assert.deepEqual(
   manifest.background.scripts,
@@ -110,10 +114,23 @@ assert.deepEqual(
     "shared/cloud-sync.js",
     "shared/integrations.js",
     "shared/cloud-sync-runtime.js",
+    "shared/stream-cleanup.js",
     "background.js"
   ]
 );
-assert.match(manifest.content_security_policy.extension_pages, /connect-src http: https: data: blob:/);
+assert.match(manifest.content_security_policy.extension_pages, /connect-src 'self' http: https: data: blob:/);
+assert.match(
+  manifest.content_security_policy.extension_pages,
+  /^script-src 'self' 'wasm-unsafe-eval';/,
+  "Extension pages may compile the bundled WebAssembly runtime but never evaluate strings"
+);
+assert.doesNotMatch(manifest.content_security_policy.extension_pages, /'unsafe-eval'|'unsafe-inline'|https?:\/\//);
+assert.deepEqual(manifest.sandbox, { pages: ["engine/sandbox.html"] }, "Only the engine sandbox may be a sandboxed page");
+assert.equal(
+  manifest.content_security_policy.sandbox,
+  "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-eval'",
+  "The sandbox may evaluate scripts but has no network, no same-origin access and no extension APIs"
+);
 assert.match(
   manifest.content_security_policy.extension_pages,
   /media-src 'self' http: https: data: blob:/,
@@ -151,6 +168,9 @@ assert.deepEqual(
     "../shared/variants.js",
     "../shared/immich.js",
     "../shared/integrations.js",
+    "../shared/streams.js",
+    "../shared/stream-detect.js",
+    "../stream/launcher.js",
     "popup.js"
   ],
   "Popup scripts must load in dependency order"
