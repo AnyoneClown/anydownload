@@ -127,6 +127,34 @@ assert.notEqual(Listing.createToken("user:1:2", "secret"), Listing.createToken("
   }), /HTTP 401: .*credentials were not provided/);
   await assert.rejects(Listing.syncListing({ listing, issuer: "", secret: "", fetch: fakeFetch }), /WEB_EXT_API_KEY/);
 
+  // AMO throttles changes; the script waits as long as it is told and repeats.
+  const waits = [];
+  let throttled = 2;
+  const patches = [];
+  await Listing.syncListing({
+    listing: { addon: "x@y.z", fields: { summary: { "en-US": "Text" } }, screenshots: null }, issuer: "a", secret: "b", api: "https://amo.test/api/v5",
+    sleep: async (milliseconds) => waits.push(milliseconds),
+    fetch: async (_url, options) => {
+      if (options.method !== "PATCH") {
+        return new Response("{}");
+      }
+      patches.push(options.headers.Authorization);
+      if (throttled > 0) {
+        throttled -= 1;
+        return throttled
+          ? new Response('{"detail":"Request was throttled. Expected available in 57 seconds."}', { status: 429 })
+          : new Response('{"detail":"Request was throttled."}', { status: 429, headers: { "Retry-After": "9" } });
+      }
+      return new Response("{}");
+    }
+  });
+  assert.deepEqual(waits, [59000, 11000]);
+  assert.equal(new Set(patches).size, 3, "A repeated request is signed again");
+  await assert.rejects(Listing.syncListing({
+    listing: { addon: "x@y.z", fields: {}, screenshots: null }, issuer: "a", secret: "b", api: "https://amo.test/api/v5", sleep: async () => {},
+    fetch: async () => new Response('{"detail":"Request was throttled."}', { status: 429 })
+  }), /HTTP 429/, "It gives up after a few waits");
+
   console.log("All AMO listing checks passed.");
 })().catch((error) => {
   console.error(error);
