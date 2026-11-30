@@ -360,7 +360,12 @@
     const extension = normalizeMediaExtension(safeProperty(metadata, "ext"), mediaType) ||
       extensionFromMime(safeProperty(metadata, "mimeType"), mediaType) ||
       extensionFromFilename(baseFilename, mediaType) ||
-      extensionFromFilename(inferredFilename, mediaType);
+      extensionFromFilename(inferredFilename, mediaType) ||
+      // Image CDNs often serve addresses without any extension (Boosty's
+      // images.boosty.to/image/<uuid>). Without one the saved file opens as a
+      // plain document, so name it as JPEG, the usual format of such
+      // addresses; image viewers read the real format from the content.
+      (mediaType === "image" ? "jpg" : "");
     const filename = ensureExtension(baseFilename, extension, fallback);
     const filenameExtension = extensionFromFilename(filename, mediaType);
     const name = filenameExtension
