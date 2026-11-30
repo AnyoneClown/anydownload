@@ -176,9 +176,9 @@ const missingMetadata = Templates.render(
 );
 assert.equal(
   missingMetadata,
-  "image-0001-unknown-host-unknown-unknown-unknown-date-0001"
+  "image-0001-unknown-host-unknown-unknown-unknown-date-0001.jpg"
 );
-assert.equal(Templates.render("{date}", { date: null }), "unknown-date");
+assert.equal(Templates.render("{date}", { date: null }), "unknown-date.jpg");
 assert.equal(
   Templates.render("{filename}", { url: "https://cdn.example/render?id=8&format=webp", index: 2 }),
   "render.webp"
@@ -196,6 +196,27 @@ assert.equal(
   }),
   "watch.webm",
   "A direct video MIME type must supply a safe extension for an extensionless URL"
+);
+assert.equal(
+  Templates.render("{filename}", {
+    url: "https://images.boosty.to/image/3ecb5541-1b04-4eb6-9742-009577b9f3e7?change_time=1&mw=1920",
+    mediaType: "image",
+    index: 1
+  }),
+  "3ecb5541-1b04-4eb6-9742-009577b9f3e7.jpg",
+  "An extensionless image address with no known type must still save as an image file"
+);
+assert.equal(
+  Templates.render("{index}-{name}", {
+    url: "https://images.boosty.to/image/3ecb5541?mw=1920",
+    index: 1
+  }),
+  "0001-3ecb5541.jpg"
+);
+assert.equal(
+  Templates.render("{filename}", { url: "https://cdn.example/media/clip", mediaType: "video", index: 1 }),
+  "clip",
+  "Video without a known type keeps no guessed extension"
 );
 assert.equal(
   Templates.render("{filename}", {
@@ -387,7 +408,7 @@ Object.defineProperty(hostileMetadata, "filename", {
   }
 });
 assert.doesNotThrow(() => Templates.render("{filename}", hostileMetadata));
-assert.equal(Templates.render("{filename}", hostileMetadata), "image-0001");
+assert.equal(Templates.render("{filename}", hostileMetadata), "image-0001.jpg");
 
 const previewNames = new Set(["photo.jpg"]);
 const preview = Templates.preview("  {filename}  ", { filename: "photo.jpg" }, { usedNames: previewNames });

@@ -4,6 +4,12 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.32.1] - 2026-11-30
+
+### Fixed
+
+- Photos whose address has no file extension, such as Boosty's, were saved without one, so the system opened them as documents. They are now saved as .jpg when neither the address nor the file type names another format.
+
 ## [1.32.0] - 2026-11-28
 
 ### Added
