@@ -11,6 +11,7 @@ All notable changes to AnyDownload are documented here.
 - A video downloaded from its card is named after the title the page gives the video, when it gives one, and otherwise after the page.
 - The Streaming video page is simpler. Each video is a row with its poster, title, duration and best quality; the progress of a download is shown on its row and in the tab's title; pasting an address and network detection moved under “The video is not listed?”. The page remains for pasted addresses, the video engine and private windows.
 - Downloads shows a streaming video's progress as a percentage with the time left, and says when it is downloading in the background.
+- The media manager always lists images without icons, logos and tracking pixels. The “Photos only” chip and the checkbox in Filters are gone, and Clear filters no longer brings the icons back; the summary says how many images were left out. When a page has nothing else, the empty list offers to show them until the manager is closed. A choice saved by an earlier version is not used. Trackers keep their own Photos only setting, which is changed where a tracker is added or edited.
 
 ## [1.32.1] - 2026-11-30
 

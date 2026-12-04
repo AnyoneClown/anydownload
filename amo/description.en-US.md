@@ -5,7 +5,7 @@ Open it from the toolbar or the Firefox Sidebar, pick what you want, and choose 
 **Images and video files**
 
 - Prefers the full-size original when a page shows a thumbnail that links to it.
-- Photos only hides icons, logos and tracking pixels. Filter by type, format, size and orientation.
+- Leaves out icons, logos and tracking pixels. Filter by type, format, size and orientation.
 - Preview anything before you download it.
 - Load entire page scrolls the page and follows its Load more and Next links to collect everything.
 

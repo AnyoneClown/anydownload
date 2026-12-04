@@ -398,6 +398,13 @@ assert.match(
   /<div id="smart-filter-panel"[^>]*popover[^>]*>[\s\S]*?<input id="photos-only-input"[^>]*type="checkbox"[\s\S]*?<\/div>/,
   "Photos only must live inside the Filters popover"
 );
+assert.match(popupHtml, /<label id="photos-only-field" class="[^"]*" hidden>/,
+  "The manager has no Photos only checkbox: it stays hidden until tracker setup shows it");
+assert.match(popupHtml, /<p id="photos-only-help" class="[^"]*" hidden><\/p>/);
+assert.equal(popupJs.split('elements["photos-only-field"].hidden = false;').length, 2,
+  "Only tracker setup shows the Photos only checkbox");
+assert.equal(popupJs.split("showTrackerPhotosOnlyControl();").length, 3,
+  "…in the tracker editor and the tracker creator");
 const popupFilters = popupHtml.slice(popupHtml.indexOf('<div id="smart-filter-panel"'), popupHtml.indexOf('<div id="active-filter-chips"'));
 assert.ok(popupFilters.includes('id="photos-only-input"'), "The filters slice must cover the Filters popover");
 for (const controlId of ["backgrounds-input", "clear-gallery-button"]) {
@@ -499,8 +506,12 @@ assert.match(popupJs, /Filters\.hasActiveSmartFilters/);
 assert.match(popupJs, /smartFilters:\s*Filters\.normalizeFilters\(DEFAULT_MANAGER_FILTERS\)/);
 assert.match(
   popupJs,
-  /const DEFAULT_MANAGER_FILTERS = editTrackerId \|\| createTrackerMode\s*\? Filters\.DEFAULT_FILTERS\s*: Object\.freeze\(\{ \.\.\.Filters\.DEFAULT_FILTERS, photosOnly: true \}\)/,
+  /const DEFAULT_MANAGER_FILTERS = trackerSetup\s*\? Filters\.DEFAULT_FILTERS\s*: Object\.freeze\(\{ \.\.\.Filters\.DEFAULT_FILTERS, photosOnly: true \}\)/,
   "Only the media manager turns Photos only on by default; tracker setup keeps the shared defaults"
+);
+assert.equal(
+  popupJs.split("const ALWAYS_PHOTOS_ONLY = !trackerSetup;").length, 2,
+  "scripts/benchmark-firefox.py switches this line off for its SVG fixtures"
 );
 assert.match(popupJs, /applySmartFiltersToControls\(storedSmartFilters\(stored\.smartFilters\)\)/);
 assert.match(popupJs, /Templates\.validate\(elements\["filename-template-input"\]\.value\)/);

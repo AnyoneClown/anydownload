@@ -67,11 +67,12 @@
               <option value="video">Videos</option>
             </select>
           </label>
-          <label class="option-row photos-only-toggle" title="Hide images that look like logos, icons, avatars, or tracking pixels. Videos stay visible.">
+          <!-- Tracker setup only: the manager always lists photos without icons and logos. -->
+          <label id="photos-only-field" class="option-row photos-only-toggle" hidden>
             <input id="photos-only-input" type="checkbox" aria-describedby="photos-only-help">
             <span>Photos only</span>
           </label>
-          <p id="photos-only-help" class="field-help photos-only-help">Hides images that look like icons, logos, avatars, or tracking pixels. Videos stay visible.</p>
+          <p id="photos-only-help" class="field-help photos-only-help" hidden></p>
           <label id="instagram-collection-filter-field" class="compact-field" hidden>
             <span>Instagram collection</span>
             <select id="instagram-collection-filter-select">

@@ -875,9 +875,14 @@
   const editTrackerId = new URL(launchUrl).searchParams.get("editTrackerId");
   const createTrackerMode = new URL(launchUrl).searchParams.get("createTracker") === "1";
   const responsiveSurface = managerTabMode || sidebarMode || Boolean(editTrackerId) || createTrackerMode;
-  // Without saved filters the manager hides likely icons and logos. Tracker
-  // setup keeps the shared defaults: a tracker stores the filters it is given.
-  const DEFAULT_MANAGER_FILTERS = editTrackerId || createTrackerMode
+  // The manager always lists images with Photos only on, so a page's icons and
+  // logos do not crowd its photos: it is how the manager works, not a filter
+  // the user sets, and it has no control there. Only the empty list offers to
+  // show what it hid, until the manager is closed. Tracker setup keeps the
+  // shared defaults and the checkbox: a tracker stores the filters it is given.
+  const trackerSetup = Boolean(editTrackerId) || createTrackerMode;
+  const ALWAYS_PHOTOS_ONLY = !trackerSetup;
+  const DEFAULT_MANAGER_FILTERS = trackerSetup
     ? Filters.DEFAULT_FILTERS
     : Object.freeze({ ...Filters.DEFAULT_FILTERS, photosOnly: true });
   // Background checks apply Photos only to every match, so a tracker with it skips videos too.
@@ -1153,6 +1158,7 @@
       "notice-text",
       "notice-dismiss-button",
       "page-label",
+      "photos-only-field",
       "photos-only-input",
       "photos-only-help",
       "queue-badge",
@@ -1422,9 +1428,10 @@
       elements["tracker-status"].classList.remove("error");
       elements["tracker-status"].textContent = state.incognito
         ? t("Open this page in a regular window to create a background tracker.")
-        // The manager shows videos next to Photos only; a tracker does not.
+        // The manager shows videos next to its photos; a tracker saved with
+        // Photos only does not.
         : state.smartFilters.photosOnly && state.smartFilters.mediaType === "any" && !editTrackerId && !createTrackerMode
-          ? t("Start tracking to create a baseline. Current matches are skipped unless you opt in above. Photos only is on, so this tracker will skip videos.")
+          ? t("Start tracking to create a baseline. Current matches are skipped unless you opt in above. This tracker will follow photos only: to include videos, edit it on the Trackers tab.")
           : t("Start tracking to create a baseline. Current matches are skipped unless you opt in above.");
     }
     if (createTrackerMode) {
@@ -1633,7 +1640,7 @@
       await persistSettings({
         destinationFolder: folder.value,
         filenameTemplate: template.value,
-        smartFilters: state.smartFilters
+        smartFilters: smartFiltersToStore()
       });
       setNotice(
         state.tracker && state.tracker.lastError
@@ -2045,8 +2052,10 @@
     const filters = changes.smartFilters;
     if (filters && !["photos-only-input", "media-type-filter-select", "format-filter-select", "min-width-input", "min-height-input", "orientation-filter-select"].some(
       (id) => document.activeElement === elements[id]
-    ) && JSON.stringify(state.smartFilters) === JSON.stringify(Filters.normalizeFilters(storedSmartFilters(filters.oldValue)))) {
-      applySmartFiltersToControls(storedSmartFilters(filters.newValue));
+    ) && JSON.stringify(smartFiltersToStore()) === JSON.stringify(Filters.normalizeFilters(storedSmartFilters(filters.oldValue)))) {
+      // Another manager changed the saved filters; what this one shows of
+      // icons and logos stays as it is.
+      applySmartFiltersToControls({ ...storedSmartFilters(filters.newValue), photosOnly: state.smartFilters.photosOnly });
       changed = true;
     }
     if (changes.mediaLayout) applyMediaView(changes.mediaLayout.newValue);
@@ -3156,8 +3165,16 @@
   }
 
   // Saved filters, or the manager's own defaults when nothing was saved yet.
+  // In the manager Photos only is on whatever was saved.
   function storedSmartFilters(value) {
-    return value && typeof value === "object" ? value : DEFAULT_MANAGER_FILTERS;
+    const saved = value && typeof value === "object" ? value : DEFAULT_MANAGER_FILTERS;
+    return ALWAYS_PHOTOS_ONLY ? { ...Filters.normalizeFilters(saved), photosOnly: true } : saved;
+  }
+
+  // What is saved: icons and logos shown from the empty list stay only while
+  // the manager is open.
+  function smartFiltersToStore() {
+    return ALWAYS_PHOTOS_ONLY ? Filters.normalizeFilters({ ...state.smartFilters, photosOnly: true }) : state.smartFilters;
   }
 
   function filtersWithoutPhotosOnly() {
@@ -3177,11 +3194,18 @@
       : state.smartFilters);
   }
 
-  // One click away from every list that Photos only shortened.
+  // The empty list's way to what Photos only hid.
   function showPhotosOnlyHidden() {
     state.showSelected = false;
     applySmartFiltersToControls({ ...state.smartFilters, photosOnly: false });
     handleSmartFilterChange();
+  }
+
+  // A tracker has its own Photos only setting, chosen in tracker setup.
+  function showTrackerPhotosOnlyControl() {
+    elements["photos-only-help"].textContent = TRACKER_PHOTOS_ONLY_HELP;
+    elements["photos-only-field"].hidden = false;
+    elements["photos-only-help"].hidden = false;
   }
 
   function smartFiltersFromControls() {
@@ -3218,7 +3242,7 @@
 
   function smartFilterCount(filters) {
     const normalized = Filters.normalizeFilters(filters);
-    return Number(normalized.photosOnly) +
+    return Number(!ALWAYS_PHOTOS_ONLY && normalized.photosOnly) +
       Number(normalized.format !== "any") + Number(normalized.minWidth > 0) +
       Number(normalized.minHeight > 0) + Number(normalized.orientation && normalized.orientation !== "any");
   }
@@ -3259,8 +3283,9 @@
   function renderActiveFilterChips() {
     const filters = state.smartFilters;
     const chips = [];
-    if (filters.photosOnly) {
-      // The chip says how much the filter hides, and removing it shows them.
+    if (filters.photosOnly && !ALWAYS_PHOTOS_ONLY) {
+      // A tracker's own choice. In the manager it is always on and gets no
+      // chip; the summary says how much it hides.
       const hidden = { count: photosOnlyHiddenCount.toLocaleString() };
       chips.push(photosOnlyHiddenCount
         ? ["photosOnly", t("Photos only · {count} hidden", hidden),
@@ -3684,7 +3709,7 @@
   }
 
   function persistSmartFilters() {
-    persistSettings({ smartFilters: state.smartFilters }).catch((error) => setNotice(error.message, "error"));
+    persistSettings({ smartFilters: smartFiltersToStore() }).catch((error) => setNotice(error.message, "error"));
   }
 
   function handleSmartFilterChange() {
@@ -3890,8 +3915,11 @@
   }
 
   function hasCollectionFilter() {
+    // In the manager Photos only narrows the view only when it hides something.
+    const smartFilters = ALWAYS_PHOTOS_ONLY ? filtersWithoutPhotosOnly() : state.smartFilters;
     return Boolean(elements["filter-input"].value.trim()) || state.showSelected ||
-      (!state.showIgnored && (state.hideDownloaded || Filters.hasActiveSmartFilters(state.smartFilters) || state.instagramCollectionFilter !== "all"));
+      (!state.showIgnored && (state.hideDownloaded || Filters.hasActiveSmartFilters(smartFilters) ||
+        (ALWAYS_PHOTOS_ONLY && state.smartFilters.photosOnly && photosOnlyHiddenCount > 0) || state.instagramCollectionFilter !== "all"));
   }
 
   // Clear filters is offered next to the Photos only shortcut only when
@@ -4362,7 +4390,7 @@
         ? t("{shown} of {total} ignored shown", shown)
         : t("{shown} of {total} available shown", shown);
       if (photosOnlyHiddenCount) {
-        summary = t("{summary} · {hidden} hidden by Photos only",
+        summary = t("{summary} · icons and logos hidden: {hidden}",
           { summary, hidden: photosOnlyHiddenCount.toLocaleString() });
       }
     } else if (state.showIgnored) {
@@ -4821,7 +4849,7 @@
     state.instagramCollectionFilter = "all";
     state.showSelected = false;
     elements["instagram-collection-filter-select"].value = "all";
-    applySmartFiltersToControls(Filters.DEFAULT_FILTERS);
+    applySmartFiltersToControls(ALWAYS_PHOTOS_ONLY ? DEFAULT_MANAGER_FILTERS : Filters.DEFAULT_FILTERS);
     handleSmartFilterChange();
     closeMediaFilters();
     elements["filter-input"].focus();
@@ -4968,7 +4996,7 @@
       // Media was found, but Photos only keeps all of it out of this view.
       const hiddenByPhotosOnly = !state.showSelected && !state.showIgnored ? photosOnlyHiddenCount : 0;
       if (hiddenByPhotosOnly) {
-        title.textContent = tn(hiddenByPhotosOnly, "Photos only is hiding {count} image", "Photos only is hiding {count} images",
+        title.textContent = tn(hiddenByPhotosOnly, "{count} image is hidden", "{count} images are hidden",
           { count: hiddenByPhotosOnly.toLocaleString() });
         detail.textContent = hiddenByPhotosOnly === 1
           ? t("It looks like an icon, a logo, or another small graphic. Show it to choose what to download.")
@@ -7998,7 +8026,7 @@
     const tracker = response && response.ok && Array.isArray(response.trackers) && response.trackers.find((item) => item.id === editTrackerId);
     if (!tracker || !Gallery.pageUrl(tracker.url)) throw new Error(t("This tracker no longer exists. Open Trackers to choose another one."));
     document.documentElement.classList.add("tracker-editor");
-    elements["photos-only-help"].textContent = TRACKER_PHOTOS_ONLY_HELP;
+    showTrackerPhotosOnlyControl();
     setIncognitoContext(false);
     state.tracker = tracker;
     state.pageUrl = tracker.url;
@@ -8066,7 +8094,7 @@
       if (source?.incognito) throw new Error(t("Trackers are unavailable in private windows."));
     }
     document.documentElement.classList.add("tracker-editor", "tracker-creator");
-    elements["photos-only-help"].textContent = TRACKER_PHOTOS_ONLY_HELP;
+    showTrackerPhotosOnlyControl();
     setIncognitoContext(false);
     elements["skip-to-content"].href = "#tracker-page-input";
     state.busy = false;
