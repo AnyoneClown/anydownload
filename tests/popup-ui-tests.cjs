@@ -553,20 +553,45 @@ for (const embedded of [false, true]) {
 }
 
 (async () => {
-  // --- A stream the page plays is offered above the collection ---------------------
+  // --- A stream the page plays gets a card above the collection ---------------------
   {
     const strip = get("stream-strip");
     const scans = [];
+    const calls = [];
+    let created = null;
     const previous = { pageUrl: ui.state.pageUrl, tabId: ui.state.sourceTabId, mediaType: ui.state.smartFilters.mediaType };
     assert.equal(strip.hidden, true, "Nothing is offered before a stream was found");
     await ui.refreshStreamStrip();
-    assert.equal(strip.hidden, true, "Without the launcher the strip stays out of the way");
+    assert.equal(strip.hidden, true, "Without the launcher the cards stay out of the way");
 
+    // The cards themselves are covered by stream-cards-tests.cjs; here the
+    // manager is checked to hand them the right streams at the right time.
+    let shown = [];
+    let suppressed = false;
+    const paint = () => { strip.hidden = suppressed || !shown.length; };
+    context.AnyDownloadStreamCards = {
+      create(options) {
+        created = options;
+        return {
+          update(candidates, media) {
+            shown = candidates;
+            calls.push({ urls: candidates.map((candidate) => candidate.url), media });
+            paint();
+          },
+          suppress(value) {
+            suppressed = value;
+            paint();
+          },
+          count: () => shown.length
+        };
+      }
+    };
     let found = [{ url: "https://cdn.example/film/master.m3u8", kind: "hls" }];
+    const media = { title: "A film", poster: "", durationSeconds: 96, width: 0, height: 0, items: [] };
     context.AnyDownloadStreamLauncher = {
       scanTab: async (_browser, tabId) => {
         scans.push(tabId);
-        return { candidates: found };
+        return { candidates: found, media };
       },
       openStreamPage: async (options) => {
         scans.push(options);
@@ -575,20 +600,36 @@ for (const embedded of [false, true]) {
     };
     ui.state.sourceTabId = 7;
     ui.state.pageUrl = "https://films.example/watch/1";
+    ui.state.pageTitle = "Watch a film";
     await ui.refreshStreamStrip();
     assert.deepEqual(scans, [7]);
     assert.equal(strip.hidden, false);
-    assert.equal(get("stream-strip-label").textContent, "1 video stream found on this page · cdn.example");
+    assert.equal(created.section, strip);
+    assert.equal(created.list, get("stream-cards-list"));
+    assert.equal(created.moreButton, get("stream-cards-more"));
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ urls: ["https://cdn.example/film/master.m3u8"], media }]);
+    get("folder-input").value = "Films/2026";
+    assert.deepEqual(JSON.parse(JSON.stringify(created.context())), {
+      incognito: false, pageUrl: "https://films.example/watch/1", pageTitle: "Watch a film", folder: "Films/2026"
+    }, "A card downloads into the manager's folder and names the page it came from");
+    get("folder-input").value = "../outside";
+    assert.equal(created.context().folder, "", "A folder that is not allowed is left to the default");
+    get("folder-input").value = "";
 
     // Scans are spaced out: a second call right away asks nothing.
     await ui.refreshStreamStrip();
     assert.deepEqual(scans, [7]);
 
-    // The Images tab is about images; the strip returns with the other tabs.
+    // The Images tab is about images; the cards return with the other tabs.
     get("media-type-image-button").listeners.click();
     assert.equal(strip.hidden, true);
     get("media-type-any-button").listeners.click();
     assert.equal(strip.hidden, false);
+    assert.equal(calls.length, 1, "Repainting the collection does not rebuild the cards");
+    const videosBefore = get("media-type-video-button").textContent;
+    created.onCount(1);
+    assert.equal(get("media-type-video-button").textContent, videosBefore, "The tabs already count the card");
+    assert.match(videosBefore, /^Videos \(\d+\)$/);
 
     // Another page of the same tab is scanned at once and starts empty.
     found = [
@@ -598,10 +639,10 @@ for (const embedded of [false, true]) {
     ui.state.pageUrl = "https://films.example/watch/2";
     await ui.refreshStreamStrip();
     assert.deepEqual(scans, [7, 7]);
-    assert.equal(get("stream-strip-label").textContent, "3 video streams found on this page · a.example, b.example…");
+    assert.deepEqual(calls.map((call) => call.urls.length), [1, 0, 3]);
 
-    await get("stream-strip-button").listeners.click();
-    assert.equal(scans.at(-1).tabId, 7, "The button opens Streaming video for the source tab");
+    await created.openStreamPage();
+    assert.equal(scans.at(-1).tabId, 7, "A card that cannot download here opens Streaming video for the source tab");
     assert.equal(scans.at(-1).pageUrl, "https://films.example/watch/2");
 
     // Pages with their own collector are left to it.

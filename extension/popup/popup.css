@@ -506,47 +506,168 @@ html.responsive-surface .app-shell {
   padding-top: 6px;
 }
 
-/* A stream the page plays has no file to list: this row offers it instead. */
-.stream-strip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
+/* A video the page plays as a stream has no file to list: it gets a card
+   with its poster, its qualities and its own Download button instead. */
+.stream-cards {
   margin-top: 6px;
-  padding: 6px 6px 6px 10px;
-  border-radius: 8px;
-  color: var(--brand-ink);
-  background: var(--brand-soft);
-  font-size: 12.5px;
 }
 
-.stream-strip[hidden] {
+.stream-cards[hidden] {
   display: none;
 }
 
-.stream-strip svg {
-  flex: none;
-  width: 18px;
-  height: 18px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+.stream-cards-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
-.stream-strip-label {
-  flex: 1 1 160px;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  font-weight: 600;
-}
-
-.stream-strip .toolbar-button {
-  flex: none;
-  border-color: color-mix(in srgb, var(--brand) 45%, var(--line));
-  color: var(--brand-ink);
+.stream-card {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) auto;
+  gap: 6px 12px;
+  align-items: center;
+  padding: 8px;
+  border: 1px solid color-mix(in srgb, var(--brand) 22%, var(--line));
+  border-radius: 10px;
   background: var(--surface);
+}
+
+.stream-card-thumb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  aspect-ratio: 16 / 9;
+  border-radius: 6px;
+  background: var(--surface-subtle);
+}
+
+/* The play mark shows through when the page offers no poster. */
+.stream-card-thumb::before {
+  content: "";
+  width: 0;
+  height: 0;
+  margin-left: 3px;
+  border-style: solid;
+  border-width: 7px 0 7px 12px;
+  border-color: transparent transparent transparent var(--line-strong);
+}
+
+.stream-card-thumb img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.stream-card-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.stream-card-title {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stream-card-meta,
+.stream-card-status {
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stream-card-status {
+  font-variant-numeric: tabular-nums;
+}
+
+/* A problem is read in full; everything else fits one line. */
+.stream-card-status[data-tone="danger"],
+.stream-card[data-mode="access"] .stream-card-status {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.stream-card-status[data-tone="danger"] {
+  color: var(--danger);
+}
+
+.stream-card-status[data-tone="success"] {
+  color: var(--success);
+}
+
+.stream-card[data-mode="busy"] .stream-card-status {
+  color: var(--ink);
+}
+
+.stream-card-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.stream-card-controls [hidden],
+.stream-card-status[hidden],
+.stream-card-progress[hidden] {
+  display: none;
+}
+
+.stream-card-quality {
+  max-width: 220px;
+  min-height: 32px;
+  padding: 0 6px;
+  border: 1px solid var(--control-line);
+  border-radius: 6px;
+  color: var(--ink);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.stream-card-controls .toolbar-button {
+  border-color: var(--line);
+}
+
+.stream-card-progress {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 99px;
+  accent-color: var(--brand);
+  background: var(--surface-subtle);
+}
+
+.stream-card-progress::-moz-progress-bar {
+  border-radius: inherit;
+  background: var(--brand);
+}
+
+.stream-cards > .text-button {
+  margin-top: 4px;
+}
+
+@media (max-width: 520px) {
+  .stream-card {
+    grid-template-columns: 72px minmax(0, 1fr);
+  }
+
+  .stream-card-controls {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
 }
 
 .active-filter-chips:empty {

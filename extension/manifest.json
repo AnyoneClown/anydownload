@@ -93,6 +93,11 @@
       "shared/streams.js",
       "shared/stream-catcher.js",
       "shared/stream-jobs.js",
+      "shared/hls.js",
+      "shared/dash.js",
+      "stream/pipeline.js",
+      "stream/runner.js",
+      "stream/service.js",
       "background.js"
     ]
   },

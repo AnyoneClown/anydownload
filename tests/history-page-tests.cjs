@@ -1015,6 +1015,11 @@ async function exerciseStreamingDownloads() {
     ...base, id: "running-job-0001", state: "downloading", bytes: 28416409, partsDone: 9, partsTotal: 24,
     seconds: 36, durationSeconds: 96, createdAt: now - 5000, updatedAt: now, tabId: 77
   });
+  // Started from the media manager: the background page downloads it.
+  const background = StreamJobs.normalizeJob({
+    ...base, id: "background-job-0001", title: "A talk", state: "downloading", bytes: 1048576, partsDone: 1, partsTotal: 10,
+    createdAt: now - 60000, updatedAt: now
+  });
   const saved = StreamJobs.normalizeJob({
     ...base, id: "saved-job-0001", state: "complete", filename: "A lecture 720p.mp4", bytes: 5242880,
     durationSeconds: 96, createdAt: 1500, updatedAt: 1800, finishedAt: 1800, downloadId: 31
@@ -1023,7 +1028,11 @@ async function exerciseStreamingDownloads() {
     ...base, id: "lost-job-0001", state: "downloading", partsDone: 2, partsTotal: 24, createdAt: 1200, updatedAt: 1300, tabId: 78
   });
   const privateJob = StreamJobs.normalizeJob({ ...base, id: "private-job-0001", incognito: true, state: "complete", createdAt: 1, updatedAt: 2 });
-  const streams = { jobs: [running, saved, lost, privateJob], held: [StreamJobs.lockName(running.id)], cancelAnswer: { ok: true } };
+  const streams = {
+    jobs: [running, background, saved, lost, privateJob],
+    held: [StreamJobs.lockName(running.id), StreamJobs.lockName(background.id)],
+    cancelAnswer: { ok: true }
+  };
   const batch = {
     id: "older", label: "Older batch", folder: "old", status: "complete", createdAt: 1000, finishedAt: 1100,
     counts: { total: 1, complete: 1, failed: 0, cancelled: 0, pending: 0, active: 0, queued: 0, paused: 0 },
@@ -1044,13 +1053,14 @@ async function exerciseStreamingDownloads() {
   });
   const list = page.document.getElementById("job-list");
   const titles = () => list.children.map((card) => descendants(card).find((element) => element.className === "job-title").textContent);
-  assert.deepEqual(titles(), ["A lecture", "Newer batch", "A lecture 720p.mp4", "A lecture", "Older batch"],
-    "A running video leads; finished ones sit among the batches by time; a private job is not shown");
+  assert.deepEqual(titles(), ["A lecture", "A talk", "Newer batch", "A lecture 720p.mp4", "A lecture", "Older batch"],
+    "Running videos lead; finished ones sit among the batches by time; a private job is not shown");
   const text = (card, className) => descendants(card).filter((element) => element.className === className).map((element) => element.textContent);
-  const [runningCard, , savedCard, lostCard] = list.children;
+  const [runningCard, backgroundCard, , savedCard, lostCard] = list.children;
   assert.deepEqual(text(runningCard, "job-kind"), ["Streaming video"]);
   assert.deepEqual(text(runningCard, "status-pill in_progress"), ["Downloading"]);
-  assert.deepEqual(text(runningCard, "job-count"), ["9 / 24 parts"]);
+  assert.deepEqual(text(runningCard, "job-count"), ["37%"], "Progress is a share of the video, not a number of parts");
+  assert.deepEqual(text(runningCard, "job-left"), ["0:08 left"]);
   assert.deepEqual(text(runningCard, "job-duration"), ["0:36 / 1:36"]);
   assert.deepEqual(text(runningCard, "job-size"), ["27.1 MiB received"]);
   assert.deepEqual(text(runningCard, "history-note"), ["Keep the Streaming video tab open until the video is saved."]);
@@ -1061,6 +1071,9 @@ async function exerciseStreamingDownloads() {
   assert.equal(button(runningCard, "open").textContent, "Open tab");
   assert.equal(button(runningCard, "cancel").textContent, "Cancel");
   assert.equal(button(runningCard, "show"), undefined);
+  assert.deepEqual(text(backgroundCard, "history-note"), ["Downloading in the background. You can close this page."]);
+  assert.equal(button(backgroundCard, "open"), undefined, "A background download has no tab to open");
+  assert.equal(button(backgroundCard, "cancel").textContent, "Cancel");
 
   assert.deepEqual(text(savedCard, "status-pill complete"), ["Complete"]);
   assert.deepEqual(text(savedCard, "job-size"), ["5 MiB"]);
@@ -1092,7 +1105,7 @@ async function exerciseStreamingDownloads() {
   const filter = page.document.getElementById("status-filter");
   filter.value = "active";
   await filter.dispatch("change");
-  assert.deepEqual(titles(), ["A lecture"]);
+  assert.deepEqual(titles(), ["A lecture", "A talk"]);
   filter.value = "all";
   const search = page.document.getElementById("search-input");
   search.value = "720P";

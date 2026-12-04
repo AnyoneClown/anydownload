@@ -28,7 +28,7 @@
   // it on. Frames the extension may not inspect are skipped; the scan as a
   // whole never throws.
   async function scanTab(browserObject, tabId) {
-    const result = { candidates: [], pageUrl: "", pageTitle: "", inspected: false, caught: 0 };
+    const result = { candidates: [], pageUrl: "", pageTitle: "", inspected: false, caught: 0, media: Streams.normalizeMedia(null) };
     if (!Number.isInteger(tabId)) {
       return result;
     }
@@ -46,6 +46,9 @@
       }
     }
     const collected = [];
+    // The top frame describes the page; a player in a frame describes the
+    // video when the page itself says nothing.
+    const media = { title: "", poster: "", durationSeconds: 0, items: [] };
     let startedAt = 0;
     for (const frame of Array.isArray(frames) ? frames : []) {
       const value = frame && frame.result;
@@ -63,7 +66,15 @@
       if (Array.isArray(value.candidates)) {
         collected.push(...value.candidates.slice(0, Streams.LIMITS.MAX_CANDIDATES));
       }
+      const described = Streams.normalizeMedia(value.media);
+      for (const name of ["title", "poster", "durationSeconds"]) {
+        if (described[name] && (value.topFrame || !media[name])) {
+          media[name] = described[name];
+        }
+      }
+      media.items.push(...described.items);
     }
+    result.media = Streams.normalizeMedia(media);
     let caught = [];
     if (Catcher) {
       caught = await Catcher.caughtForTab(browserObject, tabId, { since: startedAt }).catch(() => []);
@@ -89,7 +100,8 @@
         pageUrl: String(settings.pageUrl || scan.pageUrl || ""),
         pageTitle: String(settings.pageTitle || scan.pageTitle || ""),
         folder: String(settings.folder || ""),
-        candidates: scan.candidates
+        candidates: scan.candidates,
+        media: scan.media
       }
     });
     const createProperties = {

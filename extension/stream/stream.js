@@ -4,23 +4,20 @@
   const inNode = typeof module === "object" && Boolean(module.exports);
   const Core = root.ImageDownloaderCore || (inNode ? require("../shared/core.js") : null);
   const Streams = root.AnyDownloadStreams || (inNode ? require("../shared/streams.js") : null);
-  const Hls = root.AnyDownloadHls || (inNode ? require("../shared/hls.js") : null);
-  const Dash = root.AnyDownloadDash || (inNode ? require("../shared/dash.js") : null);
   const Pipeline = root.AnyDownloadStreamPipeline || (inNode ? require("./pipeline.js") : null);
+  const Runner = root.AnyDownloadStreamRunner || (inNode ? require("./runner.js") : null);
   const Launcher = root.AnyDownloadStreamLauncher || (inNode ? require("./launcher.js") : null);
   const Cleanup = root.AnyDownloadStreamCleanup || (inNode ? require("../shared/stream-cleanup.js") : null);
   const Catcher = root.AnyDownloadStreamCatcher || (inNode ? require("../shared/stream-catcher.js") : null);
   const StreamJobs = root.AnyDownloadStreamJobs || (inNode ? require("../shared/stream-jobs.js") : null);
-  const { LIMITS, StreamError, fail } = Streams;
+  const { LIMITS } = Streams;
+  const { describeError, hostOf, hostsLabel } = Runner;
 
-  const { t, tn, localize } = root.AnyDownloadI18n || (inNode ? require("../shared/i18n.js") : null);
+  const { t, tn } = root.AnyDownloadI18n || (inNode ? require("../shared/i18n.js") : null);
 
   const JOB_ID_PATTERN = /^[a-z0-9-]{8,80}$/i;
   const MAX_SOURCES = LIMITS.MAX_CANDIDATES + 8;
-  const MAX_PERMISSION_ORIGINS = 40;
-  const DOWNLOAD_POLL_MS = 500;
-  const DOWNLOAD_WAIT_MAX_MS = 24 * 60 * 60 * 1000;
-  const JOB_REPORT_INTERVAL_MS = 1000;
+  const PAINT_INTERVAL_MS = 200;
 
   function validateJobId(value) {
     return typeof value === "string" && JOB_ID_PATTERN.test(value) ? value : "";
@@ -59,266 +56,9 @@
       pageUrl,
       pageTitle: Streams.boundedText(payload.pageTitle, 300),
       folder,
-      candidates: Streams.normalizeCandidates(payload.candidates)
+      candidates: Streams.normalizeCandidates(payload.candidates),
+      media: Streams.normalizeMedia(payload.media)
     };
-  }
-
-  // Match pattern covering one URL's site, as permissions.request expects.
-  function originPattern(url) {
-    const parsed = new URL(Streams.resolveHttpUrl(url));
-    return `${parsed.protocol}//${parsed.hostname}/*`;
-  }
-
-  function originPatterns(urls) {
-    const patterns = new Set();
-    for (const url of urls) {
-      if (!url) {
-        continue;
-      }
-      try {
-        patterns.add(originPattern(url));
-      } catch (_error) {
-        // Not a fetchable URL: nothing to ask for.
-      }
-    }
-    if (patterns.size > MAX_PERMISSION_ORIGINS) {
-      fail("unsupported", t("This stream is spread over too many sites to download safely."));
-    }
-    return Array.from(patterns).sort();
-  }
-
-  function planUrls(plan) {
-    const urls = new Set();
-    for (const track of plan.tracks) {
-      let previousInit = null;
-      for (const segment of track.segments) {
-        urls.add(new URL(segment.url).origin);
-        if (segment.key) {
-          urls.add(new URL(segment.key.url).origin);
-        }
-        if (segment.init && segment.init !== previousInit) {
-          previousInit = segment.init;
-          urls.add(new URL(segment.init.url).origin);
-        }
-      }
-    }
-    return Array.from(urls, (origin) => `${origin}/`);
-  }
-
-  function hostOf(url) {
-    try {
-      return new URL(url).hostname;
-    } catch (_error) {
-      return "";
-    }
-  }
-
-  function hostsLabel(patterns) {
-    return patterns.map((pattern) => pattern.replace(/^https?:\/\//, "").replace(/\/\*$/, "")).join(", ");
-  }
-
-  function outputFilename(title, quality, extension) {
-    const stem = Streams.boundedText(title, 120) || "video";
-    const suffix = Streams.boundedText(quality, 30).replace(/[^A-Za-z0-9 ]+/g, " ").trim();
-    const safeExtension = /^[a-z0-9]{2,5}$/.test(String(extension)) ? extension : "mp4";
-    const base = Core.sanitizeFilename(suffix ? `${stem} ${suffix}` : stem, "video").replace(/\.[A-Za-z0-9]{2,5}$/, "");
-    return `${base.slice(0, 90).replace(/[. ]+$/g, "") || "video"}.${safeExtension}`;
-  }
-
-  function describeError(error) {
-    if (error instanceof StreamError) {
-      // Shared modules report in English; the page translates what it shows.
-      return localize(error.message);
-    }
-    const name = error && error.name;
-    if (name === "QuotaExceededError") {
-      return t("There is not enough free disk space for the temporary video file.");
-    }
-    return error && error.message ? String(error.message) : String(error);
-  }
-
-  function trackSampleUrls(track) {
-    if (!track) {
-      return [];
-    }
-    if (track.indexed) {
-      return [track.indexed.url];
-    }
-    const segments = track.segments || [];
-    const first = segments[0];
-    const last = segments[segments.length - 1];
-    return [first && first.url, last && last.url, first && first.init && first.init.url].filter(Boolean);
-  }
-
-  // Reads an HLS playlist into quality options the page can offer.
-  async function loadHlsSource(fetcher, url) {
-    const fetched = await fetcher.fetchText(url, LIMITS.MAX_PLAYLIST_BYTES);
-    const playlist = Hls.parsePlaylist(fetched.text, fetched.url);
-    const readMedia = async (mediaUrl) => {
-      const media = await fetcher.fetchText(mediaUrl, LIMITS.MAX_PLAYLIST_BYTES);
-      const parsed = Hls.parsePlaylist(media.text, media.url);
-      if (parsed.type !== "media") {
-        fail("invalid", t("The stream's quality list points to another list instead of video."));
-      }
-      return parsed;
-    };
-    if (playlist.type === "media") {
-      const plan = Hls.buildPlan(playlist, null);
-      return {
-        summary: t("{duration} long", { duration: Streams.formatDuration(plan.durationSeconds) }),
-        options: [{
-          label: t("Default quality"),
-          urls: planUrls(plan),
-          resolve: async () => ({ mode: "segments", plan })
-        }]
-      };
-    }
-    return {
-      summary: tn(playlist.variants.length, "{count} quality", "{count} qualities"),
-      options: playlist.variants.map((variant) => {
-        const audio = Hls.audioForVariant(playlist, variant);
-        return {
-          label: Streams.qualityLabel(variant),
-          suffix: variant.height ? `${variant.height}p` : "",
-          urls: [variant.url, audio && audio.url].filter(Boolean),
-          resolve: async () => ({
-            mode: "segments",
-            plan: Hls.buildPlan(await readMedia(variant.url), audio ? await readMedia(audio.url) : null)
-          })
-        };
-      })
-    };
-  }
-
-  // Reads a DASH manifest into quality options.
-  async function loadDashSource(fetcher, url) {
-    const fetched = await fetcher.fetchText(url, LIMITS.MAX_MANIFEST_BYTES);
-    const mpd = Dash.parseMpd(fetched.text, fetched.url);
-    const audio = mpd.audio[0] || null;
-    const resolveTrack = async (track) => {
-      if (!track.indexed) {
-        return track;
-      }
-      const range = track.indexed.indexRange;
-      const bytes = await fetcher.fetchBytes({ url: track.indexed.url, range }, LIMITS.MAX_INDEX_BYTES);
-      return Dash.resolveIndexedTrack(track, bytes);
-    };
-    const option = (video, label) => ({
-      label,
-      suffix: video && video.height ? `${video.height}p` : "",
-      urls: [...trackSampleUrls(video && video.track), ...trackSampleUrls(audio && audio.track)],
-      resolve: async () => {
-        const tracks = [];
-        if (video) {
-          const track = await resolveTrack(video.track);
-          // Without a separate audio representation the video one may carry
-          // its own audio, so keep whatever it contains.
-          tracks.push(audio ? track : { ...track, type: "muxed" });
-        }
-        if (audio) {
-          tracks.push(await resolveTrack(audio.track));
-        }
-        return { mode: "segments", plan: Streams.validatePlan({ kind: "dash", tracks }) };
-      }
-    });
-    const options = mpd.video.length
-      ? mpd.video.map((video) => option(video, Streams.qualityLabel(video)))
-      : [option(null, t("Audio only"))];
-    return {
-      summary: [
-        tn(options.length, "{count} quality", "{count} qualities"),
-        mpd.durationSeconds ? t("{duration} long", { duration: Streams.formatDuration(mpd.durationSeconds) }) : ""
-      ].filter(Boolean).join(" · "),
-      options
-    };
-  }
-
-  // Scratch file in the origin-private file system. Firefox copies it into
-  // Downloads when the video is complete, then it is deleted.
-  async function createScratchSink(navigatorObject, name, maximumBytes) {
-    const directory = await navigatorObject.storage.getDirectory();
-    const handle = await directory.getFileHandle(name, { create: true });
-    const writable = await handle.createWritable();
-    let size = 0;
-    let closed = false;
-    const remove = () => directory.removeEntry(name).catch(() => undefined);
-    return {
-      sequentialOnly: false,
-      get size() {
-        return size;
-      },
-      async write(data, position) {
-        const end = position + data.byteLength;
-        if (end > maximumBytes) {
-          fail("too-large", t("This video is larger than the {limit} limit.", { limit: Streams.formatBytes(maximumBytes) }));
-        }
-        try {
-          await writable.write({ type: "write", position, data });
-        } catch (error) {
-          if (error && error.name === "QuotaExceededError") {
-            fail("too-large", t("There is not enough free disk space for the temporary video file."));
-          }
-          throw error;
-        }
-        size = Math.max(size, end);
-      },
-      async finish() {
-        await writable.close();
-        closed = true;
-        return handle.getFile();
-      },
-      async abort() {
-        if (!closed) {
-          await Promise.resolve(writable.abort()).catch(() => undefined);
-        }
-        await remove();
-      },
-      cleanup: remove
-    };
-  }
-
-  // Waits until Firefox has finished (or given up on) a download.
-  function waitForDownload(downloadsApi, downloadId, signal) {
-    return new Promise((resolve) => {
-      const startedAt = Date.now();
-      let timer = null;
-      const finish = (state, error) => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", onAbort);
-        resolve({ state, error: String(error || "") });
-      };
-      function onAbort() {
-        Promise.resolve(downloadsApi.cancel(downloadId)).catch(() => undefined);
-        finish("interrupted", t("Cancelled."));
-      }
-      async function poll() {
-        try {
-          const [item] = await downloadsApi.search({ id: downloadId });
-          if (!item) {
-            finish("interrupted", t("Firefox removed the download."));
-            return;
-          }
-          // A paused download reports "interrupted" but can still resume.
-          if (item.state === "complete" || (item.state === "interrupted" && !item.paused)) {
-            finish(item.state, item.error);
-            return;
-          }
-        } catch (_error) {
-          // Keep waiting; the next poll retries.
-        }
-        if (Date.now() - startedAt > DOWNLOAD_WAIT_MAX_MS) {
-          finish("interrupted", t("Firefox did not finish saving the file."));
-          return;
-        }
-        timer = setTimeout(poll, DOWNLOAD_POLL_MS);
-      }
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener("abort", onAbort, { once: true });
-      poll();
-    });
   }
 
   async function initializeStreamPage(options) {
@@ -332,12 +72,12 @@
       throw new Error("Streaming video requires a Firefox extension page.");
     }
     const byId = (id) => documentObject.getElementById(id);
+    const baseTitle = documentObject.title;
     const state = {
       request: null,
       sources: [],
       active: null,
       jobCounter: 0,
-      mediaLibrary: null,
       engine: null,
       tabId: null
     };
@@ -361,41 +101,74 @@
       });
     }
 
-    async function missingOrigins(urls) {
-      const patterns = originPatterns(urls);
-      const missing = [];
-      for (const pattern of patterns) {
-        if (!await browserObject.permissions.contains({ origins: [pattern] })) {
-          missing.push(pattern);
+    const missingOrigins = (urls) => Runner.missingOrigins(browserObject, urls);
+
+    // A player that was given a list of qualities also requests the lists
+    // behind it. Those are the same video, so they are not shown again.
+    function markCovered() {
+      const covered = new Set();
+      for (const source of state.sources) {
+        if (source.state === "ready" && source.kind !== "custom") {
+          for (const option of source.options) {
+            for (const url of option.urls || []) {
+              covered.add(url);
+            }
+          }
         }
       }
-      return missing;
+      for (const source of state.sources) {
+        source.covered = !source.manual && source.kind !== "custom" && covered.has(source.url) &&
+          !(state.active && state.active.source === source);
+      }
+    }
+
+    function shownSources() {
+      return state.sources.filter((source) => !source.covered);
     }
 
     function updateSummary() {
-      const ready = state.sources.filter((source) => source.state === "ready").length;
-      byId("sources-empty").hidden = state.sources.length > 0;
+      const shown = shownSources();
+      const reading = shown.some((source) => source.state === "idle" || source.state === "loading");
+      byId("sources-empty").hidden = shown.length > 0;
       const host = hostOf(state.request.pageUrl);
-      byId("job-summary").textContent = state.sources.length
-        ? tn(state.sources.length, "{count} stream found on {host}", "{count} streams found on {host}", { host: host || t("the page") }) +
-          (ready ? "" : ` ${t("Reading them…")}`)
+      const title = state.request.media.title || state.request.pageTitle;
+      if (title) {
+        byId("page-heading").textContent = title;
+      }
+      byId("job-summary").textContent = shown.length
+        ? [
+          host,
+          tn(shown.length, "{count} video found", "{count} videos found"),
+          reading ? t("Reading them…") : ""
+        ].filter(Boolean).join(" · ")
         : t("No video stream was found on {host} yet.", { host: host || t("the page") });
+      // With nothing to offer, the other ways to find the video are shown.
+      if (!shown.length && !state.moreOpened) {
+        state.moreOpened = true;
+        byId("more-panel").open = true;
+      }
     }
 
     function renderSource(source) {
       const item = source.element;
-      item.className = `result-item stream-item${source.state === "error" ? " failed" : ""}`;
+      const busy = Boolean(state.active) && state.active.source === source;
+      item.hidden = Boolean(source.covered);
+      item.className = `result-item stream-item${source.state === "error" || source.failed ? " failed" : ""}${source.downloadId != null ? " saved" : ""}`;
       source.titleElement.textContent = source.title;
       source.detailElement.textContent = source.detail;
       source.statusElement.textContent = source.status;
-      source.select.hidden = source.state !== "ready" || source.options.length < 2;
-      source.downloadButton.hidden = source.state !== "ready";
+      source.statusElement.hidden = busy || !source.status;
+      source.select.hidden = busy || source.state !== "ready" || source.options.length < 2;
+      source.downloadButton.hidden = busy || source.state !== "ready";
       source.downloadButton.disabled = Boolean(state.active);
+      source.downloadButton.textContent = source.downloadId != null ? t("Download again") : t("Download");
       source.accessButton.hidden = source.state !== "access";
       source.retryButton.hidden = source.state !== "error";
+      source.showButton.hidden = busy || source.downloadId == null;
     }
 
     function renderAll() {
+      markCovered();
       for (const source of state.sources) {
         renderSource(source);
       }
@@ -409,11 +182,20 @@
       source.select.replaceChildren(...source.options.map((option, index) => {
         const element = documentObject.createElement("option");
         element.value = String(index);
-        element.textContent = option.label;
+        element.textContent = Runner.optionText(option);
         return element;
       }));
-      source.summary = loaded.summary;
-      source.status = loaded.summary;
+      // What tells this video from another one on the page comes first.
+      const best = source.options.length > 1 && source.options[0].height
+        ? t("up to {quality}", { quality: `${source.options[0].height}p` })
+        : "";
+      source.detail = [
+        loaded.durationSeconds ? Streams.formatDuration(loaded.durationSeconds) : "",
+        best,
+        source.baseDetail
+      ].filter(Boolean).join(" · ") || source.baseDetail;
+      // Sources of the video engine describe themselves.
+      source.status = source.kind === "custom" ? loaded.summary : "";
       source.state = "ready";
     }
 
@@ -433,11 +215,7 @@
         source.state = "loading";
         source.status = t("Reading the stream…");
         renderAll();
-        const fetcher = makeFetcher(null, null);
-        const loaded = source.kind === "dash"
-          ? await loadDashSource(fetcher, source.url)
-          : await loadHlsSource(fetcher, source.url);
-        setOptions(source, loaded);
+        setOptions(source, await Runner.loadSource(makeFetcher(null, null), source, { probe: true }));
       } catch (error) {
         source.state = "error";
         source.status = describeError(error);
@@ -447,12 +225,31 @@
 
     function createSourceElement(source) {
       const item = documentObject.createElement("li");
+      if (source.url) {
+        item.dataset.url = source.url;
+      }
+      const thumb = documentObject.createElement("div");
+      thumb.className = "stream-thumb";
+      if (source.poster) {
+        const image = documentObject.createElement("img");
+        image.alt = "";
+        image.loading = "lazy";
+        image.decoding = "async";
+        image.referrerPolicy = "no-referrer";
+        // A poster that does not load leaves the plain placeholder.
+        image.addEventListener("error", () => image.remove());
+        image.src = source.poster;
+        thumb.append(image);
+      }
       const copy = documentObject.createElement("div");
       copy.className = "stream-copy";
       source.titleElement = documentObject.createElement("strong");
       source.titleElement.className = "stream-title";
       source.detailElement = documentObject.createElement("span");
       source.detailElement.className = "stream-detail";
+      if (source.url) {
+        source.detailElement.title = source.url;
+      }
       source.statusElement = documentObject.createElement("span");
       source.statusElement.className = "stream-status";
       source.statusElement.setAttribute("role", "status");
@@ -461,20 +258,19 @@
       controls.className = "stream-controls";
       source.select = documentObject.createElement("select");
       source.select.setAttribute("aria-label", t("Quality"));
-      source.downloadButton = documentObject.createElement("button");
-      source.downloadButton.type = "button";
-      source.downloadButton.className = "primary-button";
-      source.downloadButton.textContent = t("Download");
-      source.accessButton = documentObject.createElement("button");
-      source.accessButton.type = "button";
-      source.accessButton.className = "quiet-button";
-      source.accessButton.textContent = t("Allow access");
-      source.retryButton = documentObject.createElement("button");
-      source.retryButton.type = "button";
-      source.retryButton.className = "quiet-button";
-      source.retryButton.textContent = t("Try again");
-      controls.append(source.select, source.downloadButton, source.accessButton, source.retryButton);
-      item.append(copy, controls);
+      const button = (className, label) => {
+        const element = documentObject.createElement("button");
+        element.type = "button";
+        element.className = className;
+        element.textContent = label;
+        return element;
+      };
+      source.downloadButton = button("primary-button", t("Download"));
+      source.accessButton = button("quiet-button", t("Allow access"));
+      source.retryButton = button("quiet-button", t("Try again"));
+      source.showButton = button("quiet-button show-button", t("Show file"));
+      controls.append(source.select, source.showButton, source.downloadButton, source.accessButton, source.retryButton);
+      item.append(thumb, copy, controls);
       source.element = item;
 
       // permissions.request must be called directly from the click handler,
@@ -498,6 +294,9 @@
       });
       source.retryButton.addEventListener("click", () => {
         loadSource(source);
+      });
+      source.showButton.addEventListener("click", () => {
+        Promise.resolve(browserObject.downloads.show(source.downloadId)).catch(() => undefined);
       });
       source.downloadButton.addEventListener("click", () => {
         if (state.active) {
@@ -523,34 +322,37 @@
       if (candidate.url && state.sources.some((source) => source.url === candidate.url)) {
         return null;
       }
+      const kind = candidate.kind === "dash" ? "DASH" : "HLS";
+      const host = hostOf(candidate.url);
+      // A pasted address may belong to another page, so it is not shown as
+      // this page's video.
+      const facts = candidate.manual || !state.request
+        ? { title: "", poster: "" }
+        : Streams.mediaFor(state.request.media, candidate.url || "");
+      const pageTitle = candidate.manual || !state.request ? "" : facts.title || state.request.pageTitle;
       const source = {
         url: candidate.url || "",
         kind: candidate.kind,
-        title: candidate.title || t("{kind} stream on {host}", {
-          kind: candidate.kind === "dash" ? "DASH" : "HLS",
-          host: hostOf(candidate.url)
-        }),
-        detail: candidate.detail || candidate.url || "",
+        manual: Boolean(candidate.manual),
+        title: candidate.title || pageTitle || t("{kind} stream on {host}", { kind, host }),
+        detail: "",
+        baseDetail: candidate.detail || [host, kind].filter(Boolean).join(" · "),
+        poster: facts.poster,
         status: candidate.status || t("Waiting…"),
         state: candidate.options ? "ready" : "idle",
         options: [],
-        missing: []
+        missing: [],
+        covered: false,
+        failed: false,
+        downloadId: null
       };
+      source.detail = source.baseDetail;
       createSourceElement(source);
       if (candidate.options) {
         setOptions(source, { options: candidate.options, summary: candidate.status || "" });
       }
       state.sources.push(source);
       return source;
-    }
-
-    async function loadMediaLibrary() {
-      if (!state.mediaLibrary) {
-        state.mediaLibrary = settings.mediaLibrary
-          ? Promise.resolve(settings.mediaLibrary)
-          : import("../vendor/mediabunny.min.mjs");
-      }
-      return state.mediaLibrary;
     }
 
     function setProgress(heading, description) {
@@ -580,275 +382,142 @@
         item.append(show);
         byId("show-downloads-button").hidden = false;
       }
-      byId("downloads-empty").hidden = true;
+      byId("downloads-panel").hidden = false;
       byId("downloads-list").prepend(item);
     }
 
-    async function readStreamSettings() {
-      try {
-        const stored = await browserObject.storage.local.get(Streams.SETTINGS_KEY);
-        return Streams.normalizeSettings(stored && stored[Streams.SETTINGS_KEY]);
-      } catch (_error) {
-        return Streams.normalizeSettings(null);
-      }
-    }
-
-    // Tells the Downloads page how a job is doing. A job is listed there from
-    // the moment it starts downloading; progress is reported about once a
-    // second, changes of state at once.
-    function createJobReporter(record) {
-      const runtime = browserObject.runtime;
-      const canSend = Boolean(StreamJobs && runtime && typeof runtime.sendMessage === "function");
-      let lastSent = 0;
-      let timer = null;
-      const send = () => {
-        if (timer !== null) {
-          windowObject.clearTimeout(timer);
-          timer = null;
-        }
-        lastSent = Date.now();
-        record.updatedAt = lastSent;
-        return Promise.resolve(runtime.sendMessage({ type: StreamJobs.MESSAGE, action: "update", job: { ...record } }))
-          .catch(() => undefined);
-      };
-      return (changes, force) => {
-        Object.assign(record, changes);
-        if (!canSend) {
-          return Promise.resolve();
-        }
-        const wait = JOB_REPORT_INTERVAL_MS - (Date.now() - lastSent);
-        if (force || wait <= 0) {
-          return send();
-        }
-        // The latest progress is sent when the interval ends, even if the
-        // download reports nothing more until then.
-        if (timer === null && typeof windowObject.setTimeout === "function") {
-          timer = windowObject.setTimeout(() => {
-            timer = null;
-            send();
-          }, wait);
-        }
-        return Promise.resolve();
-      };
+    // "36% · 20.0 MiB · 0:28 of 1:36 · 0:40 left"
+    function progressText(record) {
+      const progress = StreamJobs ? StreamJobs.progressOf(record, Date.now()) : { fraction: null, secondsLeft: null };
+      return [
+        progress.fraction === null ? "" : `${Math.floor(progress.fraction * 100)}%`,
+        Streams.formatBytes(record.bytes),
+        record.durationSeconds
+          ? t("{done} of {total}", { done: Streams.formatDuration(record.seconds), total: Streams.formatDuration(record.durationSeconds) })
+          : "",
+        progress.secondsLeft === null ? "" : t("{time} left", { time: Streams.formatDuration(progress.secondsLeft) })
+      ].filter(Boolean).join(" · ");
     }
 
     async function runDownload(source, option, permission, requestedOrigins) {
       const controller = new AbortController();
-      const job = { controller, source, sink: null, releaseLock: null, releaseJobLock: null, bytes: 0, lastPaint: 0, id: "" };
-      state.active = job;
       state.jobCounter += 1;
+      const job = { controller, source, id: `${state.jobId}-${state.jobCounter}`, lastPaint: 0 };
+      state.active = job;
+      source.failed = false;
       const privateContext = Boolean(browserObject.extension && browserObject.extension.inIncognitoContext);
-      const record = {
-        id: `${state.jobId}-${state.jobCounter}`,
-        incognito: privateContext,
-        state: "downloading",
-        title: source.title,
-        filename: "",
-        quality: option.label,
-        source: state.request.pageUrl,
-        folder: state.request.folder,
-        error: "",
-        bytes: 0,
-        partsDone: 0,
-        partsTotal: 0,
-        seconds: 0,
-        durationSeconds: 0,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        finishedAt: 0,
-        tabId: state.tabId,
-        downloadId: null
-      };
-      job.id = record.id;
-      const report = createJobReporter(record);
-      let reported = false;
-      byId("progress-panel").hidden = false;
+      const panel = byId("progress-panel");
+      const bar = byId("job-progress");
+      // The progress is shown inside the video that is being downloaded.
+      source.element.append(panel);
+      panel.hidden = false;
       byId("cancel-button").hidden = false;
       byId("keep-open-notice").hidden = false;
-      byId("job-progress").removeAttribute("value");
-      byId("parts-done").textContent = "0";
-      byId("parts-total").textContent = "0";
-      byId("time-label").textContent = "0:00";
-      byId("byte-count").textContent = Streams.formatBytes(0);
-      byId("destination-label").textContent = `Downloads/${state.request.folder}`;
+      bar.removeAttribute("value");
       setProgress(t("Preparing…"), t("Reading the stream description."));
       renderAll();
-      let filename = "";
-      let release = null;
-      try {
-        if (!await permission) {
-          fail("cancelled", t("Without access to {hosts} this stream cannot be downloaded.", { hosts: hostsLabel(requestedOrigins) }));
+      let latest = null;
+      const paint = (force) => {
+        const now = Date.now();
+        if (!latest || (!force && now - job.lastPaint < PAINT_INTERVAL_MS)) {
+          return;
         }
-        option.missing = [];
-        const resolved = await option.resolve({ signal: controller.signal });
-        release = typeof resolved.release === "function" ? resolved.release : null;
-        const needed = resolved.mode === "segments"
-          ? planUrls(resolved.plan)
-          : resolved.files.map((file) => file.url);
-        const missing = await missingOrigins([...needed, state.request.pageUrl]);
-        if (missing.length) {
-          // More sites than the playlist revealed: ask on the next click.
-          option.missing = missing;
-          fail("cancelled", t("This stream also needs access to {hosts}. Choose Download again to allow it.", { hosts: hostsLabel(missing) }));
+        job.lastPaint = now;
+        byId("progress-description").textContent = progressText(latest);
+        const progress = StreamJobs ? StreamJobs.progressOf(latest, now) : { fraction: null };
+        if (progress.fraction !== null) {
+          documentObject.title = `${Math.floor(progress.fraction * 100)}% · ${source.title}`;
         }
-        const onBytes = (delta) => {
-          job.bytes += delta;
-          const now = Date.now();
-          if (now - job.lastPaint > 200) {
-            job.lastPaint = now;
-            byId("byte-count").textContent = Streams.formatBytes(job.bytes);
+      };
+      const outcome = await Runner.runJob({
+        browser: browserObject,
+        window: windowObject,
+        navigator: navigatorObject,
+        privateContext,
+        loadMediaLibrary: settings.mediaLibrary ? () => Promise.resolve(settings.mediaLibrary) : undefined,
+        report: StreamJobs && browserObject.runtime && typeof browserObject.runtime.sendMessage === "function"
+          ? (record) => browserObject.runtime.sendMessage({ type: StreamJobs.MESSAGE, action: "update", job: record })
+          : null
+      }, {
+        id: job.id,
+        key: source.url ? Streams.streamKey(source.url) : "",
+        controller,
+        option,
+        title: source.title,
+        pageUrl: state.request.pageUrl,
+        pageTitle: state.request.pageTitle,
+        folder: state.request.folder,
+        tabId: state.tabId,
+        permission,
+        requestedOrigins,
+        makeFetcher
+      }, {
+        stage(name, detail) {
+          if (name === "downloading") {
+            setProgress(t("Downloading…"), detail);
+          } else if (name === "saving") {
+            setProgress(t("Saving…"), t("Firefox is copying the finished video into Downloads."));
           }
-          if (reported) {
-            report({ bytes: job.bytes });
+        },
+        listed(record) {
+          latest = record;
+        },
+        bytes(total) {
+          if (latest) {
+            latest.bytes = total;
+            paint(false);
           }
-        };
-        const fetcher = makeFetcher(controller.signal, onBytes, resolved.headers);
-        const MB = await loadMediaLibrary();
-        const scratchName = `${Cleanup.SCRATCH_PREFIX}${state.jobId}-${state.jobCounter}${Cleanup.SCRATCH_SUFFIX}`;
-        let fragmented = true;
-        if (!privateContext) {
-          try {
-            job.sink = await createScratchSink(navigatorObject, scratchName, LIMITS.MAX_OUTPUT_BYTES);
-            fragmented = false;
-            navigatorObject.locks.request(Cleanup.lockName(scratchName), () => new Promise((resolve) => {
-              job.releaseLock = resolve;
-            })).catch(() => undefined);
-          } catch (_error) {
-            job.sink = null;
-          }
-        }
-        if (!job.sink) {
-          // No scratch storage (private windows): build the file in memory.
-          job.sink = Pipeline.createMemorySink(LIMITS.MAX_MEMORY_OUTPUT_BYTES);
-        }
-        setProgress(t("Downloading…"), option.label);
-        // From here on the job is listed on the Downloads page. The lock tells
-        // that page this tab is still working on it.
-        if (StreamJobs && navigatorObject && navigatorObject.locks && typeof navigatorObject.locks.request === "function") {
-          navigatorObject.locks.request(StreamJobs.lockName(record.id), () => new Promise((resolve) => {
-            job.releaseJobLock = resolve;
-          })).catch(() => undefined);
-        }
-        reported = true;
-        report({ title: resolved.title || state.request.pageTitle || source.title }, true);
-        const streamSettings = await readStreamSettings();
-        const onProgress = (progress) => {
-          report({
-            partsDone: Number.isFinite(progress.segmentsDone) ? progress.segmentsDone : 0,
-            partsTotal: Number.isFinite(progress.segmentsTotal) ? progress.segmentsTotal : 0,
-            seconds: progress.seconds || 0,
-            durationSeconds: progress.durationSeconds || 0,
-            bytes: job.bytes
-          });
+        },
+        progress(progress, record) {
+          latest = record;
           if (Number.isFinite(progress.segmentsTotal)) {
-            byId("job-progress").max = Math.max(1, progress.segmentsTotal);
-            byId("job-progress").value = progress.segmentsDone;
-            byId("parts-done").textContent = progress.segmentsDone.toLocaleString();
-            byId("parts-total").textContent = progress.segmentsTotal.toLocaleString();
+            bar.max = Math.max(1, progress.segmentsTotal);
+            bar.value = progress.segmentsDone;
           } else if (progress.durationSeconds > 0) {
-            byId("job-progress").max = Math.max(1, Math.round(progress.durationSeconds));
-            byId("job-progress").value = Math.min(Math.round(progress.seconds), Math.round(progress.durationSeconds));
+            bar.max = Math.max(1, Math.round(progress.durationSeconds));
+            bar.value = Math.min(Math.round(progress.seconds), Math.round(progress.durationSeconds));
           }
-          byId("time-label").textContent = progress.durationSeconds
-            ? `${Streams.formatDuration(progress.seconds)} / ${Streams.formatDuration(progress.durationSeconds)}`
-            : Streams.formatDuration(progress.seconds);
-        };
-        const common = { MB, sink: job.sink, fetcher, signal: controller.signal, fragmented, onProgress };
-        const result = resolved.mode === "segments"
-          ? await Pipeline.downloadSegments({
-            ...common,
-            plan: resolved.plan,
-            subtle: windowObject.crypto && windowObject.crypto.subtle,
-            concurrency: streamSettings.concurrency
-          })
-          : await Pipeline.downloadFiles({
-            ...common,
-            files: resolved.files,
-            maximumBytes: fragmented ? LIMITS.MAX_MEMORY_OUTPUT_BYTES : LIMITS.MAX_OUTPUT_BYTES
-          });
-        byId("byte-count").textContent = Streams.formatBytes(job.bytes);
-        setProgress(t("Saving…"), t("Firefox is copying the finished video into Downloads."));
-        const file = await job.sink.finish(result.mimeType);
-        filename = outputFilename(resolved.title || state.request.pageTitle || hostOf(state.request.pageUrl), option.suffix || "", result.extension);
-        const targetPath = Core.buildDownloadPath(state.request.folder, filename);
-        report({ state: "saving", filename, bytes: file.size }, true);
-        const objectUrl = windowObject.URL.createObjectURL(file);
-        try {
-          const downloadId = await browserObject.downloads.download({
-            url: objectUrl,
-            filename: targetPath,
-            conflictAction: "uniquify",
-            saveAs: false,
-            incognito: privateContext
-          });
-          if (!Number.isInteger(downloadId)) {
-            throw new Error(t("Firefox did not start saving the video."));
-          }
-          const terminal = await waitForDownload(browserObject.downloads, downloadId, controller.signal);
-          if (terminal.state !== "complete") {
-            fail(controller.signal.aborted ? "cancelled" : "network", t("Firefox could not save the video: {reason}", { reason: terminal.error || t("unknown error") }));
-          }
-          appendResult(
-            filename,
-            t("Saved {size} to Downloads/{path}", { size: Streams.formatBytes(file.size), path: targetPath }),
-            "complete",
-            downloadId
-          );
-          setProgress(t("Saved"), filename);
-          source.status = t("Saved as {filename}", { filename });
-          await report({ state: "complete", downloadId, bytes: file.size, finishedAt: Date.now() }, true);
-        } finally {
-          windowObject.URL.revokeObjectURL(objectUrl);
+          paint(true);
         }
-      } catch (error) {
-        const cancelled = error instanceof StreamError && error.code === "cancelled";
-        const message = describeError(error);
-        setProgress(cancelled ? t("Stopped") : t("Download failed"), message);
-        source.status = message;
-        if (!cancelled || controller.signal.aborted) {
-          appendResult(filename || option.label, message, "interrupted", null);
+      });
+      if (outcome.state === "complete") {
+        appendResult(
+          outcome.filename,
+          t("Saved {size} to Downloads/{path}", { size: Streams.formatBytes(outcome.size), path: outcome.targetPath }),
+          "complete",
+          outcome.downloadId
+        );
+        setProgress(t("Saved"), outcome.filename);
+        source.status = t("Saved as {filename}", { filename: outcome.filename });
+        source.downloadId = outcome.downloadId;
+      } else {
+        const cancelled = outcome.state === "cancelled";
+        setProgress(cancelled ? t("Stopped") : t("Download failed"), outcome.message);
+        source.status = outcome.message;
+        source.failed = !cancelled;
+        if (!cancelled || outcome.stoppedByUser) {
+          appendResult(outcome.filename || option.label, outcome.message, "interrupted", null);
         }
-        if (reported) {
-          await report({
-            state: cancelled ? "cancelled" : "failed",
-            // The Downloads page translates what it shows.
-            error: error instanceof StreamError ? error.message : message,
-            finishedAt: Date.now()
-          }, true);
-        }
-        if (job.sink) {
-          await job.sink.abort().catch(() => undefined);
-          job.sink = null;
-        }
-      } finally {
-        if (release) {
-          await Promise.resolve(release()).catch(() => undefined);
-        }
-        if (job.sink && typeof job.sink.cleanup === "function") {
-          await job.sink.cleanup();
-        }
-        if (job.releaseLock) {
-          job.releaseLock();
-        }
-        if (job.releaseJobLock) {
-          job.releaseJobLock();
-        }
-        state.active = null;
-        byId("cancel-button").hidden = true;
-        byId("keep-open-notice").hidden = true;
-        if (!byId("job-progress").hasAttribute("value")) {
-          byId("job-progress").value = 0;
-        }
-        renderAll();
       }
+      state.active = null;
+      documentObject.title = baseTitle;
+      byId("cancel-button").hidden = true;
+      byId("keep-open-notice").hidden = true;
+      panel.hidden = true;
+      if (!bar.hasAttribute("value")) {
+        bar.value = 0;
+      }
+      renderAll();
     }
 
-    byId("cancel-button").addEventListener("click", () => {
+    function stopActive() {
       if (state.active) {
         setProgress(t("Stopping…"), t("Cancelling the download and removing the temporary file."));
         state.active.controller.abort();
       }
-    });
+    }
+
+    byId("cancel-button").addEventListener("click", stopActive);
     byId("show-downloads-button").addEventListener("click", () => {
       Promise.resolve(browserObject.downloads.showDefaultFolder()).catch(() => undefined);
     });
@@ -862,7 +531,7 @@
         return;
       }
       input.setCustomValidity("");
-      const source = addSource(candidate);
+      const source = addSource({ ...candidate, manual: true });
       if (source) {
         input.value = "";
         loadSource(source);
@@ -877,6 +546,9 @@
         byId("job-summary").textContent = t("Firefox no longer lets AnyDownload look at that tab. Open AnyDownload on the page again.");
         byId("rescan-button").disabled = false;
         return;
+      }
+      if (scan.media.poster || scan.media.title || scan.media.items.length) {
+        state.request.media = scan.media;
       }
       for (const candidate of scan.candidates) {
         const source = addSource(candidate);
@@ -893,8 +565,7 @@
         if (!message || message.type !== StreamJobs.CANCEL_MESSAGE || !state.active || state.active.id !== message.id) {
           return undefined;
         }
-        setProgress(t("Stopping…"), t("Cancelling the download and removing the temporary file."));
-        state.active.controller.abort();
+        stopActive();
         return Promise.resolve({ ok: true });
       });
     }
@@ -994,15 +665,15 @@
   const api = Object.freeze({
     describeError,
     initializeStreamPage,
-    loadDashSource,
-    loadHlsSource,
-    originPattern,
-    originPatterns,
-    outputFilename,
-    planUrls,
+    loadDashSource: Runner.loadDashSource,
+    loadHlsSource: Runner.loadHlsSource,
+    originPattern: Runner.originPattern,
+    originPatterns: Runner.originPatterns,
+    outputFilename: Runner.outputFilename,
+    planUrls: Runner.planUrls,
     validateJobId,
     validateJobRequest,
-    waitForDownload
+    waitForDownload: Runner.waitForDownload
   });
 
   root.AnyDownloadStreamPage = api;

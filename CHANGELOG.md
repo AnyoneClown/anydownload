@@ -4,6 +4,14 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+### Changed
+
+- A video played as a stream is now a card in the media manager instead of a line that opened another tab. The card shows the video's title, poster and duration, lists the qualities with their estimated sizes, and has its own Download button. Lists that belong to the same video are shown once, and the All and Videos tabs count these videos.
+- Streaming videos of normal windows download in the background. No tab has to stay open: the card and the Downloads page show the percentage, the size received and the time left, and either can cancel the download. A finished video offers Show file on its card.
+- A video downloaded from its card is named after the title the page gives the video, when it gives one, and otherwise after the page.
+- The Streaming video page is simpler. Each video is a row with its poster, title, duration and best quality; the progress of a download is shown on its row and in the tab's title; pasting an address and network detection moved under “The video is not listed?”. The page remains for pasted addresses, the video engine and private windows.
+- Downloads shows a streaming video's progress as a percentage with the time left, and says when it is downloading in the background.
+
 ## [1.32.1] - 2026-11-30
 
 ### Fixed

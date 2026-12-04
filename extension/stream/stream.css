@@ -8,11 +8,49 @@
   margin-bottom: 18px;
 }
 
+.stream-list:empty {
+  display: none;
+}
+
+/* One video: poster, what it is, and what can be done with it. */
 .stream-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: 128px minmax(0, 1fr) auto;
   gap: 10px 16px;
   align-items: center;
+}
+
+.stream-item.saved {
+  border-left: 3px solid var(--success);
+}
+
+.stream-thumb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+/* The play mark shows through when the page offers no poster. */
+.stream-thumb::before {
+  content: "";
+  width: 0;
+  height: 0;
+  margin-left: 4px;
+  border-style: solid;
+  border-width: 9px 0 9px 15px;
+  border-color: transparent transparent transparent var(--line-strong);
+}
+
+.stream-thumb img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .stream-copy {
@@ -35,6 +73,39 @@
 
 .stream-item.failed .stream-status {
   color: var(--danger);
+}
+
+.stream-item.saved .stream-status {
+  color: var(--success);
+}
+
+/* Progress of the download, shown inside the video it belongs to. */
+.stream-progress {
+  grid-column: 1 / -1;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.stream-progress-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: center;
+}
+
+.stream-progress-line .progress-description {
+  flex: 1 1 200px;
+  min-height: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.stream-progress progress {
+  margin: 10px 0 0;
+  height: 8px;
+}
+
+.stream-progress .keep-open-notice {
+  margin-top: 10px;
 }
 
 .stream-controls {
@@ -136,12 +207,40 @@
   margin-top: 12px;
 }
 
-@media (max-width: 620px) {
+/* Other ways to find a video, out of the way until they are needed. */
+.more-panel {
+  margin-top: 4px;
+}
+
+.more-panel > summary {
+  width: fit-content;
+  padding: 6px 2px;
+  color: var(--ink-muted);
+  font-size: 0.9rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.more-panel > summary:hover,
+.more-panel[open] > summary {
+  color: var(--ink);
+}
+
+.more-panel > .field-help:first-of-type {
+  margin-top: 6px;
+}
+
+.more-panel .catcher-panel {
+  margin-top: 14px;
+}
+
+@media (max-width: 720px) {
   .stream-item {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: 96px minmax(0, 1fr);
   }
 
   .stream-controls {
+    grid-column: 1 / -1;
     justify-content: flex-start;
   }
 }

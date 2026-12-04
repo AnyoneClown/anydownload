@@ -372,8 +372,9 @@
       element.textContent = text;
       meta.append(element);
     };
-    fact("job-count", active && job.partsTotal
-      ? t("{done} / {total} parts", { done: job.partsDone.toLocaleString(), total: job.partsTotal.toLocaleString() })
+    const progressNow = active ? StreamJobs.progressOf(job, Date.now()) : null;
+    fact("job-count", progressNow && progressNow.fraction !== null && job.state === "downloading"
+      ? `${Math.floor(progressNow.fraction * 100)}%`
       : "");
     fact("job-duration", job.durationSeconds
       ? active
@@ -381,6 +382,9 @@
         : Streams.formatDuration(job.durationSeconds)
       : "");
     fact("job-size", job.bytes ? active ? t("{size} received", { size: formatBytes(job.bytes) }) : formatBytes(job.bytes) : "");
+    fact("job-left", progressNow && progressNow.secondsLeft !== null && job.state === "downloading"
+      ? t("{time} left", { time: Streams.formatDuration(progressNow.secondsLeft) })
+      : "");
     fact("job-quality", job.quality);
     const dateValue = job.finishedAt || job.createdAt;
     const dateText = formatDate(dateValue);
@@ -404,7 +408,10 @@
       card.append(progress);
       const note = document.createElement("p");
       note.className = "history-note";
-      note.textContent = t("Keep the Streaming video tab open until the video is saved.");
+      // A job without a tab runs in the background and needs no page open.
+      note.textContent = Number.isInteger(job.tabId)
+        ? t("Keep the Streaming video tab open until the video is saved.")
+        : t("Downloading in the background. You can close this page.");
       card.append(note);
     } else if (job.error) {
       const note = document.createElement("p");
