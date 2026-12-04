@@ -4,6 +4,8 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.33.0] - 2026-12-04
+
 ### Changed
 
 - A video played as a stream is now a card in the media manager instead of a line that opened another tab. The card shows the video's title, poster and duration, lists the qualities with their estimated sizes, and has its own Download button. Lists that belong to the same video are shown once, and the All and Videos tabs count these videos.
