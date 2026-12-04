@@ -120,6 +120,11 @@ assert.deepEqual(
     "shared/streams.js",
     "shared/stream-catcher.js",
     "shared/stream-jobs.js",
+    "shared/hls.js",
+    "shared/dash.js",
+    "stream/pipeline.js",
+    "stream/runner.js",
+    "stream/service.js",
     "background.js"
   ]
 );
@@ -193,7 +198,9 @@ assert.deepEqual(
     "../shared/streams.js",
     "../shared/stream-detect.js",
     "../shared/stream-catcher.js",
+    "../shared/stream-jobs.js",
     "../stream/launcher.js",
+    "stream-cards.js",
     "popup.js"
   ],
   "Popup scripts must load in dependency order"

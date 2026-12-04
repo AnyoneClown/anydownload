@@ -968,6 +968,7 @@
     sourceWindowId: null,
     sourceTabId: launchSourceTabId,
     streams: [],
+    streamMedia: null,
     tracker: null,
     trackerBusy: false,
     trackerPageUrl: ""
@@ -1094,7 +1095,7 @@
   function cacheElements() {
     const ids = [
       "media-workspace", "workspace-frame", "media-button", "skip-to-content", "settings-button",
-      "stream-strip", "stream-strip-label", "stream-strip-button",
+      "stream-strip", "stream-cards-list", "stream-cards-more",
       "collection-actions-button", "collection-actions-panel",
       "download-options-button", "download-options-panel", "archive-selection-help",
       "media-actions-panel", "media-actions-heading",
@@ -2565,30 +2566,52 @@
   }
 
   // A video that is played as a stream has no file the collection could list.
-  // When the page (or network detection) reveals such a stream, a strip above
-  // the collection says so and leads to the Streaming video page.
+  // When the page (or network detection) reveals such a stream, a card above
+  // the collection offers it (popup/stream-cards.js).
   const STREAM_SCAN_INTERVAL_MS = 5000;
   const STREAM_SKIPPED_WARNING = /^\d+ streaming video manifests? (?:was|were) skipped\b/;
   let streamScanAt = 0;
   let streamScanGeneration = 0;
   let streamScanPageUrl = "";
+  let streamCards = null;
+  let streamCardsShown = null;
+
+  function streamCardsController() {
+    const StreamCards = globalThis.AnyDownloadStreamCards;
+    if (!streamCards && StreamCards && elements["stream-strip"] && elements["stream-cards-list"]) {
+      streamCards = StreamCards.create({
+        browser,
+        document,
+        section: elements["stream-strip"],
+        list: elements["stream-cards-list"],
+        moreButton: elements["stream-cards-more"],
+        context: () => {
+          const folder = Core.validateFolderPath(elements["folder-input"].value);
+          return {
+            incognito: state.incognito,
+            pageUrl: state.pageUrl,
+            pageTitle: state.pageTitle,
+            folder: folder.ok ? folder.value : ""
+          };
+        },
+        openStreamPage: openStreamingVideo,
+        onCount: () => updateMediaTypeTabs()
+      });
+    }
+    return streamCards;
+  }
 
   function renderStreamStrip() {
-    const strip = elements["stream-strip"];
-    if (!strip) {
+    const controller = streamCardsController();
+    if (!controller) {
       return;
     }
-    const count = state.streams.length;
-    strip.hidden = !count || state.smartFilters.mediaType === "image" || state.showSelected || state.showIgnored;
-    if (!count) {
-      return;
-    }
-    const hosts = Array.from(new Set(state.streams.map((stream) => hostFromUrl(stream.url)).filter(Boolean)));
-    const label = tn(count, "{count} video stream found on this page", "{count} video streams found on this page",
-      { count: count.toLocaleString() });
-    const text = hosts.length ? `${label} · ${hosts.slice(0, 2).join(", ")}${hosts.length > 2 ? "…" : ""}` : label;
-    if (elements["stream-strip-label"].textContent !== text) {
-      elements["stream-strip-label"].textContent = text;
+    controller.suppress(state.smartFilters.mediaType === "image" || state.showSelected || state.showIgnored);
+    // Called on every repaint of the collection: the cards are rebuilt only
+    // when the streams themselves changed.
+    if (streamCardsShown !== state.streams) {
+      streamCardsShown = state.streams;
+      controller.update(state.streams, state.streamMedia);
     }
   }
 
@@ -2632,6 +2655,13 @@
     if (generation !== streamScanGeneration || tabId !== state.sourceTabId) {
       return;
     }
+    // The same streams as before keep their cards and what was read for them.
+    const unchanged = scan.candidates.length === state.streams.length &&
+      scan.candidates.every((candidate, index) => candidate.url === state.streams[index].url);
+    if (unchanged && JSON.stringify(scan.media) === JSON.stringify(state.streamMedia)) {
+      return;
+    }
+    state.streamMedia = scan.media;
     state.streams = scan.candidates;
     renderStreamStrip();
   }
@@ -3208,6 +3238,10 @@
       counts.any += 1;
       counts[mediaTypeFor(image)] += 1;
     }
+    // Videos played as a stream are cards above the collection.
+    const streamed = streamCards && typeof streamCards.count === "function" ? streamCards.count() : 0;
+    counts.any += streamed;
+    counts.video += streamed;
     for (const [type, label] of [["any", t("All")], ["image", t("Images")], ["video", t("Videos")]]) {
       const button = elements[`media-type-${type}-button`];
       button.textContent = `${label} (${counts[type].toLocaleString()})`;
@@ -7743,8 +7777,6 @@
       hidePanel("collection-actions-panel");
       return openStreamingVideo().catch((error) => setNotice(error.message || String(error), "error"));
     });
-    elements["stream-strip-button"].addEventListener("click", () =>
-      openStreamingVideo().catch((error) => setNotice(error.message || String(error), "error")));
     elements["clear-gallery-button"].addEventListener("click", () => {
       hidePanel("collection-actions-panel");
       return clearSiteGallery();

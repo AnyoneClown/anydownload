@@ -266,6 +266,35 @@
     return parts.join(" · ") || "Default quality";
   }
 
+  // Roughly how large a download will be, from the bitrate a manifest
+  // declares. `exact` is false when only the peak bitrate is known, which
+  // makes the result an upper bound rather than an estimate.
+  function estimateBytes(option, durationSeconds) {
+    const seconds = finiteNumber(durationSeconds, 0);
+    const average = finiteNumber(option && option.averageBandwidth, 0);
+    const peak = finiteNumber(option && option.bandwidth, 0);
+    const bandwidth = average > 0 ? average : peak;
+    if (!(seconds > 0) || !(bandwidth > 0)) {
+      return null;
+    }
+    return { bytes: Math.round(bandwidth * seconds / 8), exact: average > 0 };
+  }
+
+  // A short, stable name for a stream address. Job records carry it instead
+  // of the address itself, which often contains an access token.
+  function streamKey(url) {
+    const text = String(url || "");
+    let left = 0x811c9dc5;
+    let right = 0x01000193;
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      left = Math.imul(left ^ code, 0x01000193) >>> 0;
+      right = Math.imul(right ^ code, 0x85ebca6b) >>> 0;
+      right = ((right << 13) | (right >>> 19)) >>> 0;
+    }
+    return `${left.toString(16).padStart(8, "0")}${right.toString(16).padStart(8, "0")}`;
+  }
+
   // Highest resolution first, then bitrate; entries without video last.
   function sortByQuality(options) {
     return options.slice().sort((left, right) =>
@@ -332,6 +361,59 @@
     return result;
   }
 
+  function optionalHttpUrl(value) {
+    try {
+      return value ? resolveHttpUrl(String(value)) : "";
+    } catch (_error) {
+      return "";
+    }
+  }
+
+  function mediaFacts(value) {
+    const source = value && typeof value === "object" ? value : {};
+    const duration = finiteNumber(source.durationSeconds, 0);
+    return {
+      poster: optionalHttpUrl(source.poster),
+      durationSeconds: duration > 0 && duration <= 100 * 60 * 60 ? duration : 0,
+      width: Math.max(0, Math.round(finiteNumber(source.width, 0))),
+      height: Math.max(0, Math.round(finiteNumber(source.height, 0)))
+    };
+  }
+
+  // What a page says about its video, so that a stream can be shown as that
+  // video rather than as an address: a title, a poster, a duration, and the
+  // same for each stream a <video> element names directly.
+  function normalizeMedia(value) {
+    const source = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    const items = [];
+    const seen = new Set();
+    for (const entry of Array.isArray(source.items) ? source.items : []) {
+      const url = optionalHttpUrl(entry && entry.url);
+      if (!url || seen.has(url)) {
+        continue;
+      }
+      seen.add(url);
+      items.push({ url, ...mediaFacts(entry) });
+      if (items.length >= LIMITS.MAX_CANDIDATES) {
+        break;
+      }
+    }
+    return { title: boundedText(source.title, 300), ...mediaFacts(source), items };
+  }
+
+  // The facts to show for one stream: its own, or else the page's.
+  function mediaFor(media, url) {
+    const page = normalizeMedia(media);
+    const own = page.items.find((item) => item.url === url) || {};
+    return {
+      title: page.title,
+      poster: own.poster || page.poster,
+      durationSeconds: own.durationSeconds || page.durationSeconds,
+      width: own.width || 0,
+      height: own.height || 0
+    };
+  }
+
   // What the user can change about streaming downloads (Settings page).
   const SETTINGS_KEY = "streamSettings:v1";
   const MAX_FETCH_CONCURRENCY = 8;
@@ -353,17 +435,21 @@
     StreamError,
     boundedText,
     byteRange,
+    estimateBytes,
     fail,
     finiteNumber,
     formatBytes,
     formatDuration,
     isHttpUrl,
     manifestKind,
+    mediaFor,
     normalizeCandidates,
+    normalizeMedia,
     normalizeSettings,
     qualityLabel,
     resolveHttpUrl,
     sortByQuality,
+    streamKey,
     validatePlan
   });
 

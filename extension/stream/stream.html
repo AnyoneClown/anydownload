@@ -24,7 +24,7 @@
       <header class="page-header">
         <div class="header-copy">
           <p class="eyebrow">Streaming video</p>
-          <h1>Download a video stream</h1>
+          <h1 id="page-heading">Download a video stream</h1>
           <p id="job-summary" class="subtitle">Looking for video streams on the page…</p>
         </div>
       </header>
@@ -36,59 +36,41 @@
         <p>Open AnyDownload on the page with the video, then choose Page actions and Streaming video.</p>
       </section>
 
-      <section id="progress-panel" class="card progress-card" aria-labelledby="status-heading" hidden>
-        <div class="status-row">
-          <div>
-            <p class="section-label">Status</p>
-            <h2 id="status-heading">Preparing…</h2>
-          </div>
-          <button id="cancel-button" class="danger-button" type="button"><svg class="button-icon" aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>Cancel</button>
-        </div>
-        <progress id="job-progress" max="1" value="0" aria-label="Stream parts downloaded" aria-describedby="progress-description"></progress>
-        <p id="progress-description" class="progress-description" role="status" aria-live="polite" aria-atomic="true">Waiting to start</p>
-        <p id="keep-open-notice" class="keep-open-notice">Keep this tab open until the video is saved. Closing it cancels the download and removes the temporary file.</p>
-        <dl class="stats" aria-label="Download statistics">
-          <div>
-            <dt>Parts</dt>
-            <dd><span id="parts-done">0</span> / <span id="parts-total">0</span></dd>
-          </div>
-          <div>
-            <dt>Video time</dt>
-            <dd id="time-label">0:00</dd>
-          </div>
-          <div>
-            <dt>Downloaded</dt>
-            <dd id="byte-count">0 B</dd>
-          </div>
-          <div>
-            <dt>Destination</dt>
-            <dd id="destination-label">Downloads</dd>
-          </div>
-        </dl>
-      </section>
-
       <section class="card" aria-labelledby="sources-heading">
         <div class="section-heading">
           <div>
             <p class="section-label">Found on the page</p>
-            <h2 id="sources-heading">Video streams</h2>
+            <h2 id="sources-heading">Videos</h2>
           </div>
-          <button id="rescan-button" class="quiet-button" type="button" title="Look at the page again. Start the video first: most players only request the stream after you press play.">Scan the page again</button>
+          <button id="rescan-button" class="quiet-button" type="button" title="Look at the page again. Start the video first: most players only request the stream after you press play."><svg class="button-icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M16 10a6 6 0 1 1-1.8-4.3M16 4v3.5h-3.5"/></svg>Scan the page again</button>
         </div>
-        <p id="sources-empty" class="empty-state">No stream was found yet. Start the video on the page, then choose Scan the page again, or paste the stream address below.</p>
-        <ol id="sources-list" class="result-list stream-list" aria-label="Video streams"></ol>
-        <div id="catcher-panel" class="catcher-panel" hidden>
-          <p id="catcher-status" class="field-help" role="status"></p>
-          <button id="catcher-button" class="quiet-button" type="button">Turn on network detection</button>
-        </div>
-        <form id="manual-form" class="manual-form">
-          <label for="manual-input">Stream address (.m3u8 or .mpd)</label>
-          <div class="manual-row">
-            <input id="manual-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" maxlength="16384" placeholder="https://example.com/video/master.m3u8">
-            <button id="manual-button" class="quiet-button" type="submit">Add</button>
+        <p id="sources-empty" class="empty-state">No video was found yet. Start the video on the page, then choose Scan the page again.</p>
+        <ol id="sources-list" class="result-list stream-list" aria-label="Videos"></ol>
+        <div id="progress-panel" class="stream-progress" hidden>
+          <div class="stream-progress-line">
+            <strong id="status-heading">Preparing…</strong>
+            <span id="progress-description" class="progress-description" role="status" aria-live="polite" aria-atomic="true">Waiting to start</span>
+            <button id="cancel-button" class="danger-button" type="button"><svg class="button-icon" aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg>Cancel</button>
           </div>
-        </form>
-        <p class="field-help">Only streams without DRM can be saved. Live broadcasts are not supported.</p>
+          <progress id="job-progress" max="1" value="0" aria-label="Download progress" aria-describedby="progress-description"></progress>
+          <p id="keep-open-notice" class="keep-open-notice">Keep this tab open until the video is saved. Closing it cancels the download.</p>
+        </div>
+        <details id="more-panel" class="more-panel">
+          <summary>The video is not listed?</summary>
+          <p class="field-help">Most players request the stream only after you press play. Start the video on the page, then choose Scan the page again.</p>
+          <div id="catcher-panel" class="catcher-panel" hidden>
+            <p id="catcher-status" class="field-help" role="status"></p>
+            <button id="catcher-button" class="quiet-button" type="button">Turn on network detection</button>
+          </div>
+          <form id="manual-form" class="manual-form">
+            <label for="manual-input">Or paste the stream address (.m3u8 or .mpd)</label>
+            <div class="manual-row">
+              <input id="manual-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" maxlength="16384" placeholder="https://example.com/video/master.m3u8">
+              <button id="manual-button" class="quiet-button" type="submit">Add</button>
+            </div>
+          </form>
+          <p class="field-help">Only streams without DRM can be saved. Live broadcasts are not supported.</p>
+        </details>
       </section>
 
       <section id="engine-panel" class="card" aria-labelledby="engine-heading" hidden>
@@ -99,13 +81,13 @@
           </div>
           <button id="engine-button" class="quiet-button" type="button">Search this page</button>
         </div>
-        <p id="engine-status" class="empty-state">yt-dlp runs inside Firefox and knows how many video sites publish their streams. Nothing is sent to AnyDownload.</p>
+        <p id="engine-status" class="field-help">yt-dlp runs inside Firefox and knows how many video sites publish their streams. Nothing is sent to AnyDownload.</p>
         <label class="option-row">
           <input id="engine-cookies-input" type="checkbox"><span>Use my session on that site (needed for videos that require signing in)</span>
         </label>
       </section>
 
-      <section class="card" aria-labelledby="downloads-heading">
+      <section id="downloads-panel" class="card" aria-labelledby="downloads-heading" hidden>
         <div class="section-heading">
           <div>
             <p class="section-label">Files</p>
@@ -113,7 +95,6 @@
           </div>
           <button id="show-downloads-button" class="quiet-button" type="button" hidden><svg class="button-icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M2 6V4h6l2 2h8v10H2V6Z"/></svg>Open Downloads</button>
         </div>
-        <p id="downloads-empty" class="empty-state">Videos appear here when Firefox has saved them.</p>
         <ol id="downloads-list" class="result-list" aria-label="Saved videos"></ol>
       </section>
     </main>
@@ -130,6 +111,7 @@
     <script src="../shared/stream-catcher.js"></script>
     <script src="../shared/stream-jobs.js"></script>
     <script src="pipeline.js"></script>
+    <script src="runner.js"></script>
     <script src="launcher.js"></script>
     <script src="../engine/formats.js"></script>
     <script src="../engine/engine-page.js"></script>

@@ -29,7 +29,7 @@ assert.deepEqual(
   [
     "../locales/uk.js", "../shared/i18n.js", "../shared/navigation.js", "../shared/core.js", "../shared/streams.js", "../shared/hls.js", "../shared/dash.js",
     "../shared/stream-detect.js", "../shared/stream-cleanup.js", "../shared/stream-catcher.js", "../shared/stream-jobs.js",
-    "pipeline.js", "launcher.js",
+    "pipeline.js", "runner.js", "launcher.js",
     "../engine/formats.js", "../engine/engine-page.js", "stream.js"
   ],
   "Streaming video scripts must load in dependency order"
@@ -263,7 +263,10 @@ function fakeFetcher(files) {
   assert.equal((await Launcher.scanTab(partial, 5)).candidates.length, 1, "A frame that cannot be inspected does not hide the page's own streams");
   assert.equal(partial.calls.executeScript.length, 2);
   const blocked = await Launcher.scanTab(fakeBrowser([], { scriptFails: true }), 5);
-  assert.deepEqual(blocked, { candidates: [], pageUrl: "", pageTitle: "", inspected: false, caught: 0 });
+  assert.deepEqual(blocked, {
+    candidates: [], pageUrl: "", pageTitle: "", inspected: false, caught: 0,
+    media: { title: "", poster: "", durationSeconds: 0, width: 0, height: 0, items: [] }
+  });
   assert.equal((await Launcher.scanTab(fakeBrowser(frames), undefined)).inspected, false);
   const failing = fakeBrowser(frames, { createFails: true });
   await assert.rejects(Launcher.openStreamPage({ browser: failing, tabId: 5, incognito: false }), /No window/);
@@ -320,6 +323,55 @@ function fakeFetcher(files) {
     throw new Error("detached");
   } }, [{ name: "https://cdn.example/x.mpd" }], "https://site.example/");
   assert.deepEqual(broken.candidates, [{ url: "https://cdn.example/x.mpd", kind: "dash" }]);
+
+  // What the page says about its video travels with the candidates.
+  const metas = {
+    'meta[property="og:title"]': element({ content: "A Slow Summer" }),
+    'meta[property="og:image"]': element({ content: "/poster.jpg#top" }),
+    'meta[property="video:duration"]': element({ content: "96" })
+  };
+  const videoElement = (attributes, facts) => ({
+    ...element(attributes),
+    currentSrc: facts.currentSrc || "",
+    duration: facts.duration,
+    videoWidth: facts.width || 0,
+    videoHeight: facts.height || 0,
+    querySelectorAll: () => (facts.sources || []).map((src) => element({ src })),
+    getBoundingClientRect: () => ({ width: facts.boxWidth || 0, height: facts.boxHeight || 0 })
+  });
+  const videos = [
+    videoElement({ src: "/video/master.m3u8", poster: "thumb.jpg" }, { duration: 95.5, width: 1920, height: 1080, boxWidth: 640, boxHeight: 360 }),
+    videoElement({ poster: "javascript:alert(1)" }, { duration: NaN, sources: ["/other/list.mpd"], boxWidth: 1280, boxHeight: 720 }),
+    // No poster and nothing known yet: it must not replace what the page says.
+    videoElement({ src: "/video/later.m3u8" }, { duration: NaN, boxWidth: 1920, boxHeight: 1080 }),
+    videoElement({}, { currentSrc: "blob:https://site.example/1", duration: 12, boxWidth: 100, boxHeight: 50 })
+  ];
+  const described = detect({
+    querySelector: (selector) => metas[selector] || null,
+    querySelectorAll: (selector) => (selector === "video" ? videos : [element({ src: "/video/master.m3u8" }), element({ src: "/other/list.mpd" })])
+  }, [], "https://site.example/watch");
+  assert.deepEqual(described.media, {
+    title: "A Slow Summer",
+    poster: "https://site.example/thumb.jpg",
+    durationSeconds: 95.5,
+    items: [
+      { url: "https://site.example/video/master.m3u8", poster: "https://site.example/thumb.jpg", durationSeconds: 95.5, width: 1920, height: 1080 },
+      { url: "https://site.example/other/list.mpd", poster: "", durationSeconds: 0, width: 0, height: 0 }
+    ]
+  }, "The largest video that says anything describes the page; a video that names a stream describes that stream");
+  const plain = detect({ querySelector: (selector) => metas[selector] || null, querySelectorAll: () => [] }, [], "https://site.example/watch");
+  assert.deepEqual(plain.media, { title: "A Slow Summer", poster: "https://site.example/poster.jpg", durationSeconds: 96, items: [] });
+  const bare = detect({
+    querySelector: (selector) => metas[selector] || null,
+    querySelectorAll: (selector) => (selector === "video"
+      ? [videoElement({ src: "/video/master.m3u8" }, { duration: NaN, boxWidth: 640, boxHeight: 360 })]
+      : [element({ src: "/video/master.m3u8" })])
+  }, [], "https://site.example/watch");
+  assert.deepEqual(bare.media, {
+    title: "A Slow Summer", poster: "https://site.example/poster.jpg", durationSeconds: 96,
+    items: [{ url: "https://site.example/video/master.m3u8", poster: "", durationSeconds: 0, width: 0, height: 0 }]
+  }, "A video without a poster has none: the page's address is not a picture");
+  assert.deepEqual(detected.media, { title: "", poster: "", durationSeconds: 0, items: [] }, "A document that cannot be asked keeps the streams it found");
 
   // --- Scratch file cleanup ----------------------------------------------------------
 

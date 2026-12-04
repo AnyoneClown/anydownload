@@ -47,7 +47,7 @@ def make_fixtures(directory):
               '-pix_fmt', 'yuv420p', '-b:v', '300k', '-c:a', 'aac', '-b:a', '64k', '-ac', '2']
     hls = ['-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod']
     ffmpeg = ['ffmpeg', '-loglevel', 'error', '-y']
-    for name in ('ts', 'sep', 'aes', 'dash', 'slow', 'bad'):
+    for name in ('ts', 'sep', 'aes', 'dash', 'slow', 'stall', 'bad'):
         (directory / name).mkdir()
     run(ffmpeg + source + encode + hls + ['-hls_segment_filename', 'ts/seg%03d.ts', 'ts/index.m3u8'], directory)
     run(ffmpeg + source + encode + ['-map', '0:v', '-map', '1:a'] + hls + [
@@ -66,6 +66,13 @@ def make_fixtures(directory):
     for index in range(40):
         slow += ['#EXTINF:2,', f'../slowseg/{segments[index % len(segments)]}?n={index}']
     (directory / 'slow/index.m3u8').write_text('\n'.join(slow + ['#EXT-X-ENDLIST', '']))
+    # /stall/ is the TS stream again; the server holds back all but its first
+    # segment for longer than Firefox lets an idle background page live.
+    stalled = []
+    for line in (directory / 'ts/index.m3u8').read_text().splitlines():
+        stalled.append(f'../stallseg/{line}?n={len([item for item in stalled if not item.startswith("#")])}'
+                       if line and not line.startswith('#') else line)
+    (directory / 'stall/index.m3u8').write_text('\n'.join(stalled + ['']))
     (directory / 'bad/drm.m3u8').write_text(
         '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
         '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://key",KEYFORMAT="com.apple.streamingkeydelivery"\n'
@@ -91,6 +98,18 @@ WATCH = {
                         b'<video controls><source src="/dash/manifest.mpd" type="application/dash+xml"></video>',
 }
 
+# Pages whose video the media manager offers as a card: named by og:title,
+# with a poster, playing one stream.
+FILM = {
+    '/film.html': b'<!doctype html><meta charset="utf-8"><title>Film fixture ready</title>'
+                  b'<meta property="og:title" content="Fixture film"><meta property="og:image" content="/poster.svg">'
+                  b'<video controls src="/stall/index.m3u8"></video>',
+    '/film-slow.html': b'<!doctype html><meta charset="utf-8"><title>Slow film fixture ready</title>'
+                       b'<video controls src="/slow/index.m3u8"></video>',
+}
+POSTER = b'<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#246"/></svg>'
+STALL_SECONDS = 36
+
 # The manifest is requested by a worker, so the page's own Resource Timing
 # never lists it: only network detection can find this stream.
 WORKER_PAGE = b'''<!doctype html><meta charset="utf-8"><title>Worker fixture</title>
@@ -105,6 +124,8 @@ TYPES = {'.m3u8': 'application/vnd.apple.mpegurl', '.mpd': 'application/dash+xml
 
 
 def make_handler(directory, log):
+    stall = {'until': None}
+
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -124,11 +145,15 @@ def make_handler(directory, log):
         def do_GET(self):
             path = self.path.split('?', 1)[0]
             log.append({'path': path, 'referer': self.headers.get('Referer'), 'cookie': self.headers.get('Cookie'),
-                        'range': self.headers.get('Range')})
+                        'range': self.headers.get('Range'), 'at': time.monotonic()})
             if path == '/player.html':
                 return self.reply(200, PLAYER, 'text/html')
             if path in ('/watch-hls.html', '/watch-dash.html'):
                 return self.reply(200, WATCH[path], 'text/html')
+            if path in FILM:
+                return self.reply(200, FILM[path], 'text/html')
+            if path == '/poster.svg':
+                return self.reply(200, POSTER, 'image/svg+xml')
             if path == '/worker-player.html':
                 return self.reply(200, WORKER_PAGE, 'text/html')
             if path == '/worker.js':
@@ -140,6 +165,12 @@ def make_handler(directory, log):
                 if 'session=fixture' not in (self.headers.get('Cookie') or '') or '127.0.0.1' not in (self.headers.get('Referer') or ''):
                     return self.reply(403, b'forbidden')
                 path = path[len('/guarded'):]
+            if path.startswith('/stallseg/'):
+                if not self.path.endswith('?n=0'):
+                    if stall['until'] is None:
+                        stall['until'] = time.monotonic() + STALL_SECONDS
+                    time.sleep(max(0, stall['until'] - time.monotonic()))
+                path = '/ts/' + path[len('/stallseg/'):]
             if path.startswith('/slowseg/'):
                 time.sleep(0.35)
                 path = '/ts/' + path[len('/slowseg/'):]
@@ -170,11 +201,24 @@ def probe(file):
 
 
 SOURCES = '''return Array.from(document.querySelectorAll("#sources-list > li"), (item, index) => ({
-  index, title: item.querySelector(".stream-title").textContent, detail: item.querySelector(".stream-detail").textContent,
+  index, title: item.querySelector(".stream-title").textContent, detail: item.dataset.url || "", hidden: item.hidden,
   status: item.querySelector(".stream-status").textContent, failed: item.classList.contains("failed"),
   options: Array.from(item.querySelectorAll("select option"), option => option.textContent),
-  canDownload: !item.querySelector(".primary-button").hidden, needsAccess: !item.querySelector(".quiet-button").hidden
+  canDownload: !item.querySelector(".primary-button").hidden,
+  needsAccess: Array.from(item.querySelectorAll(".quiet-button")).some(button => !button.hidden && button.textContent === "Allow access")
 }));'''
+
+
+CARDS = '''return Array.from(document.querySelectorAll("#stream-cards-list > li"), item => ({
+  mode: item.dataset.mode, title: item.querySelector(".stream-card-title").textContent,
+  meta: item.querySelector(".stream-card-meta").textContent, status: item.querySelector(".stream-card-status").textContent,
+  poster: Boolean(item.querySelector(".stream-card-thumb img")),
+  options: Array.from(item.querySelectorAll("select option"), option => option.textContent),
+  buttons: Array.from(item.querySelectorAll("button")).filter(button => !button.hidden).map(button => button.textContent),
+  progress: item.querySelector("progress").hidden ? null : item.querySelector("progress").value
+}));'''
+CARD_CLICK = '''Array.from(document.querySelector("#stream-cards-list > li").querySelectorAll("button"))
+  .find(button => !button.hidden && button.textContent === arguments[0]).click();'''
 
 
 class Check:
@@ -247,7 +291,7 @@ class Check:
             state = self.driver.execute('''return {heading: document.getElementById("status-heading").textContent,
               description: document.getElementById("progress-description").textContent,
               busy: !document.getElementById("cancel-button").hidden,
-              parts: document.getElementById("parts-done").textContent + "/" + document.getElementById("parts-total").textContent,
+              parts: document.getElementById("job-progress").value + "/" + document.getElementById("job-progress").max,
               results: Array.from(document.querySelectorAll("#downloads-list > li"), item => ({text: item.textContent, complete: item.classList.contains("complete")}))};''')
             if not state['busy'] and state['heading'] not in ('Preparing…', 'Downloading…', 'Saving…'):
                 return state
@@ -267,10 +311,38 @@ class Check:
             new = [handle for handle in self.handles() if handle not in before]
             if new:
                 self.switch(new[0])
-                self.driver.wait(f'return document.readyState === "complete" && location.pathname.endsWith("/{path}");')
+                self.driver.wait(f'return document.readyState === "complete" && location.pathname.endsWith("/{path.split("?")[0]}");')
                 return new[0]
             time.sleep(.1)
         raise RuntimeError(f'{path} did not open')
+
+    def open_manager(self, tab, window_id=None):
+        """The media manager for a source tab, as a tab of its own."""
+        before = set(self.handles())
+        self.driver.async_execute('''
+          const properties = {url: browser.runtime.getURL("popup/popup.html?sourceTabId=" + arguments[0]), active: true};
+          if (arguments[1] !== null) properties.windowId = arguments[1];
+          await browser.tabs.create(properties); return true;''', tab['id'], window_id)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            new = [handle for handle in self.handles() if handle not in before]
+            if new:
+                self.switch(new[0])
+                self.driver.wait('return document.readyState === "complete" && location.pathname.endsWith("/popup/popup.html");')
+                return new[0]
+            time.sleep(.1)
+        raise RuntimeError('The media manager did not open')
+
+    def wait_card(self, condition, timeout=40):
+        """The manager's first stream card once `condition` holds for it."""
+        deadline = time.monotonic() + timeout
+        cards = []
+        while time.monotonic() < deadline:
+            cards = self.driver.execute(CARDS)
+            if cards and condition(cards[0]):
+                return cards[0]
+            time.sleep(.2)
+        raise RuntimeError(f'The stream card did not get there: {cards}')
 
     def scratch_files(self):
         return self.driver.async_execute('''
@@ -401,7 +473,7 @@ def main():
         slow_index = next(source['index'] for source in sources if source['detail'].endswith('/slow/index.m3u8'))
         known = set(downloads.rglob('*'))
         driver.execute('document.querySelectorAll("#sources-list > li")[arguments[0]].querySelector(".primary-button").click();', slow_index)
-        driver.wait('return Number(document.getElementById("parts-done").textContent) >= 3;', timeout=60)
+        driver.wait('return Number(document.getElementById("job-progress").value) >= 3;', timeout=60)
         during = check.scratch_files()
         check.ok('A running download owns one scratch file', isinstance(during, list) and len(during) == 1 and during[0].endswith('.part'), str(during))
         check.ok('Other downloads wait while one is running', driver.execute('return Array.from(document.querySelectorAll("#sources-list .primary-button")).every(button => button.disabled);'))
@@ -425,7 +497,7 @@ def main():
         print('Downloads page', flush=True)
         stream_handle = driver.command('WebDriver:GetWindowHandle')
         driver.execute('document.querySelectorAll("#sources-list > li")[arguments[0]].querySelector(".primary-button").click();', slow_index)
-        driver.wait('return Number(document.getElementById("parts-done").textContent) >= 2;', timeout=60)
+        driver.wait('return Number(document.getElementById("job-progress").value) >= 2;', timeout=60)
         history_handle = check.open_extension_tab('history/history.html')
         driver.wait('return document.querySelectorAll(".job-kind").length >= 6;', timeout=30)
         cards = driver.execute('''return Array.from(document.querySelectorAll(".job-card"), card => ({
@@ -456,6 +528,99 @@ def main():
         driver.async_execute('await AnyDownloadStreamCleanup.removeOrphanedScratchFiles(); return true;')
         check.ok('Orphaned scratch files are removed', check.scratch_files() == [], str(check.scratch_files()))
         main_handle = driver.command('WebDriver:GetWindowHandle')
+
+        print('Media manager', flush=True)
+        jobs_before = len(check.jobs())
+        tab = check.open_source_tab(page='/film.html')
+        handles_before = len(check.handles())
+        check.open_manager(tab)
+        card = check.wait_card(lambda item: item['mode'] == 'ready')
+        check.ok('The manager shows the stream as a card named after the video',
+                 card['title'] == 'Fixture film' and card['meta'] == '0:06 · 127.0.0.1 · HLS' and card['buttons'] == ['Download'], json.dumps(card))
+        loads = driver.async_execute('''return await new Promise(resolve => { const image = new Image();
+          image.onload = () => resolve("loads"); image.onerror = () => resolve("fails"); image.src = arguments[0] + "/poster.svg"; });''', origin)
+        check.ok('The card shows the page\'s poster', card['poster'],
+                 json.dumps(card) + f" poster {loads}, requested {len([entry for entry in log if entry['path'] == '/poster.svg'])} times")
+        known = set(downloads.rglob('*.mp4'))
+        log_mark = len(log)
+        driver.execute(CARD_CLICK, 'Download')
+        card = check.wait_card(lambda item: item['mode'] == 'busy')
+        check.ok('Download starts on the card, without opening a tab',
+                 card['buttons'] == ['Cancel'] and len(check.handles()) == handles_before + 1, json.dumps(card))
+        running = [job for job in check.jobs() if job['state'] == 'downloading']
+        check.ok('The background page runs the download: no tab owns the job',
+                 len(running) == 1 and running[0]['tabId'] is None and re.fullmatch(r'[a-f0-9]{16}', running[0]['key'] or ''), json.dumps(running))
+        # No extension page stays open: the manager is closed and the only
+        # tab left shows a website. The server now holds the video's parts
+        # back for longer than an idle background page is allowed to live.
+        driver.command('WebDriver:CloseWindow')
+        check.switch(main_handle)
+        driver.navigate(origin + '/login')
+        check.ok('No extension page is open while the video downloads', len(check.handles()) == handles_before, str(check.handles()))
+        deadline = time.monotonic() + STALL_SECONDS + 60
+        while time.monotonic() < deadline and not [file for file in downloads.rglob('*.mp4') if file not in known]:
+            time.sleep(.5)
+        saved = [file for file in downloads.rglob('*.mp4') if file not in known]
+        driver.navigate(blank)
+        driver.wait('return typeof AnyDownloadStreamLauncher === "object";')
+        # The file is on disk a moment before Firefox reports the download.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and [job for job in check.jobs() if job['state'] in ('downloading', 'saving')]:
+            time.sleep(.2)
+        finished = check.jobs()[0] if check.jobs() else {}
+        stalled = [entry for entry in log[log_mark:] if entry['path'].startswith('/stallseg/')]
+        lasted = (finished.get('finishedAt', 0) - finished.get('createdAt', 0)) / 1000
+        check.ok(f'The download survives {STALL_SECONDS} s without progress and without any page open ({lasted:.0f} s in all)',
+                 len(saved) == 1 and finished.get('state') == 'complete' and lasted >= STALL_SECONDS - 2 and len(stalled) == 3,
+                 json.dumps(finished) + f' {len(stalled)} segment requests')
+        if len(saved) == 1:
+            details = probe(saved[0])
+            check.ok('Manager download: complete and decodable',
+                     details['streams'].get('h264') == 150 and details['streams'].get('aac', 0) > 200 and not details['decodeErrors'], json.dumps(details))
+            check.ok('Manager download: named after the video, in the manager\'s folder',
+                     saved[0].name.startswith('Fixture film') and saved[0].suffix == '.mp4', str(saved[0]))
+        check.ok('Manager download: the page\'s site is sent as the referrer', stalled and all(entry['referer'] for entry in stalled), str(stalled[:1]))
+        check.ok('Manager download: no scratch file is left', check.scratch_files() == [], str(check.scratch_files()))
+        check.open_manager(tab)
+        card = check.wait_card(lambda item: item['mode'] == 'ready' and item['status'])
+        check.ok('A reopened manager shows the saved video on its card',
+                 card['status'].startswith('Saved as Fixture film') and card['buttons'] == ['Show file', 'Download again'], json.dumps(card))
+        driver.command('WebDriver:CloseWindow')
+        check.switch(main_handle)
+
+        slow_tab = check.open_source_tab(page='/film-slow.html')
+        manager_handle = check.open_manager(slow_tab)
+        card = check.wait_card(lambda item: item['mode'] == 'ready')
+        check.ok('A page without a title of its own names the card after the page', card['title'].startswith('Slow film fixture'), json.dumps(card))
+        known = set(downloads.rglob('*'))
+        driver.execute(CARD_CLICK, 'Download')
+        card = check.wait_card(lambda item: item['mode'] == 'busy' and item['progress'])
+        check.ok('The card follows the download\'s progress', re.match(r'\d+% · ', card['status']) and 0 < card['progress'] < 1, json.dumps(card))
+        driver.execute(CARD_CLICK, 'Cancel')
+        card = check.wait_card(lambda item: item['mode'] == 'ready')
+        check.ok('Cancelling on the card stops the download', card['status'] == 'Download cancelled.' and card['buttons'] == ['Download'], json.dumps(card))
+        check.ok('Cancelling on the card leaves no file behind', set(downloads.rglob('*')) == known and check.scratch_files() == [], str(check.scratch_files()))
+        driver.execute(CARD_CLICK, 'Download')
+        check.wait_card(lambda item: item['mode'] == 'busy')
+        check.open_extension_tab('history/history.html')
+        driver.wait('return document.querySelector(".job-card .status-pill") && document.querySelector(".job-card .status-pill").textContent === "Downloading";', timeout=30)
+        first = driver.execute('''const card = document.querySelector(".job-card"); return {
+          buttons: Array.from(card.querySelectorAll("button"), button => button.textContent),
+          note: card.querySelector(".history-note") ? card.querySelector(".history-note").textContent : ""};''')
+        check.ok('Downloads lists a background video without a tab to open',
+                 first['buttons'] == ['Cancel'] and first['note'] == 'Downloading in the background. You can close this page.', json.dumps(first))
+        driver.execute('Array.from(document.querySelector(".job-card").querySelectorAll("button")).find(button => button.textContent === "Cancel").click();')
+        driver.wait('return document.querySelector(".job-card .status-pill").textContent === "Cancelled";', timeout=30)
+        driver.command('WebDriver:CloseWindow')
+        check.switch(manager_handle)
+        card = check.wait_card(lambda item: item['mode'] == 'ready')
+        check.ok('A background video cancelled on Downloads stops on its card too', card['status'] == 'Download cancelled.', json.dumps(card))
+        driver.command('WebDriver:CloseWindow')
+        check.switch(main_handle)
+        manager_jobs = check.jobs()[:len(check.jobs()) - jobs_before]
+        check.ok('Manager downloads are recorded like any other streaming video',
+                 sorted(job['state'] for job in manager_jobs) == ['cancelled', 'cancelled', 'complete'] and all(job['tabId'] is None for job in manager_jobs)
+                 and not re.search(r'm3u8|stall|slow/', json.dumps(manager_jobs)), json.dumps(manager_jobs)[:600])
 
         if (extension / 'engine/runtime/manifest.json').exists():
             print('Video engine (yt-dlp in Pyodide)', flush=True)
@@ -574,6 +739,24 @@ def main():
         check.ok('Private window: the video is listed for private windows only',
                  len(private_jobs) == 1 and private_jobs[0]['state'] == 'complete' and not [job for job in check.jobs() if job['incognito']],
                  json.dumps(private_jobs)[:400])
+        handles_before = set(check.handles())
+        check.open_manager(tab, private['windowId'])
+        card = check.wait_card(lambda item: item['mode'] == 'private')
+        check.ok('Private window: a card offers the Streaming video page instead of a background download',
+                 card['buttons'][-1] == 'Download video…' and not card['options'], json.dumps(card))
+        driver.execute(CARD_CLICK, 'Download video…')
+        deadline = time.monotonic() + 20
+        opened_private = []
+        while time.monotonic() < deadline and not opened_private:
+            opened_private = [handle for handle in check.handles() if handle not in handles_before and handle != driver.command('WebDriver:GetWindowHandle')]
+            time.sleep(.2)
+        if opened_private:
+            check.switch(opened_private[0])
+            driver.wait('return document.readyState === "complete" && location.pathname.endsWith("/stream/stream.html");')
+        check.ok('Private window: the card opens Streaming video inside the private window',
+                 bool(opened_private) and driver.execute('return browser.extension.inIncognitoContext && location.pathname.endsWith("/stream/stream.html");'))
+        check.ok('Private window: the background page ran nothing for it',
+                 not [job for job in check.jobs() if job['incognito']] and len(check.jobs(True)) == 1, json.dumps(check.jobs(True))[:300])
         check.switch(main_handle)
         stored = driver.async_execute('''const local = await browser.storage.local.get(null); const text = JSON.stringify(local);
           return /guarded|m3u8|\\.mpd|stream\\//.test(text) || (local["streamHistory:v1"] || []).some(job => job.incognito);''')

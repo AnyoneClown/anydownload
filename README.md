@@ -39,7 +39,7 @@ The interface is in English and Ukrainian.
 
 | | |
 | --- | --- |
-| ![The toolbar popup over a photo page](docs/screenshots/02-popup.jpg) Open it from the toolbar on any page | ![Downloading an HLS stream in 1080p](docs/screenshots/05-streaming-video.jpg) Save streaming video as one MP4 |
+| ![The toolbar popup over a photo page](docs/screenshots/02-popup.jpg) Open it from the toolbar on any page | ![A streaming video downloading from its card in the media manager](docs/screenshots/05-streaming-video.jpg) Save streaming video as one MP4 |
 | ![Filters for format, size and orientation](docs/screenshots/04-filters.jpg) Filter by type, format, size and orientation | ![A full-size preview of one photo](docs/screenshots/03-preview.jpg) Preview before you download |
 | ![The download queue with files in progress](docs/screenshots/07-downloads.jpg) A queue with pause, retries and history | ![Three trackers and their review list](docs/screenshots/06-trackers.jpg) Trackers watch pages for new media |
 
@@ -79,7 +79,9 @@ The same manager opens in the Firefox Sidebar, with a compact list at narrow wid
 
 ## Streaming video
 
-Many players do not expose a video file: they request an HLS (`.m3u8`) or DASH (`.mpd`) stream in small parts. Start the video, then choose **Page actions → Streaming video…**. The page that opens lists the streams the tab has requested, lets you choose a quality, and saves the video with its audio as one file in your download folder. If nothing is listed, choose **Scan the page again** after the video starts, or paste the stream address. When the page or the network reveals a stream, the media manager also says so above the collection, with a **Download video…** button.
+Many players do not expose a video file: they request an HLS (`.m3u8`) or DASH (`.mpd`) stream in small parts. Start the video and open AnyDownload: each stream the page plays appears as a card above the collection, with the video's title, poster, duration and a menu of qualities with their estimated sizes. **Download** saves the video with its audio as one file in the manager's download folder. The download runs in the background: the card and the **Downloads** tab show its progress, and you can close the manager or the page with the video.
+
+**Page actions → Streaming video…** opens a separate page for the cases a card does not cover: pasting a stream address, the video engine, and private windows, whose videos are downloaded inside the private window and need that page to stay open. If no card appears, start the video and wait a few seconds, or choose **Scan the page again** on that page.
 
 A video being downloaded appears on **Downloads** with its progress, an **Open tab** button and **Cancel**; finished videos stay in the history there.
 
@@ -89,7 +91,7 @@ A video being downloaded appears on **Downloads** with its progress, an **Open t
 
 ### Network detection
 
-A page scan cannot see every stream: a page's own list of requests holds 250 entries and leaves out what its workers request, so on a busy video site the stream is often missing. **Network detection** closes that gap. When it is on, AnyDownload notices the addresses of streams (`.m3u8` and `.mpd`) that pages request, in every tab, and offers them like the ones found on the page.
+A page scan cannot see every stream: a page's own list of requests holds 250 entries and leaves out what its workers request, so on a busy video site the stream is often missing. **Network detection** closes that gap. When it is on, AnyDownload notices the addresses of streams (`.m3u8` and `.mpd`) that pages request, in every tab, and offers them as cards like the ones found on the page.
 
 It is off until you choose **Turn on network detection** on the Streaming video page or in **Settings**. Firefox only reports a request to an add-on that may access both the page and the server, so this asks for access to all websites. Only the addresses of streams are kept, per tab, in memory; they are gone when Firefox closes, and nothing else about your requests is read or stored. After turning it on, reload the page with the video and start it. A stream whose address does not end in `.m3u8` or `.mpd` is still not found this way.
 
@@ -120,7 +122,7 @@ npm run check         # both
 
 `tests/run-all.cjs` finds every `tests/*-tests.cjs` file, so a new test file needs no registration. Files ending in `-live-tests.cjs` call real services and only run when named, for example `npm test -- cloud-sync-live`. [CI](.github/workflows/ci.yml) runs `npm run check` on every push to `main` and on pull requests.
 
-When ffmpeg is installed, `npm test` also remuxes locally generated streams. To check the Streaming video page in a real Firefox (ffmpeg and Python 3.9+ required; nothing outside `127.0.0.1` is contacted):
+When ffmpeg is installed, `npm test` also remuxes locally generated streams. To check the Streaming video page and the manager's stream cards in a real Firefox (ffmpeg and Python 3.9+ required; nothing outside `127.0.0.1` is contacted):
 
 ```bash
 npm run check:streams

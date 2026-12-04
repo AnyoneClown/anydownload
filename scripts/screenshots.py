@@ -497,32 +497,20 @@ def scene_04_filters(studio, _state):
 
 
 def scene_05_streaming_video(studio, state):
-    open_manager(studio)
+    # A video played as a stream is a card in the media manager; the
+    # background page downloads it while the card shows how far it is.
+    studio.driver.navigate(studio.page('history/history.html'))
     film = studio.open_source('/film')
-    before = set(studio.driver.command('WebDriver:GetWindowHandles'))
-    studio.js('''
-      return await AnyDownloadStreamLauncher.openStreamPage({
-        tabId: arguments[0].id, windowId: arguments[0].windowId, incognito: false,
-        pageUrl: arguments[1], pageTitle: arguments[0].title, folder: "Website media/northlight.example"});''', film, SITE + '/film')
-    handle = None
-    for _ in range(100):
-        new = [item for item in studio.driver.command('WebDriver:GetWindowHandles') if item not in before]
-        if new:
-            handle = new[0]
-            break
-        time.sleep(.1)
-    original = studio.driver.command('WebDriver:GetWindowHandle')
-    studio.driver.command('WebDriver:SwitchToWindow', {'handle': handle})
-    studio.driver.wait('return document.querySelector("#sources-list .primary-button") && !document.querySelector("#sources-list .primary-button").disabled;')
+    studio.driver.navigate(studio.page(f'popup/popup.html?sourceTabId={film["id"]}'))
+    card = 'document.querySelector("#stream-cards-list > li")'
+    studio.driver.wait(f'return {card} && {card}.dataset.mode === "ready";', timeout=40)
     state['limit'] = 900000
-    studio.driver.execute('document.querySelector("#sources-list .primary-button").click();')
-    studio.driver.wait('return Number(document.getElementById("parts-done").textContent) >= 9;', timeout=120)
+    studio.click('#stream-cards-list .primary-button')
+    studio.driver.wait(f'return {card}.dataset.mode === "busy" && {card}.querySelector("progress").value >= 0.35;', timeout=120)
     studio.shot('05-streaming-video', PUBLISH)
     state['limit'] = 0
-    studio.driver.execute('document.getElementById("cancel-button").click();')
-    time.sleep(1.5)
-    studio.driver.command('WebDriver:CloseWindow')
-    studio.driver.command('WebDriver:SwitchToWindow', {'handle': original})
+    studio.driver.execute(f'Array.from({card}.querySelectorAll("button")).find((button) => !button.hidden && button.textContent === "Cancel").click();')
+    studio.driver.wait(f'return {card}.dataset.mode !== "busy";', timeout=30)
 
 
 def scene_06_trackers(studio, _state):

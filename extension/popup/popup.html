@@ -118,11 +118,10 @@
           <button id="instagram-collections-button" class="toolbar-button instagram-collections-button" type="button" title="Collect the profile owner's active story and highlights" hidden>Stories &amp; highlights</button>
           <button id="sidebar-follow-button" class="toolbar-button sidebar-follow-button" type="button" title="Allow the Sidebar to follow every active webpage" hidden>Enable auto-follow</button>
         </div>
-        <div id="stream-strip" class="stream-strip" hidden>
-          <svg aria-hidden="true" viewBox="0 0 20 20"><rect x="2.5" y="4" width="15" height="12" rx="2"/><path d="m8.5 7.5 4 2.5-4 2.5Z"/></svg>
-          <span id="stream-strip-label" class="stream-strip-label" role="status"></span>
-          <button id="stream-strip-button" class="toolbar-button" type="button" title="Choose a quality and save the stream as one video file">Download video…</button>
-        </div>
+        <section id="stream-strip" class="stream-cards" aria-label="Videos played as a stream" hidden>
+          <ol id="stream-cards-list" class="stream-cards-list"></ol>
+          <button id="stream-cards-more" class="text-button" type="button" hidden></button>
+        </section>
         <strong id="summary-label" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true">0 media files</strong>
       </section>
 
@@ -378,7 +377,9 @@
     <script src="../shared/streams.js"></script>
     <script src="../shared/stream-detect.js"></script>
     <script src="../shared/stream-catcher.js"></script>
+    <script src="../shared/stream-jobs.js"></script>
     <script src="../stream/launcher.js"></script>
+    <script src="stream-cards.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>
