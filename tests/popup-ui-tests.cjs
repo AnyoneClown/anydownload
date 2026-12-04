@@ -1326,7 +1326,7 @@ for (const embedded of [false, true]) {
   assert.equal(workspaceFrame.src, uploadSrcBeforePrivateUpload);
   ui.state.incognito = false;
 
-  // --- Photos only, the manager's default filter: what it hides is always one click away.
+  // --- Photos only is how the manager lists images: always on, without a chip of its own.
   {
     const before = {
       images: ui.state.images, selected: [...ui.state.selected], filters: ui.state.smartFilters,
@@ -1352,17 +1352,25 @@ for (const embedded of [false, true]) {
     ui.renderImages();
     assert.deepEqual(shown(), [lake.url, unmeasured.url, handPicked.url, movie.url],
       "Photos only hides likely icons and pixels, keeps unmeasured images, and never hides videos");
-    const chip = photosChip();
-    assert.equal(chip.textContent, "Photos only · 2 hidden ×", "The chip says how many images the filter hides");
-    assert.equal(chip.getAttribute("aria-label"), "Remove filter: Photos only · 2 hidden");
-    assert.match(chip.title, /^Show 2 images that look like icons, logos/);
-    assert.equal(get("summary-label").textContent, "4 of 6 available shown · 2 hidden by Photos only");
+    assert.equal(photosChip(), undefined, "The manager's own way of listing images is not shown as a filter the user set");
+    assert.equal(get("active-filter-chips").hidden, true);
+    assert.equal(get("smart-filters-button").textContent, "Filters", "…and is not counted as one");
+    assert.equal(get("summary-label").textContent, "4 of 6 available shown · icons and logos hidden: 2",
+      "The summary says how much is hidden");
+    assert.equal(get("select-all-button").textContent, "Select matches only");
 
     get("media-type-video-button").click();
     assert.deepEqual(shown(), [movie.url], "The Videos tab lists videos while Photos only is on");
-    assert.equal(photosChip().textContent, "Photos only ×", "No image of this view is hidden by the filter");
     get("media-type-any-button").click();
-    assert.equal(photosChip().textContent, "Photos only · 2 hidden ×");
+    assert.equal(photosChip(), undefined);
+
+    // When nothing is hidden the view is simply the collection.
+    ui.state.images = [lake, movie];
+    ui.renderImages();
+    assert.equal(get("summary-label").textContent, "2 media items");
+    assert.equal(get("select-all-button").textContent, "Select all");
+    ui.state.images = [lake, logo, pixel, unmeasured, handPicked, movie];
+    ui.renderImages();
 
     // A file whose size was unknown is selected like any other. When its
     // real size shows it is an icon, an automatic selection is dropped and a
@@ -1375,22 +1383,12 @@ for (const embedded of [false, true]) {
     assert.equal(ui.state.selected.has(unmeasured.url), false, "A measured icon must not stay selected automatically");
     assert.equal(ui.state.selected.has(handPicked.url), true, "A hand-made selection survives the measurement");
     assert.deepEqual(shown(), [lake.url, movie.url]);
-    assert.equal(photosChip(), chip, "A changed hidden count updates the chip in place");
-    assert.equal(chip.textContent, "Photos only · 4 hidden ×");
+    assert.equal(get("summary-label").textContent, "2 of 6 available shown · icons and logos hidden: 4");
     assert.equal(get("selected-label").textContent, "1 selected · 1 hidden");
     ui.selectImage(handPicked, false);
     ui.state.selected.add(handPicked.url);
     ui.applyDimensionResult(lake.url, { width: 1600, height: 1000 });
     assert.equal(ui.state.selected.has(handPicked.url), true, "Only a measurement that hides a file deselects it");
-
-    const writesBeforeChip = settingsMessages.length;
-    chip.click();
-    assert.equal(ui.state.smartFilters.photosOnly, false, "Removing the chip shows everything the filter hid");
-    assert.equal(shown().length, 6);
-    assert.equal(photosChip(), undefined);
-    assert.equal(settingsMessages.length, writesBeforeChip + 1);
-    assert.equal(saved.smartFilters.photosOnly, false, "The choice is remembered like any other filter change");
-    assert.equal(get("summary-label").textContent, "6 media items");
 
     // Media was found but Photos only hides all of it: say so, with the count and a way to show it.
     ui.state.images = [logo, pixel];
@@ -1398,20 +1396,23 @@ for (const embedded of [false, true]) {
     ui.applySmartFiltersToControls({ ...Filters.DEFAULT_FILTERS, photosOnly: true });
     ui.renderImages();
     let emptyState = get("image-list").children[0];
-    assert.equal(emptyState.children[0].textContent, "Photos only is hiding 2 images");
+    assert.equal(emptyState.children[0].textContent, "2 images are hidden");
     assert.match(emptyState.children[1].textContent, /^They look like icons, logos, or other small graphics\. Show them/);
     assert.deepEqual(emptyState.children.slice(2).map(child => child.textContent), ["Show 2 hidden images"],
       "With no other filter, Clear filters would only repeat the same action");
     assert.equal(ui.state.selected.size, 0, "Hidden icons are never selected for download");
     emptyState.children[2].listeners.click();
     assert.equal(ui.state.smartFilters.photosOnly, false);
+    assert.equal(saved.smartFilters.photosOnly, true, "Showing icons and logos is not remembered: the next manager starts without them");
     assert.deepEqual(shown(), [logo.url, pixel.url]);
+    assert.equal(photosChip(), undefined);
+    assert.equal(get("summary-label").textContent, "2 media items");
 
     ui.applySmartFiltersToControls({ ...Filters.DEFAULT_FILTERS, photosOnly: true });
     get("filter-input").value = "logo";
     ui.renderImages();
     emptyState = get("image-list").children[0];
-    assert.equal(emptyState.children[0].textContent, "Photos only is hiding 1 image");
+    assert.equal(emptyState.children[0].textContent, "1 image is hidden");
     assert.match(emptyState.children[1].textContent, /^It looks like an icon, a logo, or another small graphic\. Show it/);
     assert.deepEqual(emptyState.children.slice(2).map(child => child.textContent), ["Show 1 hidden image", "Clear filters"],
       "Another active filter keeps its own recovery");
@@ -1432,7 +1433,7 @@ for (const embedded of [false, true]) {
     }, "local");
     assert.equal(get("backgrounds-input").checked, true, "A first stored background choice reaches an open manager");
     assert.equal(ui.state.smartFilters.format, "png", "A first stored filter choice reaches a manager showing its defaults");
-    assert.equal(ui.state.smartFilters.photosOnly, false);
+    assert.equal(ui.state.smartFilters.photosOnly, true, "Whatever was stored, the manager keeps Photos only as it is");
     ui.handleSettingsStorageChanges({
       includeBackgrounds: { oldValue: true },
       smartFilters: { oldValue: { ...Filters.DEFAULT_FILTERS, format: "png" } }
@@ -1447,12 +1448,12 @@ for (const embedded of [false, true]) {
     ui.state.pageUrl = "https://site.example/gallery";
     ui.state.tracker = null;
     ui.updateTrackerUi();
-    assert.match(get("tracker-status").textContent, /Photos only is on, so this tracker will skip videos\.$/);
+    assert.match(get("tracker-status").textContent, /This tracker will follow photos only: to include videos, edit it on the Trackers tab\.$/);
     assert.deepEqual({ ...ui.trackerFiltersFromControls() }, { ...Filters.DEFAULT_FILTERS, photosOnly: true });
     get("media-type-filter-select").value = "image";
     get("media-type-filter-select").listeners.change();
     ui.updateTrackerUi();
-    assert.doesNotMatch(get("tracker-status").textContent, /skip videos/);
+    assert.doesNotMatch(get("tracker-status").textContent, /photos only/);
     get("media-type-filter-select").value = "video";
     get("media-type-filter-select").listeners.change();
     assert.deepEqual({ ...ui.trackerFiltersFromControls() }, { ...Filters.DEFAULT_FILTERS, mediaType: "video" },
@@ -1460,7 +1461,7 @@ for (const embedded of [false, true]) {
     assert.equal(ui.state.smartFilters.photosOnly, true, "The manager's own filters are not changed by that");
     ui.applySmartFiltersToControls(Filters.DEFAULT_FILTERS);
     ui.updateTrackerUi();
-    assert.doesNotMatch(get("tracker-status").textContent, /Photos only/);
+    assert.doesNotMatch(get("tracker-status").textContent, /photos only/);
 
     ui.state.pageUrl = before.pageUrl;
     ui.state.tracker = before.tracker;
@@ -1503,7 +1504,12 @@ for (const embedded of [false, true]) {
   assert.equal(trackerMessages.length, 0, "Private edit links must not load normal trackers");
   editorBrowser.extension.inIncognitoContext = false;
   get("filter-input").value = "unrelated gallery search";
+  // The page ships the Photos only checkbox hidden; only tracker setup shows it.
+  get("photos-only-field").hidden = true;
+  get("photos-only-help").hidden = true;
   await editor.ui.initializeTrackerEditor();
+  assert.equal(get("photos-only-field").hidden, false, "A tracker's own Photos only setting is edited here");
+  assert.equal(get("photos-only-help").hidden, false);
   assert.match(get("photos-only-help").textContent, /^Tracks photos only: videos and images that look like icons/,
     "Tracker setup describes what Photos only means for a background check");
   assert.equal(editor.ui.state.tracker.id, tracker.id);
@@ -1572,7 +1578,11 @@ for (const embedded of [false, true]) {
   assert.equal(creatorMessages.length, 0);
   sourcePrivate = false;
   get("photos-only-help").textContent = "";
+  get("photos-only-field").hidden = true;
+  get("photos-only-help").hidden = true;
   await creator.ui.initializeTrackerCreator();
+  assert.equal(get("photos-only-field").hidden, false);
+  assert.equal(get("photos-only-help").hidden, false);
   assert.match(get("photos-only-help").textContent, /^Tracks photos only/);
   assert.deepEqual({ ...creator.ui.state.smartFilters }, { ...Filters.DEFAULT_FILTERS },
     "A new tracker without saved filters keeps the shared defaults: Photos only stays off");

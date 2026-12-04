@@ -235,6 +235,10 @@ def instrument(path):
     entry = '  document.addEventListener("DOMContentLoaded", () => {'
     assert source.count(entry) == 1
     source = source.replace(entry, HOOK + '\n' + entry)
+    # The fixture galleries are SVG files, which the manager never lists while
+    # Photos only is on. The measured copy lets the saved filters decide, as
+    # a baseline from before that rule does anyway.
+    source = source.replace('const ALWAYS_PHOTOS_ONLY = !trackerSetup;', 'const ALWAYS_PHOTOS_ONLY = false;')
     initialize = 'initialize().catch(handleInitializationError);'
     assert source.count(initialize) == 1
     source = source.replace(initialize,
@@ -286,9 +290,9 @@ def run_variant(name, extension, firefox, directory, origin, port, opening_only=
         ''', ADDON_ID, origin)
         driver.navigate(f'moz-extension://{uuid}/history/history.html')
         manager_handle = driver.command('WebDriver:GetWindowHandle')
-        # The fixture galleries are SVG files, which the manager's default
-        # "Photos only" filter hides. Store an explicit choice so every
-        # fixture item is listed and selected, as these measurements expect.
+        # The fixture galleries are SVG files, which "Photos only" hides.
+        # Store it as off so every fixture item is listed and selected, as
+        # these measurements expect (see instrument()).
         driver.async_execute('''
           await browser.storage.local.set({smartFilters: {mediaType: 'any', photosOnly: false, format: 'any',
             minWidth: 0, minHeight: 0, orientation: 'any'}});

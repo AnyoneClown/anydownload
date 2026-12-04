@@ -1052,32 +1052,45 @@ async function checkFirstScanDefaults() {
   assert.equal(fresh.messages.some((message) => message.type === "CLOUD_LOCAL_WRITE"), false,
     "Showing the defaults stores nothing");
 
-  // Reset filters still means "show everything".
+  // Reset filters goes back to how the manager lists a page: photos, no icons.
   fresh.elements.get("reset-filters-button").listeners.get("click")();
-  assert.equal(fresh.popup.state.smartFilters.photosOnly, false);
-  assert.deepEqual(shown(fresh), [lake.url, logo.url, pixel.url, clip.url]);
+  assert.equal(fresh.popup.state.smartFilters.photosOnly, true);
+  assert.deepEqual(shown(fresh), [lake.url, clip.url]);
   assert.deepEqual(
     JSON.parse(JSON.stringify(fresh.messages.filter((message) => message.type === "CLOUD_LOCAL_WRITE").at(-1).values.smartFilters)),
-    { mediaType: "any", photosOnly: false, format: "any", minWidth: 0, minHeight: 0, orientation: "any" },
-    "The reset is remembered as the user's choice");
+    { mediaType: "any", photosOnly: true, format: "any", minWidth: 0, minHeight: 0, orientation: "any" });
 
-  // A user who has saved filters keeps them, whatever they are.
-  for (const [smartFilters, expected] of [
-    [{ mediaType: "any", photosOnly: false, format: "any", minWidth: 0, minHeight: 0, orientation: "any" }, false],
-    [{ mediaType: "image" }, false],
-    [{ photosOnly: true, format: "jpeg" }, true]
+  // Icons shown from the empty list (the hidden checkbox carries that state)
+  // stay while this manager is open; it is not saved, so the next one starts
+  // without them again.
+  fresh.elements.get("photos-only-input").checked = false;
+  fresh.elements.get("photos-only-input").listeners.get("change")();
+  assert.deepEqual(shown(fresh), [lake.url, logo.url, pixel.url, clip.url]);
+  assert.equal(fresh.messages.filter((message) => message.type === "CLOUD_LOCAL_WRITE").at(-1).values.smartFilters.photosOnly, true,
+    "Showing icons and logos is never remembered");
+
+  // A user who has saved filters keeps them, except that Photos only is on
+  // whatever was saved: an earlier Clear filters must not bring the icons back.
+  for (const [smartFilters, kept] of [
+    [{ mediaType: "any", photosOnly: false, format: "any", minWidth: 0, minHeight: 0, orientation: "any" }, { format: "any", mediaType: "any" }],
+    [{ mediaType: "image" }, { format: "any", mediaType: "image" }],
+    [{ photosOnly: true, format: "jpeg" }, { format: "jpeg", mediaType: "any" }]
   ]) {
     const returning = popupHarness(undefined, { settings: { smartFilters, includeBackgrounds: true } });
     returning.setImages([lake, logo, pixel, clip]);
     await returning.popup.initialize();
-    assert.equal(returning.popup.state.smartFilters.photosOnly, expected, "Saved filters win over the new default");
+    assert.equal(returning.popup.state.smartFilters.photosOnly, true, "The manager always starts with Photos only");
+    assert.equal(returning.elements.get("photos-only-input").checked, true);
+    assert.deepEqual({ format: returning.popup.state.smartFilters.format, mediaType: returning.popup.state.smartFilters.mediaType }, kept,
+      "The other saved filters are kept");
     assert.equal(returning.elements.get("backgrounds-input").checked, true, "A saved background choice is kept");
     assert.equal(scanOptions(returning).includeBackgrounds, true);
   }
   const everything = popupHarness(undefined, { settings: { smartFilters: { photosOnly: false } } });
   everything.setImages([lake, logo, pixel, clip]);
   await everything.popup.initialize();
-  assert.equal(everything.popup.state.selected.size, 4, "With Photos only off, everything is listed and selected as before");
+  assert.deepEqual(Array.from(everything.popup.state.selected), [lake.url, clip.url],
+    "A saved “off” from an earlier version no longer lists or selects icons");
   assert.equal(everything.elements.get("backgrounds-input").checked, false,
     "Only an explicit saved choice turns background images on");
 }

@@ -66,7 +66,7 @@
       "{shown} of {total} available shown": "Показано {shown} із {total} доступних",
       "{shown} of {total} ignored shown": "Показано {shown} із {total} ігнорованих",
       "{size} received": "Отримано {size}",
-      "{summary} · {hidden} hidden by Photos only": "{summary} · приховано фільтром «Лише фото»: {hidden}",
+      "{summary} · icons and logos hidden: {hidden}": "{summary} · приховано значків і логотипів: {hidden}",
       "{time} left": "залишилося {time}",
       "{width} × {height} pixels": "{width} × {height} пікселів",
       "+ click": "+ клацання",
@@ -481,8 +481,6 @@
       "Hide downloaded ({count})": "Приховати завантажені ({count})",
       "Hide downloaded (0)": "Приховати завантажені (0)",
       "Hide files": "Сховати файли",
-      "Hide images that look like logos, icons, avatars, or tracking pixels. Videos stay visible.": "Приховати зображення, схожі на логотипи, значки, аватари чи пікселі відстеження. Відео залишаються видимими.",
-      "Hides images that look like icons, logos, avatars, or tracking pixels. Videos stay visible.": "Приховує зображення, схожі на значки, логотипи, аватари чи пікселі відстеження. Відео залишаються видимими.",
       "Highlight": "Актуальне",
       "Highlight {number}": "Актуальне {number}",
       "Highlights": "Актуальне",
@@ -958,7 +956,7 @@
       "Start tracking": "Почати відстеження",
       "Start tracking to create a baseline.": "Почніть відстеження, щоб записати базовий стан.",
       "Start tracking to create a baseline. Current matches are skipped unless you opt in above.": "Почніть відстеження, щоб записати базовий стан. Поточні збіги буде пропущено, якщо не ввімкнути їх обробку вище.",
-      "Start tracking to create a baseline. Current matches are skipped unless you opt in above. Photos only is on, so this tracker will skip videos.": "Почніть відстеження, щоб записати базовий стан. Поточні збіги буде пропущено, якщо не ввімкнути їх обробку вище. Увімкнено «Лише фото», тому цей трекер пропускатиме відео.",
+      "Start tracking to create a baseline. Current matches are skipped unless you opt in above. This tracker will follow photos only: to include videos, edit it on the Trackers tab.": "Почніть відстеження, щоб записати базовий стан. Поточні збіги буде пропущено, якщо не ввімкнути їх обробку вище. Цей трекер стежитиме лише за фото: щоб додати відео, відредагуйте його на вкладці «Трекери».",
       "Started {started} of {total} downloads. {failed} could not be started.": "Розпочато {started} із {total} завантажень. Не вдалося розпочати: {failed}.",
       "Started {started} of {total} downloads. {failed} could not be started. First problem: {problem}": "Розпочато {started} із {total} завантажень. Не вдалося розпочати: {failed}. Перша проблема: {problem}",
       "Starting": "Запускається",
@@ -1289,6 +1287,11 @@
         "{count} зображення",
         "{count} зображень"
       ],
+      "{count} images are hidden": [
+        "Приховано {count} зображення",
+        "Приховано {count} зображення",
+        "Приховано {count} зображень"
+      ],
       "{count} include patterns": [
         "{count} шаблон включення",
         "{count} шаблони включення",
@@ -1523,11 +1526,6 @@
         "Відкрито «Потокове відео»: на цій сторінці знайдено {count} потік.",
         "Відкрито «Потокове відео»: на цій сторінці знайдено {count} потоки.",
         "Відкрито «Потокове відео»: на цій сторінці знайдено {count} потоків."
-      ],
-      "Photos only is hiding {count} images": [
-        "«Лише фото» приховує {count} зображення",
-        "«Лише фото» приховує {count} зображення",
-        "«Лише фото» приховує {count} зображень"
       ],
       "Preparing Archive Progress for {count} original images…": [
         "Підготовка сторінки «Перебіг архівування» для {count} оригінального зображення…",

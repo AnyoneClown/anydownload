@@ -42,8 +42,8 @@
     {
       "file": "../docs/screenshots/04-filters.jpg",
       "caption": {
-        "en-US": "Filter by type, format, size and orientation. Photos only hides icons and logos.",
-        "uk": "Фільтри за типом, форматом, розміром та орієнтацією. «Лише фото» ховає значки й логотипи."
+        "en-US": "Filter by type, format, size and orientation. Icons and logos are left out.",
+        "uk": "Фільтри за типом, форматом, розміром та орієнтацією. Значки й логотипи не показуються."
       }
     },
     {
