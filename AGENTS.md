@@ -37,6 +37,8 @@ The video engine's runtime is not in the repository. `npm run engine:fetch` inst
 
 `npm run screenshots` retakes `docs/screenshots/` (used by `README.md` and the AMO listing) in a headless Firefox on a local demo site. The AMO listing's text and screenshot list live in `amo/`; the manually started **Update AMO listing** workflow sends them with `scripts/amo-listing.cjs`. A release does not change the listing.
 
+The website (landing page, privacy policy, terms of use; English and Ukrainian) lives in `site/` and is built by `scripts/build-site.cjs` (`npm run site:build`) into `site/dist/`; `npm run site:deploy` publishes it to Cloudflare at anydownload.anyoneclown.com. Its pages load nothing from other hosts (`site/static/_headers`), and a change to what the extension stores or sends needs the same change in `site/content/legal/privacy.*.html`. See **Website** in `README.md`.
+
 Preserve minimal permissions, strict validation, bounded storage/network work, and normal/private-context separation. Streaming video requests host access per site at the moment of use; only turning on the video engine or network detection asks for all websites.
 
 Interface text goes through `t()`, `tn()` or `localize()` from `extension/shared/i18n.js` and needs a Ukrainian entry in `extension/locales/uk.js`; `npm run i18n` reports what is missing. Functions injected into web pages and `extension/shared/` modules keep plain English text, which pages translate with `localize()` when they show it. See **Localization** in `README.md`.

@@ -13,7 +13,8 @@
       "uk": { "file": "description.uk.md" }
     },
     "homepage": {
-      "en-US": "https://github.com/AnyoneClown/anydownload"
+      "en-US": "https://anydownload.anyoneclown.com/",
+      "uk": "https://anydownload.anyoneclown.com/uk/"
     },
     "tags": ["download", "video downloader", "streaming", "youtube", "social media"]
   },

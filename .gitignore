@@ -8,3 +8,7 @@ __pycache__/
 *.xpi
 # Optional video engine runtime: installed by scripts/fetch-video-engine.cjs
 extension/engine/runtime/
+
+# Website build output (scripts/build-site.cjs) and Wrangler state
+site/dist/
+.wrangler/
