@@ -17,7 +17,10 @@
 </p>
 
 <p align="center">
-  <a href="https://addons.mozilla.org/firefox/addon/anydownload-media-downloader/"><b>Install from Firefox Add-ons →</b></a>
+  <a href="https://addons.mozilla.org/firefox/addon/anydownload-media-downloader/"><b>Install from Firefox Add-ons →</b></a><br>
+  <a href="https://anydownload.anyoneclown.com">Website</a> ·
+  <a href="https://anydownload.anyoneclown.com/privacy/">Privacy policy</a> ·
+  <a href="https://anydownload.anyoneclown.com/terms/">Terms of use</a>
 </p>
 
 ![The media manager lists every photo and video found on a page](docs/screenshots/01-media-manager.jpg)
@@ -231,6 +234,17 @@ Configure the repository secrets `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` before re
 The add-on's page on addons.mozilla.org is kept in `amo/`: `listing.json` holds the summary, tags and screenshot captions, and `description.*.md` the description in each language. To change the page, edit those files, then run the **Update AMO listing** workflow from the Actions tab. It uses the same AMO credentials as a release; `npm run amo:listing -- --dry-run` checks the files locally without sending anything. AMO allows an author 3 changes a minute, 10 an hour and 24 a day, so the workflow sleeps between changes, keeps screenshots that are already on the page, and continues where it stopped when it is run again. After retaking screenshots, start it with **Upload every screenshot again**.
 
 `npm run screenshots` retakes `docs/screenshots/` in a headless Firefox (ffmpeg and Python 3.9+ required). It opens the extension on a demo site served from your computer, whose photos are downloaded once from picsum.photos. Run it after a visible change to the interface, then update the listing. `docs/screenshots/social-preview.jpg` is the repository's social preview; GitHub only accepts it through **Settings → General → Social preview**.
+
+## Website
+
+`site/` is the project's website, <https://anydownload.anyoneclown.com>: a landing page, the privacy policy and the terms of use, in English and Ukrainian.
+
+- `site/content/en.cjs` and `uk.cjs` hold the text of the landing page, the header and the footer; `site/content/legal/` holds the privacy policy and the terms as one HTML fragment per language. Change the `UPDATED` date in `scripts/build-site.cjs` when a legal page changes.
+- `site/static/` is copied as it is: the stylesheet (colours taken from `extension/shared/theme.css`), the script for the demo in the hero, images, and `_headers` with a content policy that allows nothing from other hosts.
+- `npm run site:build` writes the pages to `site/dist/`. `npm test -- site` checks that both languages hold the same entries and that no page loads anything from another host.
+- `npm run site:deploy` builds and publishes to Cloudflare Workers static assets (`site/wrangler.jsonc`); it needs `npx wrangler login` once.
+
+After retaking screenshots, convert the ones the site shows again: `cwebp -q 84 -resize 1600 0` and `-q 82 -resize 960 0` from `docs/screenshots/` into `site/static/img/shots/`.
 
 ## Service setup
 

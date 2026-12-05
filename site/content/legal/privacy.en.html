@@ -1,0 +1,70 @@
+<h1>Privacy policy</h1>
+
+<div class="doc-summary">
+  <p><strong>The short version.</strong> AnyDownload collects nothing about you unless you turn on sync. It has no analytics, no advertising and no tracking. What it saves stays in Firefox on your device.</p>
+  <p>This website sets no cookies and loads nothing from other sites.</p>
+</div>
+
+<h2 id="who">Who is responsible</h2>
+<p>AnyDownload is an open-source Firefox extension made and maintained by one independent developer, known on GitHub as <a href="{repo}">AnyoneClown</a>. In this policy “we” means that developer.</p>
+<p>For anything about your data, write to <a href="mailto:{email}">{email}</a>. Questions that contain no personal details can also go to the <a href="{issues}">issue tracker</a>, which is public.</p>
+
+<h2 id="extension">The extension without sync</h2>
+<p>Until you turn on sync, AnyDownload sends us nothing. We have no server that the extension reports to, and it contains no analytics or crash reporting.</p>
+<p>These things are kept in Firefox’s storage for the extension, on your device:</p>
+<ul>
+  <li>the media it found on pages you opened it on, and your selections;</li>
+  <li>settings, filters, filename templates and ignore rules;</li>
+  <li>the download queue, history, statistics and the record of files you already downloaded;</li>
+  <li>trackers, the pages they watch and their review lists.</li>
+</ul>
+<p>Removing the extension deletes all of it. Data from private windows is kept apart, only for the session, and is gone when the private windows close.</p>
+<p>When AnyDownload scans a page, shows a preview, downloads a file or runs a tracker, Firefox connects to that website and to the servers that hold its media, as it does when you browse. Those sites see what any site sees of a visitor, such as your IP address, under their own policies.</p>
+
+<h2 id="permissions">Permissions</h2>
+<p>AnyDownload asks Firefox for access at the moment a feature needs it.</p>
+<div class="table-scroll">
+<table>
+  <thead><tr><th scope="col">Access</th><th scope="col">When it is used</th></tr></thead>
+  <tbody>
+    <tr><th scope="row">The current tab</th><td>Each time you open AnyDownload on a page, to find the media on that page.</td></tr>
+    <tr><th scope="row">One site</th><td>When you ask for something on it: the server of a video stream you download, a page you track, your own Immich server.</td></tr>
+    <tr><th scope="row">All websites</th><td>Only after you turn on the video engine or network detection. Both are off by default, and you can turn them off again.</td></tr>
+    <tr><th scope="row">Downloads, notifications, storage, alarms</th><td>To save files, tell you a batch is finished, keep the data listed above, and run trackers on schedule.</td></tr>
+  </tbody>
+</table>
+</div>
+<p><strong>Network detection</strong> notices the addresses of video streams (<code>.m3u8</code> and <code>.mpd</code>) that pages request. It keeps only those addresses, per tab, until Firefox closes. Nothing else about your requests is read or stored, and none of it leaves your device.</p>
+<p><strong>The video engine</strong> runs yt-dlp inside Firefox. It talks only to the site you are on. Nothing is sent to us or to any other service.</p>
+
+<h2 id="sync">Sync, if you turn it on</h2>
+<p>Sync keeps your preferences the same on several devices. It is off until you tick the consent box on the Sync page and sign in with Google. From then on these things are sent to our sync service:</p>
+<ul>
+  <li><strong>Your Google account identity</strong>, as Google provides it at sign-in: usually your email address, name, profile picture address and Google account ID. We never receive your Google password.</li>
+  <li><strong>Preferences</strong>: gallery layout, whether background images are scanned, filters and filename templates.</li>
+  <li><strong>Ignore rules</strong>: site names and hashed identifiers of the media you chose to ignore.</li>
+  <li><strong>Completed-download records</strong>: the website, a fingerprint of the media, the file name, the media type and the time it finished.</li>
+</ul>
+<p>These things are never sent: the files themselves, folders and Save As choices, the queue, history, statistics, collections, trackers, anything from private windows, and website cookies or logins.</p>
+<p>The sync service runs on <a href="https://supabase.com/privacy">Supabase</a>, in its Frankfurt (EU) region. Google handles the sign-in. Data travels over HTTPS and each account can read only its own rows. It is not end-to-end encrypted, so we are technically able to read it. We use it only to provide sync. We do not sell it, share it or use it for advertising.</p>
+<p>We process this data on the basis of your consent. Pausing sync or signing out stops further uploads from that device, and what is already stored stays until you ask us to delete it. To have your account and its data deleted, write to <a href="mailto:{email}">{email}</a> from the account’s email address. We delete it within 30 days.</p>
+
+<h2 id="immich">Uploads to your own Immich server</h2>
+<p>If you connect an Immich server, AnyDownload stores the server’s address and your API key with your sync account, so the connection works on your other devices. The key is stored encrypted and only your account can retrieve it.</p>
+<p>Photos go from Firefox on your device straight to your Immich server. They never pass through us. Disconnecting a server deletes its saved address and key from our service. It does not revoke the key in Immich, so revoke it there too if you no longer need it.</p>
+
+<h2 id="website">This website</h2>
+<p>The site is a set of static pages. It sets no cookies, uses no analytics and loads no fonts, scripts or images from other sites.</p>
+<p>It is hosted by <a href="https://www.cloudflare.com/privacypolicy/">Cloudflare</a>. Like any host, Cloudflare processes the technical details of each request, such as the IP address, browser type and time, to deliver the pages and protect them from abuse. We see only Cloudflare’s aggregate traffic figures, such as the number of requests per country.</p>
+<p>Links to Firefox Add-ons and GitHub lead to sites with their own policies. When you install or update AnyDownload, Mozilla handles the download under the <a href="https://www.mozilla.org/privacy/websites/">Mozilla privacy notice</a>.</p>
+<p>Email you send us is delivered through Cloudflare’s email routing to our mailbox. We use it only to answer you.</p>
+
+<h2 id="rights">Your rights</h2>
+<p>You can ask us for a copy of the data we hold about you, ask us to correct or delete it, and withdraw your consent to sync at any time. If you live in the EU, the UK or another place with similar law, you also have the right to complain to your data protection authority.</p>
+<p>Without sync we hold nothing about you, so there is nothing to request. Everything else is in Firefox on your device, under your control.</p>
+
+<h2 id="children">Children</h2>
+<p>AnyDownload is not aimed at children, and sync should not be used by anyone under 16.</p>
+
+<h2 id="changes">Changes to this policy</h2>
+<p>When this policy changes, we update this page and the date at the top. A change to what sync sends will also be listed in the <a href="{changelog}">changelog</a>.</p>
