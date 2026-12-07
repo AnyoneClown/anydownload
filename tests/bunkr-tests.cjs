@@ -1,0 +1,301 @@
+"use strict";
+
+const assert = require("assert").strict;
+const Bunkr = require("../extension/shared/bunkr.js");
+
+assert.equal(Bunkr.isSupportedUrl("https://bunkr.cr/a/au1h3lOB"), true);
+assert.equal(Bunkr.isSupportedUrl("https://bunkr.si/a/au1h3lOB?advanced=1"), true);
+assert.equal(Bunkr.isSupportedUrl("https://www.bunkrr.su/f/Ui6ZocjKBfVEu"), true);
+assert.equal(Bunkr.isSupportedUrl("https://bunkr.cr/v/Ui6ZocjKBfVEu"), true);
+assert.equal(Bunkr.isSupportedUrl("http://bunkr.cr/a/au1h3lOB"), false);
+assert.equal(Bunkr.isSupportedUrl("https://bunkr.cr/"), false);
+assert.equal(Bunkr.isSupportedUrl("https://bunkr.cr/a/au1h3lOB/extra"), false);
+assert.equal(Bunkr.isSupportedUrl("https://dl.bunkr.cr/file/26756179"), false);
+assert.equal(Bunkr.isSupportedUrl("https://bunkr.cr.evil.test/a/au1h3lOB"), false);
+assert.equal(Bunkr.isSupportedUrl("https://notbunkr.cr/a/au1h3lOB"), false);
+assert.equal(Bunkr.routeKeyForUrl("https://bunkr.cr/a/au1h3lOB"), "bunkr:album:au1h3lOB");
+assert.equal(Bunkr.routeKeyForUrl("https://bunkr.cr/i/Ui6ZocjKBfVEu"), "bunkr:file:Ui6ZocjKBfVEu");
+
+// Firefox serializes the function without its module closure.
+const collectFromPage = new Function(`return (${Bunkr.collectFromPage.toString()});`)();
+
+async function withGlobals(values, callback) {
+  const descriptors = new Map();
+  for (const [key, value] of Object.entries(values)) {
+    descriptors.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  }
+  try {
+    return await callback();
+  } finally {
+    for (const [key, descriptor] of descriptors) {
+      if (descriptor) {
+        Object.defineProperty(globalThis, key, descriptor);
+      } else {
+        delete globalThis[key];
+      }
+    }
+  }
+}
+
+function fakeDocument({ scripts = [], meta = {}, fileLink = "" } = {}) {
+  return {
+    title: "Album | Bunkr",
+    querySelectorAll(selector) {
+      assert.equal(selector, "script:not([src])");
+      return scripts.map((textContent) => ({ textContent }));
+    },
+    querySelector(selector) {
+      const property = /meta\[property="([^"]+)"\]/.exec(selector);
+      if (property) {
+        return property[1] in meta ? { getAttribute: () => meta[property[1]] } : null;
+      }
+      if (selector.includes("/file/") && fileLink) {
+        return { getAttribute: () => fileLink };
+      }
+      return null;
+    }
+  };
+}
+
+function response(status, body, contentType) {
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => name.toLowerCase() === "content-type" ? contentType || "application/json" : null },
+    text: async () => text
+  };
+}
+
+const SERVER = "e2f8a4c6-3d7b-4e19-9a5c-8b1d6f0e3a7c";
+function albumEntry(id, stem, original, slug, type, category) {
+  const extension = original.split(".").pop();
+  return `{
+  id:  ${id} ,
+  name: "${stem}.${extension}",
+  original: "${original}",
+  slug: "${slug}",
+  type: "${type}",
+  extension: "${category}",
+  size:  224391 ,
+  timestamp: "11:58:37 11/12/2023",
+  thumbnail: "https://static.scdn.st/${SERVER}/thumbs/${stem}.png",
+  cdnEndpoint: "/${stem}.${extension}"
+}`;
+}
+const albumScript = `window.albumFiles = [
+${[
+    albumEntry(1001, "first-AAAA1111", "first.jpg", "SlugFirst", "image/jpeg", "Image"),
+    albumEntry(1002, "clip-BBBB2222", "my \\x27clip\\x27 {1}.mp4", "SlugClip", "video/mp4", "Video"),
+    albumEntry(1003, "notes-CCCC3333", "notes.zip", "SlugZip", "application/zip", "File"),
+    albumEntry(1004, "last-DDDD4444", "last.png", "SlugLast", "image/png", "Image")
+  ].join(",\n")}
+];
+console.log("done");`;
+
+function bunkrFetch(log, overrides = {}) {
+  return async (url, init) => {
+    log.push({ url: String(url), init });
+    const target = new URL(String(url));
+    if (target.href === "https://dl.bunkr.cr/api/_001_v2") {
+      const { id } = JSON.parse(init.body);
+      if (overrides.api) {
+        const overridden = overrides.api(id);
+        if (overridden) return overridden;
+      }
+      const names = {
+        1001: "first-AAAA1111.jpg", 1002: "clip-BBBB2222.mp4", 1004: "last-DDDD4444.png"
+      };
+      return response(200, { mediafiles: "https://mlk-b.cdn.cr", path: `/storage/media/${names[id]}` });
+    }
+    if (target.origin === "https://glb-apisign.cdn.cr" && target.pathname === "/sign") {
+      if (overrides.sign) {
+        const overridden = overrides.sign(target.searchParams.get("path"));
+        if (overridden) return overridden;
+      }
+      return response(200, { token: "79271aa0626f7230c02f733bacfabf6133666576", ex: 1796676423 });
+    }
+    if (overrides.page) {
+      return overrides.page(target);
+    }
+    return response(404, "missing", "text/html");
+  };
+}
+
+(async () => {
+  // An album opened in its advanced view lists every file in the page itself.
+  {
+    const log = [];
+    const result = await withGlobals({
+      document: fakeDocument({ scripts: ["var other = 1;", albumScript] }),
+      fetch: bunkrFetch(log)
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB?advanced=1" }));
+    assert.equal(result.handled, true);
+    assert.deepEqual(result.images.map((image) => image.identityKey),
+      ["bunkr:SlugFirst", "bunkr:SlugClip", "bunkr:SlugLast"]);
+    const [first, clip, last] = result.images;
+    assert.equal(first.url,
+      "https://mlk-b.cdn.cr/storage/media/first-AAAA1111.jpg?token=79271aa0626f7230c02f733bacfabf6133666576&ex=1796676423");
+    assert.equal(first.previewUrl, `https://static.scdn.st/${SERVER}/thumbs/first-AAAA1111.png`);
+    assert.equal(first.filename, "first.jpg");
+    assert.equal(first.mediaType, "image");
+    assert.equal(first.sourceProvider, "bunkr");
+    assert.equal(clip.mediaType, "video");
+    assert.equal(clip.filename, "my 'clip' {1}.mp4", "Go template escapes and braces must survive the parse");
+    assert.equal(last.mimeType, "image/png");
+    // One thumbnail server: its first and last file name the storage host.
+    const apiCalls = log.filter((entry) => entry.url.includes("/api/_001_v2"));
+    assert.deepEqual(apiCalls.map((entry) => JSON.parse(entry.init.body).id).sort(), ["1001", "1004"]);
+    assert.ok(apiCalls.every((entry) => entry.init.credentials === "omit"));
+    const signCalls = log.filter((entry) => entry.url.startsWith("https://glb-apisign.cdn.cr/sign"));
+    assert.deepEqual(signCalls.map((entry) => new URL(entry.url).searchParams.get("path")).sort(), [
+      "/storage/media/clip-BBBB2222.mp4",
+      "/storage/media/first-AAAA1111.jpg",
+      "/storage/media/last-DDDD4444.png"
+    ]);
+    assert.ok(log.every((entry) => !entry.url.startsWith("https://bunkr.cr/")),
+      "An album already in the advanced view is not fetched again");
+    assert.deepEqual(result.warnings, ["1 Bunkr file is neither a photo nor a video and was skipped."]);
+  }
+
+  // A paginated album page reads the advanced view of the same album.
+  {
+    const log = [];
+    const result = await withGlobals({
+      document: fakeDocument({ scripts: ["var other = 1;"] }),
+      fetch: bunkrFetch(log, {
+        page: (target) => {
+          assert.equal(target.href, "https://bunkr.si/a/au1h3lOB?advanced=1");
+          return response(200, `<html><script>${albumScript}</script></html>`, "text/html");
+        }
+      })
+    }, () => collectFromPage({ pageUrl: "https://bunkr.si/a/au1h3lOB?page=2" }));
+    assert.equal(result.images.length, 3);
+    assert.equal(result.images[0].sourcePostUrl, "https://bunkr.si/f/SlugFirst");
+  }
+
+  // Two answers that disagree send every file of that server to the API.
+  {
+    const log = [];
+    const result = await withGlobals({
+      document: fakeDocument({ scripts: [albumScript] }),
+      fetch: bunkrFetch(log, {
+        api: (id) => id === "1004"
+          ? response(200, { mediafiles: "https://other.cdn.cr", path: "/storage/media/last-DDDD4444.png" })
+          : null
+      })
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB" }));
+    assert.equal(result.images.length, 3);
+    assert.equal(result.images[2].url.split("?")[0], "https://other.cdn.cr/storage/media/last-DDDD4444.png");
+    const apiIds = log.filter((entry) => entry.url.includes("/api/_001_v2"))
+      .map((entry) => JSON.parse(entry.init.body).id).sort();
+    assert.deepEqual(apiIds, ["1001", "1002", "1004"]);
+  }
+
+  // A file whose signature fails is counted, the rest are kept.
+  {
+    const result = await withGlobals({
+      document: fakeDocument({ scripts: [albumScript] }),
+      fetch: bunkrFetch([], {
+        sign: (signedPath) => signedPath.includes("clip") ? response(503, "busy", "text/plain") : null
+      })
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB" }));
+    assert.deepEqual(result.images.map((image) => image.filename), ["first.jpg", "last.png"]);
+    assert.ok(result.warnings.includes("1 Bunkr file could not be resolved to the full-size original."));
+  }
+
+  // Bad API answers never become download addresses.
+  {
+    const result = await withGlobals({
+      document: fakeDocument({ scripts: [albumScript] }),
+      fetch: bunkrFetch([], {
+        api: () => response(200, { mediafiles: "javascript:alert(1)", path: "//evil.test/x.jpg" }),
+        sign: () => response(200, { token: "bad token", ex: "soon" })
+      })
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB" }));
+    assert.deepEqual(result.images, []);
+    assert.ok(result.warnings.includes("3 Bunkr files could not be resolved to the full-size original."));
+  }
+
+  // No album list at all hands the page to the ordinary scan.
+  {
+    const result = await withGlobals({
+      document: fakeDocument({ scripts: [] }),
+      fetch: bunkrFetch([], { page: () => response(403, "blocked", "text/html") })
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB" }));
+    assert.equal(result.handled, false);
+    assert.deepEqual(result.warnings,
+      ["Bunkr did not list this album's files; the visible thumbnails were scanned instead."]);
+  }
+
+  // A file page names its storage address in the page script.
+  {
+    const log = [];
+    const result = await withGlobals({
+      document: fakeDocument({
+        scripts: ['var jsCDN   = "https:\\/\\/mlk-b.cdn.cr\\/storage\\/media\\/ZG3OI_d5JQs-svz78321.jpg";'],
+        meta: {
+          "og:title": "ZG3OI_d5JQs.jpg",
+          "og:image": "https://static.scdn.st/x/thumbs/ZG3OI_d5JQs-svz78321.jpg.png"
+        },
+        fileLink: "https://dl.bunkr.cr/file/26756179"
+      }),
+      fetch: bunkrFetch(log)
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/f/Ui6ZocjKBfVEu" }));
+    assert.equal(result.handled, true);
+    assert.equal(result.images.length, 1);
+    assert.equal(result.images[0].url,
+      "https://mlk-b.cdn.cr/storage/media/ZG3OI_d5JQs-svz78321.jpg?token=79271aa0626f7230c02f733bacfabf6133666576&ex=1796676423");
+    assert.equal(result.images[0].filename, "ZG3OI_d5JQs.jpg");
+    assert.equal(result.images[0].identityKey, "bunkr:Ui6ZocjKBfVEu");
+    assert.equal(log.filter((entry) => entry.url.includes("/api/")).length, 0);
+  }
+
+  // Without the script, the file page's download link names the file's id.
+  {
+    const result = await withGlobals({
+      document: fakeDocument({
+        meta: { "og:title": "clip.mp4" },
+        fileLink: "https://dl.bunkr.cr/file/1002"
+      }),
+      fetch: bunkrFetch([])
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/v/SlugClip" }));
+    assert.equal(result.images.length, 1);
+    assert.equal(result.images[0].mediaType, "video");
+    assert.equal(result.images[0].filename, "clip.mp4");
+  }
+
+  // Other pages are left to the ordinary scan.
+  {
+    const result = await withGlobals({ document: fakeDocument() },
+      () => collectFromPage({ pageUrl: "https://example.com/a/au1h3lOB" }));
+    assert.equal(result.handled, false);
+  }
+
+  // Stopping ends the run and keeps what was found.
+  {
+    const key = "anydownloadProgressABCDEFGHIJKLMNOP";
+    let signs = 0;
+    const result = await withGlobals({
+      document: fakeDocument({ scripts: [albumScript] }),
+      fetch: bunkrFetch([], {
+        sign: () => {
+          signs += 1;
+          if (signs === 1) {
+            globalThis[key].stop();
+          }
+          return null;
+        }
+      })
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB", progressKey: key, maxConcurrency: 1 }));
+    assert.equal(result.stopped, true);
+    assert.equal(result.images.length, 1);
+    assert.equal(globalThis[key], undefined, "The progress slot is released");
+  }
+
+  console.log("Bunkr tests passed.");
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

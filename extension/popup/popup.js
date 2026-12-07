@@ -719,8 +719,10 @@
       if (!image || typeof image.url !== "string" || !eligible(image)) {
         continue;
       }
+      // Nothing is selected for the person: only media they selected before
+      // stays selected when a refresh finds it again.
       const previous = previousByIdentity.get(mediaIdentityKey(image));
-      if (!preserve || !previous || selectedBefore.has(previous.url)) {
+      if (preserve && previous && selectedBefore.has(previous.url)) {
         selected.add(image.url);
       }
     }
@@ -825,6 +827,9 @@
   const FapFolder = globalThis.AnyDownloadFapFolder;
   const collectFapFolderMediaFromPage = globalThis.AnyDownloadFapFolderCollector ||
     FapFolder && FapFolder.collectFromPage;
+  const Bunkr = globalThis.AnyDownloadBunkr;
+  const collectBunkrMediaFromPage = globalThis.AnyDownloadBunkrCollector ||
+    Bunkr && Bunkr.collectFromPage;
   const Instagram = globalThis.ImageDownloaderInstagram;
   const collectInstagramMediaFromPage = Instagram && Instagram.collectFromPage;
   const YouTube = globalThis.AnyDownloadYouTube;
@@ -3962,16 +3967,20 @@
     return result;
   }
 
-  // A larger variant that replaces a known record inherits its deselection:
-  // the user already turned that picture down.
+  // A larger variant that replaces a known record inherits its selection:
+  // the user already chose that picture, or left it out.
   function carryVariantSelection(replaced, previousImages, selectedBefore) {
     if (!replaced.length) {
       return;
     }
     const previousUrls = new Set(previousImages.map((image) => image.url));
     for (const { dropped, kept } of replaced) {
-      if (previousUrls.has(dropped.url) && !previousUrls.has(kept.url) && !selectedBefore.has(dropped.url) &&
-        !isImageIgnored(dropped) && imageCanBeSelected(dropped) && matchesManagerFilters(dropped)) {
+      if (!previousUrls.has(dropped.url) || previousUrls.has(kept.url)) {
+        continue;
+      }
+      if (selectedBefore.has(dropped.url) && !isImageIgnored(kept) && imageCanBeSelected(kept)) {
+        state.selected.add(kept.url);
+      } else if (!selectedBefore.has(dropped.url)) {
         state.selected.delete(kept.url);
       }
     }
@@ -3985,8 +3994,8 @@
   }
 
   // Runs after a measurement changed whether a file passes the filters. An
-  // icon whose real size was unknown when it was selected automatically must
-  // not stay selected once Photos only hides it.
+  // icon whose real size was unknown when Select all chose it must not stay
+  // selected once Photos only hides it.
   function handleMeasuredFilterChange(image, matchedBefore) {
     const matches = matchesManagerFilters(image);
     if (matches === matchedBefore) {
@@ -6091,6 +6100,8 @@
       let preservedInstagramFallback = false;
       let fapFolderWarning = "";
       let fapFolderCollectionSucceeded = false;
+      const bunkrWarnings = [];
+      let bunkrCollectionSucceeded = false;
       let youtubeWarning = "";
       let youtubeCollectionSucceeded = false;
       const instagramPage = Boolean(
@@ -6105,6 +6116,14 @@
         typeof FapFolder.isSupportedUrl === "function" &&
         typeof collectFapFolderMediaFromPage === "function" &&
         FapFolder.isSupportedUrl(tab.url)
+      );
+      const bunkrPage = Boolean(
+        !instagramPage &&
+        !fapFolderPage &&
+        Bunkr &&
+        typeof Bunkr.isSupportedUrl === "function" &&
+        typeof collectBunkrMediaFromPage === "function" &&
+        Bunkr.isSupportedUrl(tab.url)
       );
 
       if (instagramPage) {
@@ -6239,9 +6258,45 @@
         }
       }
 
+      // Bunkr pages show thumbnails; the full files are resolved and signed
+      // through the site's own download service.
+      if (bunkrPage && !injectionResults) {
+        elements["page-label"].textContent = t("Finding full-size Bunkr files…");
+        try {
+          const bunkrResults = await runWithProgress({
+            func: collectBunkrMediaFromPage,
+            options: {
+              maxItems: MAX_DISCOVERED_IMAGES,
+              maxConcurrency: 6,
+              maxDocumentBytes: 8000000,
+              maxPayloadLength: Core.MAX_BATCH_TOTAL_URL_LENGTH,
+              requestTimeoutMs: 10000
+            }
+          });
+          const bunkrResult = bunkrResults && bunkrResults[0] && bunkrResults[0].result;
+          if (bunkrResult && bunkrResult.handled && Array.isArray(bunkrResult.images)) {
+            injectionResults = bunkrResults;
+            collectorStopped = bunkrResult.stopped === true;
+            bunkrCollectionSucceeded = bunkrResult.images.length > 0;
+          } else {
+            injectionResults = partialResults(t("Bunkr file lookup stopped early; the files found so far were kept."));
+            // The visible page is scanned next; the collector says why.
+            if (!injectionResults && bunkrResult && Array.isArray(bunkrResult.warnings)) {
+              bunkrWarnings.push(...bunkrResult.warnings.slice(0, 4).map((warning) => String(warning).slice(0, 500)));
+            }
+          }
+        } catch (error) {
+          injectionResults = partialResults(t("Bunkr file lookup stopped early; the files found so far were kept. ({detail})", { detail: errorText(error) }));
+          if (!injectionResults) {
+            bunkrWarnings.push(t("Bunkr file lookup was unavailable; the visible page was scanned instead. ({detail})", { detail: errorText(error) }));
+          }
+        }
+      }
+
       const youtubePage = Boolean(
         !instagramPage &&
         !fapFolderPage &&
+        !bunkrPage &&
         YouTube &&
         typeof YouTube.isYouTubeUrl === "function" &&
         typeof collectYouTubeMediaFromPage === "function" &&
@@ -6362,6 +6417,7 @@
       if (fapFolderWarning) {
         merged.warnings.push(fapFolderWarning);
       }
+      merged.warnings.push(...bunkrWarnings);
       if (youtubeWarning) {
         merged.warnings.push(youtubeWarning);
       }
@@ -6422,7 +6478,7 @@
       merged.images = collapsed.images;
 
       // After a run that showed results while it worked, selection changes
-      // made meanwhile are kept; new media is selected as usual.
+      // made meanwhile are kept; new media starts unselected.
       const shownImages = state.images;
       const selectedBefore = state.selected;
       state.images = merged.images;
@@ -6516,6 +6572,13 @@
           tn(merged.images.length,
             "Found {count} direct video file inside the loaded FapFolder posts.",
             "Found {count} direct video files inside the loaded FapFolder posts.", foundCount),
+          "success"
+        );
+      } else if (bunkrCollectionSucceeded && !merged.warnings.length) {
+        setNotice(
+          tn(merged.images.length,
+            "Found {count} full-size Bunkr file.",
+            "Found {count} full-size Bunkr files.", foundCount),
           "success"
         );
       } else if (youtubeCollectionSucceeded && !merged.warnings.length) {

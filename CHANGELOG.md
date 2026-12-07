@@ -4,6 +4,16 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.34.0] - 2026-12-07
+
+### Added
+
+- Bunkr albums and file pages list the full-size originals instead of the thumbnails. An album lists every file at once, not only the page you are on, and photos and videos appear in the manager while the rest are still being found. Files keep their original names. Each file's address comes from Bunkr's own download service and works for about two hours, so download a large album soon after scanning it.
+
+### Changed
+
+- Nothing is selected after a scan. Choose files yourself, or use Select all; what you select stays selected when the page is scanned again, and media found later starts unselected.
+
 ## [1.33.0] - 2026-12-04
 
 ### Changed
