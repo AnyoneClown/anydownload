@@ -1209,7 +1209,11 @@
       "yt-dlp runs inside Firefox and knows how many video sites publish their streams. Nothing is sent to AnyDownload.": "yt-dlp працює всередині Firefox і знає, як багато відеосайтів публікують свої потоки. До AnyDownload нічого не надсилається.",
       "ZIP archives currently support image-only selections": "Наразі до ZIP-архіву можна додати лише зображення",
       "ZIP archives currently support images only. Clear the selected videos and try again.": "ZIP-архіви поки що підтримують лише зображення. Зніміть вибір із відео й спробуйте знову.",
-      "ZIP supports images only. Choose Images, then Select matches only.": "ZIP підтримує лише зображення. Виберіть «Зображення», а потім «Вибрати лише збіги»."
+      "ZIP supports images only. Choose Images, then Select matches only.": "ZIP підтримує лише зображення. Виберіть «Зображення», а потім «Вибрати лише збіги».",
+      "Bunkr file lookup stopped early; the files found so far were kept.": "Пошук файлів Bunkr зупинено достроково; уже знайдені файли збережено.",
+      "Bunkr file lookup stopped early; the files found so far were kept. ({detail})": "Пошук файлів Bunkr зупинено достроково; уже знайдені файли збережено. ({detail})",
+      "Bunkr file lookup was unavailable; the visible page was scanned instead. ({detail})": "Пошук файлів Bunkr був недоступний; натомість проскановано видиму сторінку. ({detail})",
+      "Finding full-size Bunkr files…": "Пошук повнорозмірних файлів Bunkr…"
     },
     "plurals": {
       "{complete} of {count} images complete · {unfinished} unfinished.": [
@@ -1616,6 +1620,11 @@
         "yt-dlp {version} знайшов {count} відео.",
         "yt-dlp {version} знайшов {count} відео.",
         "yt-dlp {version} знайшов {count} відео."
+      ],
+      "Found {count} full-size Bunkr files.": [
+        "Знайдено {count} повнорозмірний файл Bunkr.",
+        "Знайдено {count} повнорозмірні файли Bunkr.",
+        "Знайдено {count} повнорозмірних файлів Bunkr."
       ]
     },
     "messages": {
@@ -2042,7 +2051,20 @@
       "ZIP central directory size": "розмір центрального каталогу ZIP",
       "ZIP entry name is too long.": "Ім’я запису ZIP задовге.",
       "ZIP entry names must be non-empty strings.": "Імена записів ZIP мають бути непорожніми рядками.",
-      "ZIP local entry offset": "зміщення локального запису ZIP"
+      "ZIP local entry offset": "зміщення локального запису ZIP",
+      "{count} Bunkr file could not be resolved to the full-size original.": "Файлів Bunkr, для яких не вдалося отримати повнорозмірний оригінал: {count}.",
+      "{count} Bunkr files could not be resolved to the full-size original.": "Файлів Bunkr, для яких не вдалося отримати повнорозмірний оригінал: {count}.",
+      "{count} Bunkr file is neither a photo nor a video and was skipped.": "Пропущено файлів Bunkr, які не є ні фото, ні відео: {count}.",
+      "{count} Bunkr files are neither a photo nor a video and were skipped.": "Пропущено файлів Bunkr, які не є ні фото, ні відео: {count}.",
+      "Bunkr album file": "Файл альбому Bunkr",
+      "Bunkr collection reached the {count}-item safety limit.": "Збирання з Bunkr досягло безпечного ліміту елементів: {count}.",
+      "Bunkr did not list this album's files; the visible thumbnails were scanned instead.": "Bunkr не показав список файлів цього альбому; натомість проскановано видимі мініатюри.",
+      "Bunkr did not sign this file's full-size address; the visible page was scanned instead.": "Bunkr не підписав адресу повнорозмірного файлу; натомість проскановано видиму сторінку.",
+      "Bunkr file": "Файл Bunkr",
+      "Some Bunkr files were skipped because their combined URL data exceeded the 2 MB safety limit.": "Деякі файли Bunkr пропущено, бо сукупний обсяг їхніх URL-адрес перевищив безпечний ліміт 2 МБ.",
+      "This Bunkr album has no files.": "У цьому альбомі Bunkr немає файлів.",
+      "This Bunkr file is neither a photo nor a video.": "Цей файл Bunkr не є ні фото, ні відео.",
+      "This Bunkr page did not name its full-size file; the visible page was scanned instead.": "Ця сторінка Bunkr не вказала повнорозмірний файл; натомість проскановано видиму сторінку."
     },
     "unchanged": [
       "{first}; {second}.",

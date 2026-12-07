@@ -325,7 +325,7 @@ async function checkPopup() {
   assert.equal(await popup.scanPage(), true);
   assert.deepEqual(Array.from(popup.state.images, (record) => record.pageTitle), ["one", "two"]);
   assert.equal(popup.state.selected.has("https://cdn.test/one.jpg"), false);
-  assert.equal(popup.state.selected.has("https://cdn.test/two.jpg"), true);
+  assert.equal(popup.state.selected.has("https://cdn.test/two.jpg"), false, "New media starts unselected");
   assert.match(popup.renderedDownloadItems([popup.state.images[0]])[0].filename, /^one-/);
 
   const reopened = popupHarness(stored);
@@ -412,7 +412,7 @@ async function checkRefreshMedia() {
     harness.setImages([photo("current")]);
     await elements.get("refresh-media-button").listeners.get("click")();
     assert.deepEqual(Array.from(popup.state.images, item => item.url), [photo("current").url]);
-    assert.deepEqual(Array.from(popup.state.selected), [photo("current").url]);
+    assert.deepEqual(Array.from(popup.state.selected), [], "A refresh starts with nothing selected");
     assert.equal(popup.state.explicitRedownloads.size, 0);
     assert.equal(popup.state.showSelected, false);
     assert.equal(popup.state.liveCapture, true, "Live updates resume after the fresh scan");
@@ -510,13 +510,14 @@ async function checkProfileSwitch() {
   assert.equal(await popup.scanPage(), true);
   assert.equal(popup.state.images.length, 2);
   assert.equal(Gallery.getSite(stored.local, instagram).profileKey, "instagram:alice");
+  for (const image of popup.state.images) popup.state.selected.add(image.url);
 
   tab.url = `${instagram}/bob/`;
   harness.setImages([media("bob-1", "bob/")]);
   assert.equal(await popup.scanPage(), true);
   assert.deepEqual(Array.from(popup.state.images, (image) => image.pageTitle), ["bob-1"],
     "Opening another profile must not carry over the previous profile's media");
-  assert.deepEqual([...popup.state.selected], [media("bob-1", "bob/").url]);
+  assert.deepEqual([...popup.state.selected], [], "The previous profile's selection does not carry over");
   assert.deepEqual(Array.from(Gallery.getSite(stored.local, instagram).records, (record) => record.pageTitle), ["bob-1"]);
   assert.equal(Gallery.getSite(stored.local, instagram).profileKey, "instagram:bob");
   assert.match(elements.get("notice-text").textContent, /another profile/);
@@ -715,7 +716,9 @@ async function checkProgressiveScan() {
     "Media found so far appears before the run finishes");
   assert.equal(popup.state.busy, true);
   assert.equal(popup.state.liveScanning, true, "Selection stays usable while the run continues");
-  assert.deepEqual(Array.from(popup.state.selected), [first.url, second.url]);
+  assert.deepEqual(Array.from(popup.state.selected), [], "Media found so far starts unselected");
+  popup.state.selected.add(first.url);
+  popup.state.selected.add(second.url);
   assert.match(elements.get("gallery-status").textContent, /Still collecting · 2 items found so far/);
   assert.equal(harness.progressCalls[0].key, collector.args[0].progressKey);
   assert.equal(harness.progressCalls[0].stop, false);
@@ -732,8 +735,8 @@ async function checkProgressiveScan() {
   release();
   assert.equal(await scanning, true);
   assert.deepEqual(Array.from(popup.state.images, (image) => image.url), [first.url, second.url, late.url]);
-  assert.deepEqual(Array.from(popup.state.selected), [second.url, late.url],
-    "Choices made during the run are kept; media found after it is selected");
+  assert.deepEqual(Array.from(popup.state.selected), [second.url],
+    "Choices made during the run are kept; media found after it starts unselected");
   assert.match(elements.get("notice-text").textContent, /^Stopped scanning\. Kept 3 media items found so far\./);
   assert.equal(elements.get("notice").hidden, false);
   popup.wireEvents();
@@ -862,11 +865,13 @@ async function checkAutomaticLargeCollection() {
     harness.setImages(images.slice(0, 1530));
     await harness.popup.scanPage();
     assert.equal(harness.popup.state.images.length, 1530, "Ordinary page scans may exceed one download batch");
+    assert.equal(harness.popup.state.selected.size, 0, "A scan selects nothing by itself");
+    for (const image of harness.popup.state.images) harness.popup.state.selected.add(image.url);
     harness.popup.state.selected.delete(images[0].url);
     harness.setImages(images.slice(1530));
     await harness.popup.scanPage({ preserveSelection: true, live: true });
     assert.equal(harness.popup.state.images.length, 2738, "Scrolling must accumulate past 1,530 without a scan button");
-    assert.equal(harness.popup.state.selected.size, 2737);
+    assert.equal(harness.popup.state.selected.size, 1529, "Media found by later scans starts unselected");
     assert.equal(harness.popup.state.selected.has(images[0].url), false);
     const extra = { ...photo("large-next"), pageUrl: `${siteKey}/page-2/` };
     harness.navigate(extra.pageUrl);
@@ -912,7 +917,7 @@ async function checkFapelloPagination() {
     assert.equal(new Set(harness.fetchedPages).size, 85, "Each additional profile page is fetched only once");
     assert.equal(harness.fetchedPages.includes(pageUrl(startingPage)), false);
     assert.equal(harness.popup.state.images.length, 2738, "Every exposed profile page must contribute media");
-    assert.equal(harness.popup.state.selected.size, 2738);
+    assert.equal(harness.popup.state.selected.size, 0);
     assert.match(harness.elements.get("notice-text").textContent, /2,738 media from 86 pages/);
     assert.doesNotMatch(harness.elements.get("notice-text").textContent, /limit|repeated/);
     const area = harness.tab.incognito ? "session" : "local";
@@ -946,6 +951,7 @@ async function checkPhotoStory() {
   }
   harness.setImages([video]);
   await harness.popup.scanPage();
+  harness.popup.state.selected.add(video.url);
   harness.setImages([still]);
   await harness.popup.scanPage({ preserveSelection: true, live: true });
   const result = harness.popup.state.images[0];
@@ -973,7 +979,7 @@ async function checkUndoAndFilteredScan() {
   const { popup, stored, elements } = harness;
   harness.setImages([photo("one"), photo("two")]);
   await popup.scanPage();
-  popup.state.selected.delete(photo("one").url);
+  popup.state.selected.add(photo("two").url);
   await popup.saveCurrentGallery();
   const beforeClear = Gallery.getSite(stored.local, siteKey);
   await popup.clearSiteGallery();
@@ -1015,6 +1021,8 @@ async function checkUndoAndFilteredScan() {
   const clip = { ...photo("clip"), url: "https://cdn.test/clip.mp4", mediaType: "video" };
   filtered.setImages([photo("one"), clip]);
   await filtered.popup.scanPage();
+  filtered.popup.state.selected.add(photo("one").url);
+  filtered.popup.state.selected.add(clip.url);
   filtered.popup.wireEvents();
   filtered.elements.get("media-type-filter-select").value = "video";
   filtered.elements.get("media-type-filter-select").listeners.get("change")();
@@ -1022,8 +1030,8 @@ async function checkUndoAndFilteredScan() {
   const addedClip = { ...clip, url: "https://cdn.test/added.mp4" };
   filtered.setImages([photo("one"), clip, photo("new-image"), addedClip]);
   await filtered.popup.scanPage({ preserveSelection: true, live: true });
-  assert.deepEqual(Array.from(filtered.popup.state.selected), [photo("one").url, clip.url, addedClip.url],
-    "Rescans preserve known hidden selections while only auto-selecting eligible new items");
+  assert.deepEqual(Array.from(filtered.popup.state.selected), [photo("one").url, clip.url],
+    "Rescans preserve known hidden selections and leave new items unselected");
 }
 
 // What a new user sees after the first scan: likely icons and pixels are
@@ -1045,10 +1053,10 @@ async function checkFirstScanDefaults() {
   assert.equal(scanOptions(fresh).includeBackgrounds, false);
   assert.equal(fresh.popup.state.images.length, 4, "Hidden media is still part of the collection");
   assert.deepEqual(shown(fresh), [lake.url, clip.url]);
-  assert.deepEqual(Array.from(fresh.popup.state.selected), [lake.url, clip.url],
-    "Icons hidden by default are not selected for download");
+  assert.deepEqual(Array.from(fresh.popup.state.selected), [],
+    "A first scan selects nothing; the person chooses what to download");
   assert.deepEqual(Gallery.getSite(fresh.stored.local, siteKey).records.map((record) => [record.url, record.selected]),
-    [[lake.url, true], [logo.url, false], [pixel.url, false], [clip.url, true]]);
+    [[lake.url, false], [logo.url, false], [pixel.url, false], [clip.url, false]]);
   assert.equal(fresh.messages.some((message) => message.type === "CLOUD_LOCAL_WRITE"), false,
     "Showing the defaults stores nothing");
 
@@ -1089,8 +1097,9 @@ async function checkFirstScanDefaults() {
   const everything = popupHarness(undefined, { settings: { smartFilters: { photosOnly: false } } });
   everything.setImages([lake, logo, pixel, clip]);
   await everything.popup.initialize();
-  assert.deepEqual(Array.from(everything.popup.state.selected), [lake.url, clip.url],
-    "A saved “off” from an earlier version no longer lists or selects icons");
+  assert.deepEqual(shown(everything), [lake.url, clip.url],
+    "A saved “off” from an earlier version no longer lists icons");
+  assert.deepEqual(Array.from(everything.popup.state.selected), []);
   assert.equal(everything.elements.get("backgrounds-input").checked, false,
     "Only an explicit saved choice turns background images on");
 }
@@ -1112,7 +1121,10 @@ async function checkSizeVariants() {
   assert.deepEqual(listed(harness), [full.url, other.url], "The smaller size of the same picture is not listed");
   assert.equal(harness.popup.state.images[0].previewUrl, thumb.url, "The page's small file is the grid preview");
   assert.equal(harness.popup.state.images[0].alt, "Lake");
-  assert.deepEqual(Array.from(harness.popup.state.selected), [full.url, other.url]);
+  assert.deepEqual(Array.from(harness.popup.state.selected), []);
+  harness.popup.state.selected.add(full.url);
+  harness.popup.state.selected.add(other.url);
+  await harness.popup.saveCurrentGallery();
   assert.deepEqual(Gallery.getSite(harness.stored.local, siteKey).records.map((record) => record.url), [full.url, other.url],
     "A dropped size never reaches the saved gallery");
 
@@ -1135,7 +1147,7 @@ async function checkSizeVariants() {
     growing.setImages([thumb, other]);
     await growing.popup.scanPage();
     assert.deepEqual(listed(growing), [thumb.url, other.url], "A lone size is listed as it is; no URL is invented");
-    if (!keepSelected) growing.popup.state.selected.delete(thumb.url);
+    if (keepSelected) growing.popup.state.selected.add(thumb.url);
     await growing.popup.saveCurrentGallery();
     growing.setImages([thumb, other, full]);
     await growing.popup.scanPage({ preserveSelection: true, live: true });
@@ -1186,6 +1198,7 @@ async function checkSizeVariants() {
     [`${siteKey}/album2`, { links: [], images: [{ ...full, pageUrl: `${siteKey}/album2` }] }]
   ]), `${siteKey}/album`);
   await paged.popup.scanPage();
+  paged.popup.state.selected.add(thumb.url);
   await paged.popup.collectGallery();
   assert.deepEqual(paged.fetchedPages, [`${siteKey}/album2`]);
   assert.deepEqual(listed(paged), [full.url]);

@@ -11,7 +11,8 @@ AnyDownload is a Manifest V3 Firefox extension for desktop and Android. Source c
 - Includes a durable download queue, retry controls, history, statistics, and a completed-download ledger.
 - Supports live gallery updates, a responsive manager, Firefox Sidebar, and context-menu actions.
 - Builds local, image-only ZIP archives with bounded memory and partial-failure reporting.
-- Includes bounded adapters for Instagram posts/profiles/stories/highlights, FapFolder group videos, and basic public YouTube progressive formats.
+- Includes bounded adapters for Instagram posts/profiles/stories/highlights, FapFolder group videos, Bunkr albums and file pages (`extension/shared/bunkr.js`: full-size files through the site's own storage API and per-file signing service, signed addresses last about two hours), and basic public YouTube progressive formats.
+- Selects nothing on its own: a scan leaves new media unselected and keeps only what the user selected before.
 - Tracks static pages periodically with review, notification, or automatic-download actions.
 - Downloads unprotected HLS and DASH streams (`extension/stream/`): `runner.js` remuxes segments into one MP4 with the vendored Mediabunny library, assembling the file in the origin-private file system (in memory, with a lower limit, in private windows).
 - Shows each stream of the page as a card in the media manager (`extension/popup/stream-cards.js`) with the video's title, poster, duration and qualities. In normal windows the background page downloads it (`extension/stream/service.js`), so no tab has to stay open; the Streaming video page remains for private windows (the background page is not private), pasted stream addresses and the video engine.

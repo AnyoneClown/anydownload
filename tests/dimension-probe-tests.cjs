@@ -256,17 +256,17 @@ assert.deepEqual(hostPermissionPatternsForImages([]), []);
   );
   assert.deepEqual(
     [...selected],
-    [first.url, added.url],
-    "Automatic updates must preserve known checked/unchecked state and select only eligible new images"
+    [first.url],
+    "Automatic updates must preserve known checked/unchecked state and leave new media unselected"
   );
   const freshSelection = reconcileScanSelection(
     accumulated.images,
     [first, unchecked],
-    new Set(),
+    new Set([first.url]),
     false,
     (image) => image.url !== rejected.url
   );
-  assert.deepEqual([...freshSelection], [first.url, unchecked.url, added.url]);
+  assert.deepEqual([...freshSelection], [], "A new scan starts with nothing selected");
 
   const bounded = accumulateLiveImages([first], [added], {
     maxImages: 1,
