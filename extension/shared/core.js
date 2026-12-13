@@ -331,6 +331,37 @@
 
   const validateDownloadUrl = validateMediaUrl;
 
+  // Instagram's video CDN answers a desktop browser that sends no Instagram
+  // Referer (an extension page never can) with a redirect to video.xx.fbcdn.net
+  // carrying Cross-Origin-Resource-Policy: same-origin, so Firefox refuses to
+  // play it there. The redirect's own target, with the same signed path and
+  // query, is served cross-origin; players retry it once after an error.
+  const FACEBOOK_VIDEO_HOST = "video.xx.fbcdn.net";
+
+  function videoPlaybackFallbackUrl(value) {
+    if (typeof value !== "string" || !value || value.length > MAX_HTTP_URL_LENGTH) {
+      return "";
+    }
+    try {
+      const parsed = new URL(value);
+      const hostname = parsed.hostname.toLowerCase();
+      if (
+        parsed.protocol !== "https:" ||
+        hostname === FACEBOOK_VIDEO_HOST ||
+        !/(?:^|\.)(?:fbcdn\.net|cdninstagram\.com)$/.test(hostname) ||
+        !parsed.pathname.startsWith("/o1/v/")
+      ) {
+        return "";
+      }
+      parsed.hostname = FACEBOOK_VIDEO_HOST;
+      parsed.port = "";
+      parsed.hash = "";
+      return parsed.href;
+    } catch (_error) {
+      return "";
+    }
+  }
+
   function shortStableHash(value) {
     let first = 2166136261;
     let second = 2654435761;
@@ -385,7 +416,8 @@
     uniquifyFilename,
     validateDownloadUrl,
     validateMediaUrl,
-    validateFolderPath
+    validateFolderPath,
+    videoPlaybackFallbackUrl
   });
 
   root.ImageDownloaderCore = api;
