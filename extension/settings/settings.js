@@ -9,6 +9,7 @@
   const I18n = root.AnyDownloadI18n || (inNode ? require("../shared/i18n.js") : null);
   const Streams = root.AnyDownloadStreams || (inNode ? require("../shared/streams.js") : null);
   const Catcher = root.AnyDownloadStreamCatcher || (inNode ? require("../shared/stream-catcher.js") : null);
+  const StoryPrivacy = root.AnyDownloadStoryPrivacy || (inNode ? require("../shared/story-privacy.js") : null);
   const { t, localize } = I18n;
 
   const ENGINE_KEY = "videoEngineEnabled";
@@ -37,7 +38,13 @@
     const windowObject = settings.window || root;
     const navigatorObject = settings.navigator || root.navigator;
     const byId = (id) => documentObject.getElementById(id);
-    const state = { download: null, stream: Streams.normalizeSettings(null), catcher: false, engine: false };
+    const state = {
+      download: null,
+      stream: Streams.normalizeSettings(null),
+      catcher: false,
+      engine: false,
+      stories: { enabled: true, access: false }
+    };
 
     // --- Downloads ---------------------------------------------------------------
 
@@ -208,6 +215,64 @@
       await paintAccessNote();
     }
 
+    // --- Instagram ---------------------------------------------------------------
+
+    function paintStoryPrivacy(message) {
+      const checkbox = byId("story-privacy-checkbox");
+      checkbox.checked = state.stories.enabled;
+      checkbox.disabled = false;
+      const blocked = state.stories.enabled && !state.stories.access;
+      byId("story-privacy-access").hidden = !blocked;
+      byId("story-privacy-status").textContent = blocked
+        ? t("Not working: AnyDownload has no access to instagram.com. Allow it to watch stories anonymously.")
+        : message || "";
+    }
+
+    async function loadStoryPrivacy() {
+      state.stories = {
+        enabled: await StoryPrivacy.readEnabled(browserObject),
+        access: await StoryPrivacy.hasAccess(browserObject)
+      };
+      paintStoryPrivacy();
+    }
+
+    // The background page registers or removes the page script when the
+    // setting or the access changes; asking it to sync settles that first.
+    async function syncStoryPrivacy() {
+      await Promise.resolve(browserObject.runtime.sendMessage({ type: StoryPrivacy.SYNC_MESSAGE })).catch(() => undefined);
+    }
+
+    async function saveStoryPrivacy(enabled) {
+      try {
+        await browserObject.storage.local.set({ [StoryPrivacy.SETTING_KEY]: enabled });
+        state.stories.enabled = enabled;
+        await syncStoryPrivacy();
+        paintStoryPrivacy(t("Saved. Reload open Instagram pages to apply it."));
+      } catch (error) {
+        paintStoryPrivacy(t("Not saved: {error}", { error: errorText(error) }));
+      }
+    }
+
+    function requestStoryAccess() {
+      const button = byId("story-privacy-access");
+      button.disabled = true;
+      // permissions.request must be called directly in the click handler.
+      return Promise.resolve(browserObject.permissions.request(StoryPrivacy.permissionRequest()))
+        .then(async (granted) => {
+          state.stories.access = Boolean(granted);
+          if (granted) {
+            await syncStoryPrivacy();
+          }
+          paintStoryPrivacy(granted ? t("On. Reload open Instagram pages to apply it.") : "");
+        })
+        .catch((error) => {
+          paintStoryPrivacy(errorText(error));
+        })
+        .finally(() => {
+          button.disabled = false;
+        });
+    }
+
     // --- Keyboard shortcuts ------------------------------------------------------
 
     async function loadShortcuts() {
@@ -268,6 +333,9 @@
       saveStreamConcurrency(Number(byId("stream-concurrency-select").value)));
     byId("catcher-button").addEventListener("click", () => toggleCatcher());
     byId("engine-button").addEventListener("click", () => turnEngineOff());
+    byId("story-privacy-checkbox").addEventListener("change", () =>
+      saveStoryPrivacy(byId("story-privacy-checkbox").checked === true));
+    byId("story-privacy-access").addEventListener("click", () => requestStoryAccess());
     if (/Mac|iPhone|iPad/i.test(String(navigatorObject && navigatorObject.platform || ""))) {
       byId("modifier-key").textContent = "⌘";
     }
@@ -276,9 +344,10 @@
       loadDownloadSettings(),
       loadStreamSettings(),
       loadStreamingFeatures(),
+      loadStoryPrivacy(),
       loadShortcuts()
     ]);
-    return { state, toggleCatcher };
+    return { state, toggleCatcher, requestStoryAccess };
   }
 
   const api = Object.freeze({ COMMAND_LABELS, ENGINE_KEY, initializeSettingsPage });

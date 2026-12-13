@@ -33,8 +33,9 @@ AnyDownload finds the photos and videos on the page you are looking at and saves
 - **Streaming video.** It saves HLS (`.m3u8`) and DASH (`.mpd`) streams as one MP4 file with sound, in the quality you choose. An optional video engine runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) inside Firefox for sites that do not show their streams, including YouTube. Streams protected by DRM and live broadcasts are refused.
 - **Bulk downloads.** A queue with pause, resume, automatic retries and history; a folder and filename template of your choice; images as one ZIP archive.
 - **Whole pages and collections.** **Load entire page** scrolls a page and follows its Load more and Next links. Instagram posts, profiles, stories and highlights, and Bunkr albums and files (full-size originals), have their own collectors.
+- **Anonymous Instagram stories.** Watching a story on instagram.com does not list you among its viewers: AnyDownload stops the one request that marks it as seen. On by default; turn it off in Settings.
 - **Trackers.** Check a page on a schedule and add new media to a review list, get a notification, or download it.
-- **Minimal access.** It works on a page only when you open it there and asks for access to a site when a feature needs it. Collections, history and settings stay in Firefox, and private windows keep their data separate.
+- **Minimal access.** It works on a page only when you open it there and asks for access to a site when a feature needs it; the one exception is www.instagram.com, granted at install for anonymous stories. Collections, history and settings stay in Firefox, and private windows keep their data separate.
 
 The interface is in English and Ukrainian.
 

@@ -12,6 +12,7 @@ AnyDownload is a Manifest V3 Firefox extension for desktop and Android. Source c
 - Supports live gallery updates, a responsive manager, Firefox Sidebar, and context-menu actions.
 - Builds local, image-only ZIP archives with bounded memory and partial-failure reporting.
 - Includes bounded adapters for Instagram posts/profiles/stories/highlights, FapFolder group videos, Bunkr albums and file pages (`extension/shared/bunkr.js`: full-size files through the site's own storage API and per-file signing service, signed addresses last about two hours), and basic public YouTube progressive formats.
+- Watches Instagram stories anonymously, on by default (`extension/shared/story-privacy.js`): the background registers `shared/instagram-story-guard.js` on www.instagram.com in the page's own world at document_start, and it drops only the request that marks a story as seen (`PolarisStoriesV3SeenMutation` on `/api/graphql`, or the older `/api/v1/stories/reel/seen`). Access to www.instagram.com is the manifest's only `host_permissions` entry; Settings turns the feature off or asks for the access again.
 - Selects nothing on its own: a scan leaves new media unselected and keeps only what the user selected before.
 - Tracks static pages periodically with review, notification, or automatic-download actions.
 - Downloads unprotected HLS and DASH streams (`extension/stream/`): `runner.js` remuxes segments into one MP4 with the vendored Mediabunny library, assembling the file in the origin-private file system (in memory, with a lower limit, in private windows).
@@ -40,7 +41,7 @@ The video engine's runtime is not in the repository. `npm run engine:fetch` inst
 
 The website (landing page, privacy policy, terms of use; English and Ukrainian) lives in `site/` and is built by `scripts/build-site.cjs` (`npm run site:build`) into `site/dist/`; `npm run site:deploy` publishes it to Cloudflare at anydownload.anyoneclown.com. Its pages load nothing from other hosts (`site/static/_headers`), and a change to what the extension stores or sends needs the same change in `site/content/legal/privacy.*.html`. See **Website** in `README.md`.
 
-Preserve minimal permissions, strict validation, bounded storage/network work, and normal/private-context separation. Streaming video requests host access per site at the moment of use; only turning on the video engine or network detection asks for all websites.
+Preserve minimal permissions, strict validation, bounded storage/network work, and normal/private-context separation. Streaming video requests host access per site at the moment of use; only turning on the video engine or network detection asks for all websites. www.instagram.com, for anonymous stories, is the only site granted at install.
 
 Interface text goes through `t()`, `tn()` or `localize()` from `extension/shared/i18n.js` and needs a Ukrainian entry in `extension/locales/uk.js`; `npm run i18n` reports what is missing. Functions injected into web pages and `extension/shared/` modules keep plain English text, which pages translate with `localize()` when they show it. See **Localization** in `README.md`.
 
