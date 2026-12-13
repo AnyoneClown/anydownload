@@ -114,9 +114,19 @@
       }
       elements.meta.textContent = details.join(" • ") || t("Video ready");
     }, { once: true });
-    elements.video.addEventListener("error", () => {
+    let fallbackUrl = typeof Core.videoPlaybackFallbackUrl === "function"
+      ? Core.videoPlaybackFallbackUrl(urlResult.value)
+      : "";
+    const handleError = () => {
+      if (fallbackUrl) {
+        elements.video.src = fallbackUrl;
+        fallbackUrl = "";
+        return;
+      }
+      elements.video.removeEventListener("error", handleError);
       showError(videoErrorMessage());
-    }, { once: true });
+    };
+    elements.video.addEventListener("error", handleError);
     elements.video.src = urlResult.value;
   }
 

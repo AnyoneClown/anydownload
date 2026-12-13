@@ -4,6 +4,10 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Instagram story videos play in the preview again instead of showing "Preview unavailable". Instagram's video server redirects desktop Firefox in a way that blocks playback outside Instagram, so the preview now plays the address that redirect leads to.
+
 ## [1.34.0] - 2026-12-07
 
 ### Added

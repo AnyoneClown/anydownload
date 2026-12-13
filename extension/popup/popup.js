@@ -2794,11 +2794,17 @@
           elements["media-preview-meta"].textContent = imageMetaText(image);
         }
       }, { once: true });
+      let fallbackUrl = video && !telegram ? Core.videoPlaybackFallbackUrl(result.value) : "";
       media.addEventListener("error", () => {
         if (!media.isConnected) return;
+        if (fallbackUrl) {
+          media.src = fallbackUrl;
+          fallbackUrl = "";
+          return;
+        }
         finishLoading();
         elements["media-preview-error"].hidden = false;
-      }, { once: true });
+      });
       stage.appendChild(media);
       stage.appendChild(loading);
       if (telegram) {

@@ -870,6 +870,27 @@ assert.equal(
   "https://media.example/video.mp4?token=abc"
 );
 assert.equal(Core.validateDownloadUrl("blob:https://example.com/id").ok, false);
+// Instagram story videos redirect desktop players without an Instagram Referer
+// through a same-origin-only response; players retry the redirect's target.
+assert.equal(
+  Core.videoPlaybackFallbackUrl("https://instagram.fiev13-1.fna.fbcdn.net/o1/v/t2/f2/m78/AQP.mp4?_nc_ht=instagram.fiev13-1.fna.fbcdn.net&oh=00_A&oe=6B20#t=1"),
+  "https://video.xx.fbcdn.net/o1/v/t2/f2/m78/AQP.mp4?_nc_ht=instagram.fiev13-1.fna.fbcdn.net&oh=00_A&oe=6B20"
+);
+assert.equal(
+  Core.videoPlaybackFallbackUrl("https://scontent-waw2-1.cdninstagram.com/o1/v/t16/f2/m86/A.mp4?oh=1"),
+  "https://video.xx.fbcdn.net/o1/v/t16/f2/m86/A.mp4?oh=1"
+);
+for (const value of [
+  "https://video.xx.fbcdn.net/o1/v/t2/f2/m78/AQP.mp4?oh=1",
+  "https://instagram.fiev13-1.fna.fbcdn.net/v/t51.2885-15/photo.jpg",
+  "http://instagram.fiev13-1.fna.fbcdn.net/o1/v/t2/f2/m78/AQP.mp4",
+  "https://fbcdn.net.example.com/o1/v/t2/AQP.mp4",
+  "https://media.example/o1/v/video.mp4",
+  "not a url",
+  ""
+]) {
+  assert.equal(Core.videoPlaybackFallbackUrl(value), "", value);
+}
 assert.equal(Core.buildDownloadPath("Site/image", "photo.jpg"), "Site/image/photo.jpg");
 
 assert.equal(Core.siteKeyForUrl("https://example.com/gallery?page=2"), "https://example.com");
