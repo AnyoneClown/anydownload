@@ -831,6 +831,7 @@
   const collectBunkrMediaFromPage = globalThis.AnyDownloadBunkrCollector ||
     Bunkr && Bunkr.collectFromPage;
   const Instagram = globalThis.ImageDownloaderInstagram;
+  const StoryPrivacy = globalThis.AnyDownloadStoryPrivacy || null;
   const collectInstagramMediaFromPage = Instagram && Instagram.collectFromPage;
   const YouTube = globalThis.AnyDownloadYouTube;
   const collectYouTubeMediaFromPage = globalThis.AnyDownloadYouTubeCollector ||
@@ -1172,6 +1173,7 @@
       "select-none-button",
       "selected-label",
       "sidebar-follow-button",
+      "story-privacy-button",
       "smart-filter-panel",
       "smart-filters-button",
       "summary-label",
@@ -2212,6 +2214,48 @@
     button.disabled = false;
   }
 
+  // Anonymous story viewing is on by default, but Firefox does not grant the
+  // instagram.com access an update adds. On Instagram, offer that one click.
+  let storyPrivacyCheck = 0;
+  async function refreshStoryPrivacyButton() {
+    const button = elements["story-privacy-button"];
+    if (!button || !StoryPrivacy) {
+      return;
+    }
+    const check = ++storyPrivacyCheck;
+    let show = false;
+    try {
+      show = /^https:\/\/www\.instagram\.com\//i.test(String(state.pageUrl || "")) &&
+        await StoryPrivacy.readEnabled(browser) && !await StoryPrivacy.hasAccess(browser);
+    } catch (_error) {
+      show = false;
+    }
+    if (check === storyPrivacyCheck) {
+      button.hidden = !show;
+      button.disabled = false;
+    }
+  }
+
+  async function requestStoryPrivacyAccess() {
+    const button = elements["story-privacy-button"];
+    button.disabled = true;
+    try {
+      // permissions.request must be the first await of the click handler.
+      const granted = await browser.permissions.request(StoryPrivacy.permissionRequest());
+      if (!granted) {
+        setNotice(t("Access to instagram.com was not granted, so Instagram still lists you among a story's viewers."), "error");
+        return;
+      }
+      await Promise.resolve(browser.runtime.sendMessage({ type: StoryPrivacy.SYNC_MESSAGE })).catch(() => undefined);
+      setNotice(t("Stories are now watched anonymously. Reload the Instagram page to apply it."), "success");
+    } catch (error) {
+      setNotice(t("Firefox could not request site access. ({error})", { error: errorText(error) }), "error");
+    } finally {
+      button.disabled = false;
+      await refreshStoryPrivacyButton();
+    }
+  }
+
   function revealSidebarFollowPermission() {
     if (!sidebarMode || state.sidebarHasBroadAccess) {
       return;
@@ -2236,6 +2280,7 @@
     state.pageScopeKey = "";
     state.instagramCollectionFilter = "all";
     updateInstagramCollectionFilterUi();
+    refreshStoryPrivacyButton();
     state.showIgnored = false;
     state.siteKey = "";
     state.ignoredKeys.clear();
@@ -5369,6 +5414,7 @@
     const restored = collapseVariantRecords(gallery.records).images;
     state.siteKey = siteKey;
     state.pageUrl = tab.url;
+    refreshStoryPrivacyButton();
     state.pageTitle = tab.title || hostFromUrl(tab.url);
     state.pageScopeKey = pageScopeKeyForUrl(tab.url);
     state.images = restored;
@@ -7921,6 +7967,9 @@
       elements["sidebar-follow-button"].addEventListener("click", requestSidebarFollowPermission);
     }
     elements["instagram-collections-button"].addEventListener("click", collectInstagramCollections);
+    if (elements["story-privacy-button"] && StoryPrivacy) {
+      elements["story-privacy-button"].addEventListener("click", requestStoryPrivacyAccess);
+    }
     elements["filter-input"].addEventListener("input", scheduleFilterRender);
     elements["folder-input"].addEventListener("input", updateSummary);
     elements["filename-template-button"].addEventListener("click", () => {

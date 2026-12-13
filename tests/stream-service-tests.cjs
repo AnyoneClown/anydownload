@@ -27,8 +27,11 @@ for (const [earlier, later] of [
 ]) {
   assert.equal(scripts.includes(earlier) && scripts.indexOf(earlier) < scripts.indexOf(later), true, `${earlier} must load before ${later}`);
 }
-assert.equal(manifest.permissions.includes("<all_urls>") || (manifest.host_permissions || []).length > 0, false,
+// The only fixed site access is instagram.com, for anonymous story viewing.
+assert.equal(manifest.permissions.includes("<all_urls>"), false,
   "Streams are read with access the user grants per site, not with access to every site");
+assert.deepEqual(manifest.host_permissions, ["*://www.instagram.com/*"],
+  "No stream site is granted up front");
 
 // --- Stream helpers ---------------------------------------------------------------
 

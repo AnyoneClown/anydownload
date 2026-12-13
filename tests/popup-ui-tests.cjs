@@ -147,6 +147,7 @@ const context = vm.createContext({
   AnyDownloadVariants: require("../extension/shared/variants.js"),
   AnyDownloadI18n: require("../extension/shared/i18n.js"),
   ImageDownloaderInstagram: require("../extension/shared/instagram.js"),
+  AnyDownloadStoryPrivacy: require("../extension/shared/story-privacy.js"),
   setTimeout: () => 1, clearTimeout() {}, addEventListener() {},
   browser: {
     storage: {

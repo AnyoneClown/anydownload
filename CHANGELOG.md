@@ -4,6 +4,12 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.35.0] - 2026-12-13
+
+### Added
+
+- Watch Instagram stories anonymously. When you watch a story on instagram.com, AnyDownload stops the one request that marks it as seen, so you are not listed among its viewers; the story plays as usual. It is on by default and can be turned off in Settings, under Instagram. For this, a new installation has access to www.instagram.com from the start. Firefox does not grant that access to an updated extension on its own: on Instagram, choose Watch stories anonymously in the media manager once, or Allow access to instagram.com in Settings.
+
 ## [1.34.1] - 2026-12-13
 
 ### Fixed

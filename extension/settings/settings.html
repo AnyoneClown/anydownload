@@ -100,6 +100,19 @@
         <p id="access-note" class="settings-note" role="status" aria-live="polite"></p>
       </section>
 
+      <section class="settings-section" aria-labelledby="instagram-title">
+        <h2 id="instagram-title">Instagram</h2>
+        <div class="settings-grid">
+          <label class="setting-check">
+            <input id="story-privacy-checkbox" type="checkbox" disabled>
+            <span>Watch stories anonymously<small>When you watch a story on instagram.com, AnyDownload stops the request that marks it as seen, so you are not listed among its viewers.</small></span>
+          </label>
+        </div>
+        <p class="settings-note">Applies to Instagram pages opened or reloaded after a change. Instagram may change how it marks stories as seen.</p>
+        <p id="story-privacy-status" class="settings-note" role="status" aria-live="polite"></p>
+        <button id="story-privacy-access" class="quiet-button" type="button" hidden>Allow access to instagram.com</button>
+      </section>
+
       <section class="settings-section" aria-labelledby="shortcuts-title">
         <h2 id="shortcuts-title">Keyboard shortcuts</h2>
         <dl id="shortcut-list" class="shortcut-list"></dl>
@@ -120,6 +133,7 @@
     <script src="../shared/navigation.js"></script>
     <script src="../shared/streams.js"></script>
     <script src="../shared/stream-catcher.js"></script>
+    <script src="../shared/story-privacy.js"></script>
     <script src="settings.js"></script>
   </body>
 </html>

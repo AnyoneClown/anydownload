@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const Streams = require("../extension/shared/streams.js");
 const Catcher = require("../extension/shared/stream-catcher.js");
+const StoryPrivacy = require("../extension/shared/story-privacy.js");
 const SettingsPage = require("../extension/settings/settings.js");
 
 const root = path.resolve(__dirname, "..");
@@ -16,7 +17,7 @@ const manifest = JSON.parse(fs.readFileSync(path.join(root, "extension/manifest.
 
 assert.deepEqual(
   Array.from(html.matchAll(/<script src="([^"]+)"><\/script>/g), (match) => match[1]),
-  ["../locales/uk.js", "../shared/i18n.js", "../shared/navigation.js", "../shared/streams.js", "../shared/stream-catcher.js", "settings.js"],
+  ["../locales/uk.js", "../shared/i18n.js", "../shared/navigation.js", "../shared/streams.js", "../shared/stream-catcher.js", "../shared/story-privacy.js", "settings.js"],
   "Settings scripts must load in dependency order"
 );
 assert.equal(/<script(?![^>]*\bsrc=)/.test(html), false, "The page has no inline script");
@@ -100,7 +101,14 @@ function fakePage(options) {
   const local = new Map(Object.entries(settings.local || {}));
   const stored = { concurrency: 3, autoRetry: true, conflictAction: "uniquify", notifyOnComplete: true };
   const calls = { messages: [], requested: [], removed: [], opened: 0 };
-  const state = { granted: settings.granted === true, broad: settings.broad === true, grantAnswer: settings.grantAnswer !== false };
+  const state = {
+    granted: settings.granted === true,
+    broad: settings.broad === true,
+    // Access to instagram.com is asked for at install.
+    instagram: settings.instagram !== false,
+    grantAnswer: settings.grantAnswer !== false
+  };
+  const forInstagram = (wanted) => Array.isArray(wanted.origins) && wanted.origins.includes(StoryPrivacy.ORIGIN);
   const browser = {
     commands: settings.commands === null ? undefined : {
       getAll: async () => settings.commands || [
@@ -114,11 +122,16 @@ function fakePage(options) {
     notifications: { create() {} },
     permissions: {
       async contains(wanted) {
+        if (forInstagram(wanted)) {
+          return state.instagram;
+        }
         return wanted.permissions ? state.granted : state.broad;
       },
       request(wanted) {
         calls.requested.push(wanted);
-        if (state.grantAnswer) {
+        if (state.grantAnswer && forInstagram(wanted)) {
+          state.instagram = true;
+        } else if (state.grantAnswer) {
           state.granted = true;
           state.broad = true;
         }
@@ -273,6 +286,58 @@ async function exerciseStreaming() {
   assert.match(engine.get("access-note").textContent, /still has access to all websites/);
 }
 
+async function exerciseInstagram() {
+  // On by default, with the access granted at install: nothing to ask.
+  const page = fakePage();
+  await SettingsPage.initializeSettingsPage(page.options);
+  assert.equal(page.get("story-privacy-checkbox").checked, true);
+  assert.equal(page.get("story-privacy-checkbox").disabled, false);
+  assert.equal(page.get("story-privacy-access").hidden, true);
+  assert.equal(page.get("story-privacy-status").textContent, "");
+
+  page.get("story-privacy-checkbox").checked = false;
+  await page.get("story-privacy-checkbox").dispatch("change");
+  assert.equal(page.local.get(StoryPrivacy.SETTING_KEY), false);
+  assert.deepEqual(page.calls.messages.at(-1), { type: StoryPrivacy.SYNC_MESSAGE }, "The background updates the page script");
+  assert.match(page.get("story-privacy-status").textContent, /^Saved\. Reload open Instagram pages/);
+
+  const off = fakePage({ local: { [StoryPrivacy.SETTING_KEY]: false } });
+  await SettingsPage.initializeSettingsPage(off.options);
+  assert.equal(off.get("story-privacy-checkbox").checked, false);
+
+  // Access removed in Firefox: the page says so and asks again on a click.
+  const withoutAccess = fakePage({ instagram: false });
+  await SettingsPage.initializeSettingsPage(withoutAccess.options);
+  assert.equal(withoutAccess.get("story-privacy-checkbox").checked, true);
+  assert.equal(withoutAccess.get("story-privacy-access").hidden, false);
+  assert.match(withoutAccess.get("story-privacy-status").textContent, /^Not working: AnyDownload has no access to instagram\.com/);
+  const asking = withoutAccess.get("story-privacy-access").dispatch("click");
+  assert.deepEqual(withoutAccess.calls.requested, [StoryPrivacy.permissionRequest()], "Access is requested directly in the click handler");
+  await asking;
+  assert.equal(withoutAccess.get("story-privacy-access").hidden, true);
+  assert.match(withoutAccess.get("story-privacy-status").textContent, /^On\. Reload open Instagram pages/);
+  assert.deepEqual(withoutAccess.calls.messages.at(-1), { type: StoryPrivacy.SYNC_MESSAGE });
+
+  const refused = fakePage({ instagram: false, grantAnswer: false });
+  await SettingsPage.initializeSettingsPage(refused.options);
+  await refused.get("story-privacy-access").dispatch("click");
+  assert.equal(refused.get("story-privacy-access").hidden, false);
+  assert.equal(refused.calls.messages.some((message) => message.type === StoryPrivacy.SYNC_MESSAGE), false);
+
+  // Turned off, missing access is not an error.
+  const offWithoutAccess = fakePage({ instagram: false, local: { [StoryPrivacy.SETTING_KEY]: false } });
+  await SettingsPage.initializeSettingsPage(offWithoutAccess.options);
+  assert.equal(offWithoutAccess.get("story-privacy-access").hidden, true);
+  assert.equal(offWithoutAccess.get("story-privacy-status").textContent, "");
+
+  const broken = fakePage({ storageFails: true });
+  await SettingsPage.initializeSettingsPage(broken.options);
+  broken.get("story-privacy-checkbox").checked = false;
+  await broken.get("story-privacy-checkbox").dispatch("change");
+  assert.match(broken.get("story-privacy-status").textContent, /^Not saved: Quota exceeded/);
+  assert.equal(broken.get("story-privacy-checkbox").checked, true, "A failed save shows the stored value again");
+}
+
 async function exerciseShortcuts() {
   const page = fakePage();
   await SettingsPage.initializeSettingsPage(page.options);
@@ -307,6 +372,7 @@ async function exerciseShortcuts() {
 Promise.resolve()
   .then(exerciseDownloads)
   .then(exerciseStreaming)
+  .then(exerciseInstagram)
   .then(exerciseShortcuts)
   .then(() => {
     console.log("All Settings page checks passed.");

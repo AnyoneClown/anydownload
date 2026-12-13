@@ -22,12 +22,13 @@
 <p>When AnyDownload scans a page, shows a preview, downloads a file or runs a tracker, Firefox connects to that website and to the servers that hold its media, as it does when you browse. Those sites see what any site sees of a visitor, such as your IP address, under their own policies.</p>
 
 <h2 id="permissions">Permissions</h2>
-<p>AnyDownload asks Firefox for access at the moment a feature needs it.</p>
+<p>AnyDownload asks Firefox for access at the moment a feature needs it, except for www.instagram.com, which it has from installation.</p>
 <div class="table-scroll">
 <table>
   <thead><tr><th scope="col">Access</th><th scope="col">When it is used</th></tr></thead>
   <tbody>
     <tr><th scope="row">The current tab</th><td>Each time you open AnyDownload on a page, to find the media on that page.</td></tr>
+    <tr><th scope="row">www.instagram.com</th><td>From installation, for anonymous story viewing. It is on by default; you can turn it off in Settings or remove the access in Firefox.</td></tr>
     <tr><th scope="row">One site</th><td>When you ask for something on it: the server of a video stream you download, a page you track, your own Immich server.</td></tr>
     <tr><th scope="row">All websites</th><td>Only after you turn on the video engine or network detection. Both are off by default, and you can turn them off again.</td></tr>
     <tr><th scope="row">Downloads, notifications, storage, alarms</th><td>To save files, tell you a batch is finished, keep the data listed above, and run trackers on schedule.</td></tr>
@@ -35,6 +36,7 @@
 </table>
 </div>
 <p><strong>Network detection</strong> notices the addresses of video streams (<code>.m3u8</code> and <code>.mpd</code>) that pages request. It keeps only those addresses, per tab, until Firefox closes. Nothing else about your requests is read or stored, and none of it leaves your device.</p>
+<p><strong>Anonymous story viewing</strong> runs a small script on instagram.com pages that stops the one request marking a story as seen. It reads nothing else, stores nothing and sends nothing.</p>
 <p><strong>The video engine</strong> runs yt-dlp inside Firefox. It talks only to the site you are on. Nothing is sent to us or to any other service.</p>
 
 <h2 id="sync">Sync, if you turn it on</h2>

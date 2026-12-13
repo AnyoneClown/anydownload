@@ -94,6 +94,9 @@ assert.deepEqual(manifest.permissions.sort(), ["activeTab", "alarms", "declarati
 // only after the user turns that on together with access to all websites.
 assert.deepEqual(manifest.optional_permissions, ["webRequest"], "Network detection is the only optional API permission");
 assert.deepEqual(manifest.optional_host_permissions, ["<all_urls>"]);
+// Anonymous story viewing is on by default, so its one site is granted at
+// install. Every other site is still asked for when a feature needs it.
+assert.deepEqual(manifest.host_permissions, ["*://www.instagram.com/*"]);
 assert.deepEqual(
   manifest.background.scripts,
   [
@@ -105,6 +108,7 @@ assert.deepEqual(
     "shared/collector.js",
     "shared/fapfolder.js",
     "shared/instagram.js",
+    "shared/story-privacy.js",
     "shared/youtube.js",
     "shared/archive.js",
     "shared/filters.js",
@@ -187,6 +191,7 @@ assert.deepEqual(
     "../shared/fapfolder.js",
     "../shared/bunkr.js",
     "../shared/instagram.js",
+    "../shared/story-privacy.js",
     "../shared/youtube.js",
     "../shared/filters.js",
     "../shared/templates.js",
