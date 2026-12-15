@@ -3,10 +3,9 @@
 const assert = require("assert").strict;
 const fs = require("fs");
 const path = require("path");
-const vm = require("vm");
+const { BACKGROUND_SCRIPTS, loadBackground } = require("./support/load-background.cjs");
 const Core = require("../extension/shared/core.js");
 const I18n = require("../extension/shared/i18n.js");
-const YouTube = require("../extension/shared/youtube.js");
 
 function storageArea(initial = {}) {
   const data = { ...initial };
@@ -31,7 +30,8 @@ function storageArea(initial = {}) {
 }
 
 (async () => {
-  const source = fs.readFileSync(path.resolve(__dirname, "../extension/background.js"), "utf8");
+  const source = BACKGROUND_SCRIPTS.filter((file) => file === "background.js" || file.startsWith("background/"))
+    .map((file) => fs.readFileSync(path.resolve(__dirname, "../extension", file), "utf8")).join("\n");
   const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../extension/manifest.json"), "utf8"));
   const menuEntries = [];
   const downloadRequests = [];
@@ -46,7 +46,6 @@ function storageArea(initial = {}) {
   const backgroundErrors = [];
   const fetchRequests = [];
   const fetchFixtures = new Map();
-  const zipCalls = [];
   const createdObjectUrls = [];
   const revokedObjectUrls = [];
   const createdBlobs = [];
@@ -56,6 +55,7 @@ function storageArea(initial = {}) {
   });
   const session = storageArea();
   let menuClicked = null;
+  let commandListener = null;
   let actionClicked = null;
   let installed = null;
   let runtimeMessage = null;
@@ -110,48 +110,6 @@ function storageArea(initial = {}) {
     revokedObjectUrls.push(objectUrl);
   };
 
-  function httpFixture(bytes, options = {}) {
-    const data = Uint8Array.from(bytes);
-    const response = {
-      ok: options.ok !== false,
-      status: options.status || (options.ok === false ? 500 : 200),
-      statusText: options.statusText || "",
-      headers: {
-        get(name) {
-          const normalizedName = String(name).toLowerCase();
-          if (normalizedName === "content-length") {
-            return options.contentLength == null ? String(data.byteLength) : String(options.contentLength);
-          }
-          if (normalizedName === "content-type") {
-            return options.contentType || "image/jpeg";
-          }
-          return null;
-        }
-      },
-      async arrayBuffer() {
-        return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-      }
-    };
-    if (options.stream) {
-      response.body = {
-        getReader() {
-          let consumed = false;
-          return {
-            async read() {
-              if (consumed) {
-                return { done: true, value: undefined };
-              }
-              consumed = true;
-              return { done: false, value: data };
-            },
-            async cancel() {}
-          };
-        }
-      };
-    }
-    return response;
-  }
-
   async function fetchFixture(url, options) {
     fetchRequests.push({ url, options });
     activeFetches += 1;
@@ -171,13 +129,6 @@ function storageArea(initial = {}) {
     return fixture;
   }
 
-  const Archive = {
-    createStoredZip(entries, options) {
-      zipCalls.push({ entries: entries.slice(), options });
-      const parts = [Uint8Array.from([0x50, 0x4b, 0x05, 0x06])];
-      return { parts, size: parts[0].byteLength, entryCount: entries.length };
-    }
-  };
 
   const youtubeDirectUrl = "https://rr1---sn-fixture.googlevideo.com/videoplayback?itag=18&expire=9999999999&token=keep";
   const youtubeResult = {
@@ -277,6 +228,7 @@ function storageArea(initial = {}) {
       },
       async removeAll() {}
     },
+    commands: { onCommand: { addListener(listener) { commandListener = listener; } } },
     runtime: {
       lastError: null,
       getURL(relativePath) {
@@ -289,7 +241,9 @@ function storageArea(initial = {}) {
       },
       onMessage: {
         addListener(listener) {
-          runtimeMessage = listener;
+          // Messages come from the manager page unless a check says otherwise.
+          runtimeMessage = (message, sender = { url: "moz-extension://fixture/popup/popup.html" }) =>
+            listener(message, sender);
         }
       }
     },
@@ -379,24 +333,10 @@ function storageArea(initial = {}) {
     }
   };
 
-  const sandbox = {
+  const globals = {
     AbortController: AbortControllerFixture,
-    AnyDownloadI18n: I18n,
-    ImageDownloaderArchive: Archive,
-    ImageDownloaderCore: Core,
-    ImageDownloaderCollector: collector,
-    ImageDownloaderInstagram: InstagramFixture,
-    AnyDownloadYouTube: YouTube,
-    AnyDownloadYouTubeCollector: youtubeCollector,
     Blob: BlobFixture,
-    Date,
-    TextEncoder,
-    Uint8Array,
     URL: URLFixture,
-    atob(value) {
-      return Buffer.from(value, "base64").toString("binary");
-    },
-    browser,
     clearTimeout(timerId) {
       timers.delete(timerId);
     },
@@ -413,10 +353,24 @@ function storageArea(initial = {}) {
       return timerId;
     }
   };
-  vm.runInNewContext(source, sandbox, { filename: "background.js" });
+  // The page collectors run in the source tab; here they are fixtures whose
+  // results the checks know. Cloud sync has a message listener of its own.
+  const overrides = {
+    ImageDownloaderCollector: collector,
+    ImageDownloaderInstagram: InstagramFixture,
+    AnyDownloadYouTubeCollector: youtubeCollector,
+    AnyDownloadCloudRuntime: null
+  };
+  const startBackground = (backgroundBrowser, extra = {}) => loadBackground({
+    browser: backgroundBrowser,
+    globals: { ...globals, ...(extra.globals || {}) },
+    overrides: { ...overrides, ...(extra.overrides || {}) }
+  });
+  startBackground(browser);
 
   assert.equal(manifest.action.default_popup, "popup/popup.html", "Toolbar clicks must open the compact popup");
-  assert.doesNotMatch(source, /browser\.windows\./, "Media lists must use normal browser tabs");
+  assert.doesNotMatch(source, /browser\.windows\.(?!getAll\b|onRemoved\b)/,
+    "Media lists must use normal browser tabs; windows are only watched for the last private one closing");
   assert.equal(menuEntries.length, 0, "MV3 menus must be created from runtime.onInstalled");
   assert.equal(typeof installed, "function");
   await installed();
@@ -452,7 +406,7 @@ function storageArea(initial = {}) {
   assert.equal(scriptingCalls[0].args[0].targetElementId, 73);
   assert.equal(downloadRequests.length, 1);
   assert.equal(downloadRequests[0].url, "https://cdn.example.test/full/photo.jpg");
-  assert.equal(downloadRequests[0].filename, "Context images/example.test/photo.jpg");
+  assert.equal(downloadRequests[0].filename, "Context images/example.test/0001-photo.jpg", "The default filename template applies");
 
   await menuClicked({ ...contextInfo, menuItemId: "anydownload-ignore-image" }, tab);
   const ignoredKeys = Object.keys(local.data).filter((key) => key.startsWith("ignoredImage:"));
@@ -510,7 +464,7 @@ function storageArea(initial = {}) {
     "https://media.example.test/direct/feature.mp4?token=keep",
     "A context video download must preserve the exposed direct URL"
   );
-  assert.equal(downloadRequests[1].filename, "Context images/example.test/feature.mp4");
+  assert.equal(downloadRequests[1].filename, "Context images/example.test/0001-feature.mp4");
 
   await menuClicked({ ...videoContextInfo, menuItemId: "anydownload-preview-image" }, tab);
   assert.equal(createdTabs.length, 2);
@@ -588,7 +542,7 @@ function storageArea(initial = {}) {
   assert.equal(downloadRequests[downloadsBeforeYouTube].url, youtubeDirectUrl);
   assert.equal(
     downloadRequests[downloadsBeforeYouTube].filename,
-    "Context images/example.test/Rick _ Roll_ - 360p.mp4",
+    "Context images/example.test/0001-Rick _ Roll_ - 360p.mp4",
     "The specialized YouTube filename must survive validation and reach the download path"
   );
   const tabsBeforeYouTubePreview = createdTabs.length;
@@ -753,54 +707,25 @@ function storageArea(initial = {}) {
   assert.match(staleResult.error, /stale/i);
   assert.equal(createdTabs.length, tabsBeforeInvalidRequests);
 
-  const downloadsBeforeRejectedVideoArchives = downloadRequests.length;
-  const fetchesBeforeRejectedVideoArchives = fetchRequests.length;
-  const explicitVideoArchive = await runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/video",
-    items: [{
-      url: "https://media.example.test/direct/feature.mp4",
-      filename: "feature.mp4",
-      mediaType: "video"
-    }]
-  });
-  assert.equal(explicitVideoArchive.ok, false);
-  assert.match(explicitVideoArchive.error, /ZIP archives support images only/i);
+  // Keyboard shortcuts: the manager tab for the active tab, and Downloads.
+  const tabsBeforeShortcuts = createdTabs.length;
+  const updatesBeforeShortcuts = updatedTabs.length;
+  await commandListener("open-manager", tab);
+  assert.equal(createdTabs.length + updatedTabs.length, tabsBeforeShortcuts + updatesBeforeShortcuts + 1,
+    "The media manager shortcut opens or reuses one manager tab");
+  const shortcutManager = updatedTabs.length > updatesBeforeShortcuts
+    ? updatedTabs.at(-1).details.url
+    : createdTabs.at(-1).url;
+  assert.equal(new URL(shortcutManager).searchParams.get("sourceTabId"), String(tab.id));
+  await commandListener("open-downloads", tab);
+  assert.equal(createdTabs.at(-1).url, "moz-extension://fixture/history/history.html", "The Downloads shortcut opens Downloads");
+  assert.equal(commandListener("unknown-command", tab), undefined);
 
-  const embeddedVideoArchive = await runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/video-data",
-    items: [{ url: "data:video/mp4;base64,AQID" }]
-  });
-  assert.equal(embeddedVideoArchive.ok, false);
-  assert.match(embeddedVideoArchive.error, /ZIP archives support images only/i);
+  assert.equal(runtimeMessage({ type: "DOWNLOAD_SETTINGS", action: "get" }, { url: "https://example.test/", tab: { id: 41 } }),
+    undefined, "A content script gets no answer from the router");
+  assert.equal(runtimeMessage({ type: "DOWNLOAD_SETTINGS", action: "get" }, null), undefined);
 
-  const inferredVideoArchive = await runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/video-inferred",
-    items: [{
-      url: "https://media.example.test/direct/feature.mp4?token=keep",
-      filename: "feature.mp4"
-    }]
-  });
-  assert.equal(inferredVideoArchive.ok, false);
-  assert.match(inferredVideoArchive.error, /ZIP archives support images only/i);
-  assert.equal(downloadRequests.length, downloadsBeforeRejectedVideoArchives);
-  assert.equal(fetchRequests.length, fetchesBeforeRejectedVideoArchives);
-
-  const archiveUrls = [
-    "https://assets.example.test/a/photo.jpg?size=full",
-    "https://assets.example.test/b/photo.jpg?size=original",
-    "https://assets.example.test/c/third.webp",
-    "https://assets.example.test/d/four.png"
-  ];
-  archiveUrls.forEach((url, index) => {
-    fetchFixtures.set(url, httpFixture(
-      [index + 1, index + 2, index + 3],
-      index === 3 ? { stream: true, contentLength: 65536 } : {}
-    ));
-  });
-  // The "replace the existing file" preference is for queue downloads only.
+  // The "replace the existing file" preference is stored for queue downloads.
   const replaceExisting = await runtimeMessage({
     type: "DOWNLOAD_SETTINGS",
     action: "set",
@@ -808,232 +733,13 @@ function storageArea(initial = {}) {
   });
   assert.equal(replaceExisting.ok, true);
   assert.equal(local.data["downloadSettings:v1"].conflictAction, "overwrite");
-  const downloadsBeforeArchive = downloadRequests.length;
-  const successfulArchive = await runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/gallery",
-    incognito: true,
-    items: [
-      ...archiveUrls.map((url, index) => ({
-        url,
-        ...(index < 2 ? { filename: "Summer/Gallery?.JPG" } : {})
-      })),
-      { url: "data:image/png;base64,AQID" }
-    ]
-  });
-  assert.equal(successfulArchive.ok, true);
-  assert.equal(successfulArchive.total, 5);
-  assert.equal(successfulArchive.archived, 5);
-  assert.equal(successfulArchive.failed, 0);
-  assert.equal(successfulArchive.folder, "Archive tests/gallery");
-  assert.equal(successfulArchive.filename, "gallery.zip");
-  assert.equal(successfulArchive.errors.length, 0);
-  assert.equal(downloadRequests.length, downloadsBeforeArchive + 1, "An archive must use one Firefox download");
-  const archiveDownload = downloadRequests[downloadRequests.length - 1];
-  assert.match(archiveDownload.url, /^blob:anydownload-/);
-  assert.equal(archiveDownload.filename, "Archive tests/gallery/gallery.zip");
-  assert.equal(archiveDownload.conflictAction, "uniquify", "A ZIP never replaces an existing archive");
   await runtimeMessage({
     type: "DOWNLOAD_SETTINGS",
     action: "set",
     settings: { conflictAction: "uniquify" }
   });
-  assert.equal(archiveDownload.saveAs, false);
-  assert.equal(archiveDownload.incognito, true);
-  assert.equal(fetchRequests.length, 4, "Embedded data images must be decoded without fetch");
-  assert.ok(fetchRequests.every((request) => request.options.credentials === "include"));
-  assert.ok(fetchRequests.every((request) => request.options.cache === "no-store"));
-  assert.ok(fetchRequests.every((request) => request.options.signal && typeof request.options.signal.aborted === "boolean"));
-  assert.equal(maximumActiveFetches, 2, "Archive fetching must never exceed two concurrent requests");
-  assert.equal(zipCalls.length, 1);
-  assert.ok(zipCalls[0].options.date instanceof Date);
-  assert.deepEqual(
-    Array.from(zipCalls[0].entries, (entry) => entry.name),
-    ["Summer_Gallery_.JPG", "Summer_Gallery_-2.JPG", "third.webp", "four.png", "image-0005.png"]
-  );
-  assert.deepEqual(
-    Array.from(zipCalls[0].entries[zipCalls[0].entries.length - 1].data),
-    [1, 2, 3]
-  );
-  assert.equal(
-    zipCalls[0].entries[3].data.buffer.byteLength,
-    zipCalls[0].entries[3].data.byteLength,
-    "A short body must not retain its oversized Content-Length allocation"
-  );
-  assert.equal(createdBlobs[createdBlobs.length - 1].type, "application/zip");
-  assert.ok(
-    revokedObjectUrls.includes(archiveDownload.url),
-    "The ZIP object URL must be retained through completion and then revoked"
-  );
-
-  const partialGoodUrl = "https://assets.example.test/partial/kept.jpg";
-  const partialDeniedUrl = "https://assets.example.test/partial/denied.jpg";
-  const partialLargeUrl = "https://assets.example.test/partial/large.jpg";
-  fetchFixtures.set(partialGoodUrl, httpFixture([9, 8, 7]));
-  fetchFixtures.set(partialDeniedUrl, httpFixture([], {
-    ok: false,
-    status: 403,
-    statusText: "Forbidden"
-  }));
-  fetchFixtures.set(partialLargeUrl, httpFixture([1], {
-    contentLength: (64 * 1024 * 1024) + 1
-  }));
-  const downloadsBeforePartial = downloadRequests.length;
-  const partialArchive = await runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/partial",
-    items: [
-      { url: partialGoodUrl },
-      { url: partialDeniedUrl },
-      { url: partialLargeUrl }
-    ]
-  });
-  assert.equal(partialArchive.ok, true, "One failed image must not discard successful images");
-  assert.equal(partialArchive.total, 3);
-  assert.equal(partialArchive.archived, 1);
-  assert.equal(partialArchive.failed, 2);
-  assert.equal(partialArchive.errors.length, 2);
-  assert.match(partialArchive.errors[0].error, /HTTP 403 Forbidden/);
-  assert.match(partialArchive.errors[1].error, /64 MiB/);
-  assert.equal(downloadRequests.length, downloadsBeforePartial + 1);
-  assert.equal(downloadRequests[downloadRequests.length - 1].filename, "Archive tests/partial/partial.zip");
-  assert.equal(downloadRequests[downloadRequests.length - 1].saveAs, false);
-  assert.equal(zipCalls.length, 2);
-  assert.deepEqual(
-    Array.from(zipCalls[1].entries, (entry) => entry.name),
-    ["kept.jpg", "anydownload-errors.txt"]
-  );
-  const errorReport = Buffer.from(zipCalls[1].entries[1].data).toString("utf8");
-  assert.match(errorReport, /Image 2 \(denied\.jpg\): Image request failed with HTTP 403 Forbidden\./);
-  assert.match(errorReport, /Image 3 \(large\.jpg\): Image is larger than the 64 MiB per-file archive limit\./);
-
-  const longArchiveBasename = "x".repeat(100);
-  const longNameArchive = await runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: `Archive tests/${longArchiveBasename}`,
-    items: [{ url: partialGoodUrl }]
-  });
-  const expectedLongArchiveFilename = `${"x".repeat(96)}.zip`;
-  assert.equal(longNameArchive.ok, true);
-  assert.equal(longNameArchive.filename, expectedLongArchiveFilename);
-  assert.equal(
-    downloadRequests[downloadRequests.length - 1].filename,
-    `Archive tests/${longArchiveBasename}/${expectedLongArchiveFilename}`,
-    "A 100-character folder basename must retain the .zip extension"
-  );
-
-  const failedNetworkUrl = "https://assets.example.test/all-fail/network.jpg";
-  const failedHttpUrl = "https://assets.example.test/all-fail/missing.jpg";
-  const failedHtmlUrl = "https://assets.example.test/all-fail/login.jpg";
-  fetchFixtures.set(failedNetworkUrl, new Error("Network connection failed."));
-  fetchFixtures.set(failedHttpUrl, httpFixture([], {
-    ok: false,
-    status: 404,
-    statusText: "Not Found"
-  }));
-  fetchFixtures.set(failedHtmlUrl, httpFixture([60, 104, 116, 109, 108, 62], {
-    contentType: "text/html; charset=utf-8"
-  }));
-  const downloadsBeforeFailure = downloadRequests.length;
-  const zipsBeforeFailure = zipCalls.length;
-  const failedArchive = await runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/failed",
-    items: [{ url: failedNetworkUrl }, { url: failedHttpUrl }, { url: failedHtmlUrl }]
-  });
-  assert.equal(failedArchive.ok, false);
-  assert.equal(failedArchive.total, 3);
-  assert.equal(failedArchive.archived, 0);
-  assert.equal(failedArchive.failed, 3);
-  assert.equal(failedArchive.errors.length, 3);
-  assert.match(failedArchive.error, /Network connection failed/);
-  assert.match(failedArchive.errors[2].error, /text\/html instead of an image/);
-  assert.equal(downloadRequests.length, downloadsBeforeFailure, "A fully failed archive must not start a download");
-  assert.equal(zipCalls.length, zipsBeforeFailure, "A fully failed archive must not build an empty ZIP");
-
-  const timeoutUrl = "https://assets.example.test/timeout/stalled.jpg";
-  fetchFixtures.set(timeoutUrl, (options) => new Promise((_resolve, reject) => {
-    options.signal.addEventListener("abort", () => reject(new Error("Synthetic aborted fetch.")));
-  }));
-  const downloadsBeforeTimeout = downloadRequests.length;
-  const timeoutArchivePromise = runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/timeout",
-    items: [{ url: timeoutUrl }]
-  });
-  await Promise.resolve();
-  await Promise.resolve();
-  const archiveTimeout = Array.from(timers.values()).find((timer) => timer.delay === 120000);
-  assert.ok(archiveTimeout, "Archive fetching must install a two-minute timeout");
-  archiveTimeout.callback();
-  const timeoutArchive = await timeoutArchivePromise;
-  assert.equal(timeoutArchive.ok, false);
-  assert.match(timeoutArchive.error, /timed out after 2 minutes/);
-  assert.equal(downloadRequests.length, downloadsBeforeTimeout);
-
-  const concurrentUrl = "https://assets.example.test/concurrent/photo.jpg";
-  fetchFixtures.set(concurrentUrl, httpFixture([4, 5, 6]));
-  const firstConcurrentArchive = runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/concurrent-first",
-    items: [{ url: concurrentUrl }]
-  });
-  const rejectedConcurrentArchive = await runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/concurrent-second",
-    items: [{ url: concurrentUrl }]
-  });
-  assert.equal(rejectedConcurrentArchive.ok, false);
-  assert.match(rejectedConcurrentArchive.error, /Another ZIP archive is already being built/);
-  assert.equal((await firstConcurrentArchive).ok, true);
-
-  const fetchesBeforeOversizedBatch = fetchRequests.length;
-  const oversizedArchive = await runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/too-many",
-    items: Array.from({ length: 2001 }, () => ({ url: partialGoodUrl }))
-  });
-  assert.equal(oversizedArchive.ok, false);
-  assert.equal(oversizedArchive.total, 2001);
-  assert.equal(oversizedArchive.failed, 2001);
-  assert.equal(oversizedArchive.folder, "Archive tests/too-many");
-  assert.equal(oversizedArchive.filename, "too-many.zip");
-  assert.match(oversizedArchive.error, /at most 2000 images/);
-  assert.equal(fetchRequests.length, fetchesBeforeOversizedBatch);
-
-  const interruptedUrl = "https://assets.example.test/interrupted/photo.jpg";
-  fetchFixtures.set(interruptedUrl, httpFixture([7, 8, 9]));
-  nextDownloadState = "interrupted";
-  nextDownloadError = "USER_CANCELED";
-  const interruptedArchive = await runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/interrupted",
-    items: [{ url: interruptedUrl }]
-  });
-  assert.equal(interruptedArchive.ok, false);
-  assert.match(interruptedArchive.error, /ZIP download was interrupted \(USER_CANCELED\)/);
-
-  const polledCompletionUrl = "https://assets.example.test/polled/photo.jpg";
-  fetchFixtures.set(polledCompletionUrl, httpFixture([10, 11, 12]));
-  nextDownloadState = "in_progress";
-  const polledCompletionPromise = runtimeMessage({
-    type: "DOWNLOAD_ARCHIVE",
-    folder: "Archive tests/polled-completion",
-    items: [{ url: polledCompletionUrl }]
-  });
-  await new Promise((resolve) => setImmediate(resolve));
-  const retentionPoll = Array.from(timers.values()).find((timer) => timer.delay === 1000);
-  assert.ok(
-    retentionPoll,
-    "A non-terminal initial downloads.search result must schedule a completion poll"
-  );
-  await retentionPoll.callback();
-  const polledCompletion = await polledCompletionPromise;
-  assert.equal(polledCompletion.ok, true);
-  assert.ok(
-    revokedObjectUrls.includes(downloadRequests[downloadRequests.length - 1].url),
-    "Polling must release the ZIP object URL even when downloads.onChanged is missed"
-  );
+  assert.equal((await runtimeMessage({ type: "DOWNLOAD_ARCHIVE", folder: "Archive", items: [] })), undefined,
+    "The background builds no ZIP archives: the archive page does");
 
   let androidInstalled = null;
   const browserWithoutMenus = {
@@ -1048,11 +754,7 @@ function storageArea(initial = {}) {
       }
     }
   };
-  assert.doesNotThrow(() => vm.runInNewContext(
-    source,
-    { ...sandbox, browser: browserWithoutMenus },
-    { filename: "background-without-menus.js" }
-  ));
+  assert.doesNotThrow(() => startBackground(browserWithoutMenus));
   assert.equal(typeof androidInstalled, "function");
   await androidInstalled();
 
@@ -1093,8 +795,7 @@ function storageArea(initial = {}) {
       }
     }
   };
-  vm.runInNewContext(source, {
-    ...sandbox,
+  startBackground(ukrainianBrowser, { overrides: {
     AnyDownloadI18n: I18n.create({
       language: "uk",
       locales: {
@@ -1107,9 +808,8 @@ function storageArea(initial = {}) {
           }
         }
       }
-    }),
-    browser: ukrainianBrowser
-  }, { filename: "background-ukrainian.js" });
+    })
+  } });
   const ukrainianTitles = [
     "AnyDownload",
     "Завантажити медіа",
@@ -1129,7 +829,217 @@ function storageArea(initial = {}) {
   assert.equal(ukrainianMenuRemovals, removalsBeforeStartup + 1, "A browser start replaces the stored menus");
   assert.deepEqual(ukrainianMenus.map((entry) => entry.title), ukrainianTitles);
 
+  // Firefox closes the toolbar popup when it shows a permission prompt. The
+  // popup hands what it meant to do to the background first, which does it
+  // once the access is granted, unless the popup took it back.
+  {
+    const listeners = [];
+    const allowed = new Set();
+    const opened = [];
+    const started = [];
+    const followTimers = [];
+    const held = storageArea();
+    const queueArea = storageArea();
+    let granted = null;
+    const followBrowser = {
+      ...browser,
+      runtime: { ...browser.runtime, onMessage: { addListener: (listener) => listeners.push(listener) } },
+      permissions: {
+        ...browser.permissions,
+        onAdded: { addListener: (listener) => { granted = listener; } },
+        async contains({ origins }) { return origins.every((origin) => allowed.has(origin)); }
+      },
+      storage: { local: queueArea, session: held },
+      tabs: { ...browser.tabs, async create(details) { opened.push(details); return { id: 900 + opened.length, ...details }; } }
+    };
+    startBackground(followBrowser, {
+      overrides: {
+        AnyDownloadStreamService: {
+          MESSAGE: "STREAM_SERVICE",
+          background: () => ({ async start(message) { started.push(message); return { ok: true, id: "job-1" }; } })
+        }
+      },
+      globals: {
+        setTimeout(callback, delay) {
+          followTimers.push({ callback, delay });
+          return followTimers.length;
+        }
+      }
+    });
+    assert.equal(typeof granted, "function", "permissions.onAdded is listened to from the top level");
+    const popup = { url: "moz-extension://fixture/popup/popup.html" };
+    // Replies come from the background's own realm.
+    const ask = async (message, sender = popup) => {
+      for (const listener of listeners) {
+        const reply = listener(message, sender);
+        if (reply !== undefined) return JSON.parse(JSON.stringify(await reply));
+      }
+      return undefined;
+    };
+    const settle = async () => {
+      for (const timer of followTimers.splice(0).filter((entry) => entry.delay === 1500)) timer.callback();
+      for (let index = 0; index < 20; index += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+    const CDN = "https://cdn.example.test/*";
+    const items = [{ url: "https://cdn.example.test/a.jpg", filename: "a.jpg" }];
+    const archive = { kind: "archive", folder: "Pictures", pageTitle: "Gallery", pageUrl: "https://example.test/g", windowId: 3, items };
+    const hold = (id, origins, task, sender) => ask({ type: "PERMISSION_FOLLOW_UP", action: "hold", id, origins, task }, sender);
+    const claim = (id) => ask({ type: "PERMISSION_FOLLOW_UP", action: "claim", id });
+
+    for (const [sender, id, origins, task] of [
+      [{ url: "https://evil.example/" }, "hold-0001", [CDN], archive],
+      [{ ...popup, tab: { incognito: true } }, "hold-0001", [CDN], archive],
+      [popup, "bad id!", [CDN], archive],
+      [popup, "hold-0001", ["<all_urls>"], archive],
+      [popup, "hold-0001", [], archive],
+      [popup, "hold-0001", [CDN], { ...archive, folder: "../outside" }],
+      [popup, "hold-0001", [CDN], { ...archive, items: [] }],
+      [popup, "hold-0001", [CDN], { ...archive, kind: "script" }],
+      [popup, "hold-0001", [CDN], { kind: "upload", connectionId: "not-a-uuid", items }],
+      [popup, "hold-0001", [CDN], { kind: "stream", url: "https://cdn.example.test/v.m3u8", streamKind: "rtmp", option: 0 }]
+    ]) {
+      // A web page gets no answer at all; the router answers extension pages only.
+      assert.deepEqual(await hold(id, origins, task, sender), sender.url.startsWith("moz-extension:") ? { ok: false } : undefined);
+    }
+    assert.deepEqual(held.data, {}, "Nothing invalid or from elsewhere is kept");
+
+    // The popup closed: the archive starts when the access is granted.
+    assert.deepEqual(await hold("hold-0001", [CDN], archive), { ok: true });
+    granted({ origins: ["https://other.example.test/*"] });
+    await settle();
+    assert.equal(opened.length, 0, "Access to another site does not start it");
+    allowed.add(CDN);
+    granted({ origins: [CDN] });
+    await settle();
+    assert.equal(opened.length, 1);
+    const job = new URL(opened[0].url).searchParams.get("job");
+    assert.equal(opened[0].url, `moz-extension://fixture/archive/archive.html?job=${job}`);
+    assert.equal(opened[0].windowId, 3);
+    const request = held.data[`archiveJobRequest:${job}`];
+    assert.deepEqual(JSON.parse(JSON.stringify({ ...request, createdAt: 0 })), {
+      createdAt: 0, folder: "Pictures", incognito: false, pageTitle: "Gallery", pageUrl: "https://example.test/g", items
+    });
+    assert.deepEqual(await claim("hold-0001"), { ok: true, started: true }, "A page that is still open does not start it again");
+    assert.deepEqual(await claim("hold-0001"), { ok: true, started: false });
+
+    // A page that is still open takes its download back before the grace period ends.
+    assert.deepEqual(await hold("hold-0002", [CDN], {
+      kind: "stream", url: "https://cdn.example.test/v.m3u8", streamKind: "hls", option: 1, pageUrl: "https://example.test/w",
+      pageTitle: "Watch", title: "A film", folder: "Films"
+    }), { ok: true });
+    granted({ origins: [CDN] });
+    assert.deepEqual(await claim("hold-0002"), { ok: true, started: false });
+    await settle();
+    assert.equal(started.length, 0);
+    assert.deepEqual(await hold("hold-0003", [CDN], {
+      kind: "stream", url: "https://cdn.example.test/v.m3u8", streamKind: "hls", option: 1, pageUrl: "https://example.test/w",
+      pageTitle: "Watch", title: "A film", folder: "Films"
+    }), { ok: true });
+    granted({ origins: [CDN] });
+    await settle();
+    assert.deepEqual(JSON.parse(JSON.stringify(started)), [{
+      type: "STREAM_SERVICE", action: "start", incognito: false, url: "https://cdn.example.test/v.m3u8", kind: "hls",
+      pageUrl: "https://example.test/w", option: 1, pageTitle: "Watch", title: "A film", folder: "Films"
+    }]);
+
+    // An upload waits for every site it needs.
+    const uploadOrigins = ["http://192.168.0.103/*", CDN];
+    assert.deepEqual(await hold("hold-0004", uploadOrigins, {
+      kind: "upload", connectionId: "00000000-0000-4000-8000-00000000abcd", albumId: null, albumName: "", windowId: 3, items
+    }), { ok: true });
+    granted({ origins: [CDN] });
+    await settle();
+    assert.equal(opened.length, 1);
+    allowed.add("http://192.168.0.103/*");
+    granted({ origins: ["http://192.168.0.103/*"] });
+    await settle();
+    assert.equal(opened.length, 2);
+    const upload = new URL(opened[1].url).searchParams.get("request");
+    assert.equal(opened[1].url, `moz-extension://fixture/upload/upload.html?request=${upload}`);
+    assert.equal(held.data[`uploadJobRequest:${upload}`].autoStart, true);
+    assert.equal(held.data[`uploadJobRequest:${upload}`].incognito, false);
+
+    // YouTube files go to the download queue.
+    allowed.add("https://www.youtube.com/*");
+    assert.deepEqual(await hold("hold-0005", ["https://www.youtube.com/*"], {
+      kind: "queue", folder: "Videos", saveAs: false, pageTitle: "Clip", pageUrl: "https://example.test/clip",
+      items: [{ url: "https://cdn.example.test/clip.mp4", filename: "clip.mp4", mediaType: "video" }]
+    }), { ok: true });
+    granted({ origins: ["https://www.youtube.com/*"] });
+    await settle();
+    // Without the queue module this harness downloads at once.
+    assert.deepEqual(JSON.parse(JSON.stringify(downloadRequests.at(-1))), {
+      url: "https://cdn.example.test/clip.mp4", filename: "Videos/clip.mp4", conflictAction: "uniquify", saveAs: false, incognito: false
+    });
+
+    // After two minutes a held action is forgotten.
+    assert.deepEqual(await hold("hold-0006", [CDN], archive), { ok: true });
+    held.data["permissionFollowUps:v1"]["hold-0006"].createdAt -= 3 * 60 * 1000;
+    granted({ origins: [CDN] });
+    await settle();
+    assert.equal(opened.length, 2);
+    assert.deepEqual(await claim("hold-0006"), { ok: true, started: false });
+  }
+
+  // When the last private window closes, what private windows left in session
+  // storage goes, unless a private batch has not ended yet.
+  {
+    let windowRemoved = null;
+    const windows = [{ id: 1, incognito: false }, { id: 2, incognito: true }];
+    const timers = [];
+    const kept = {
+      "downloadSession:v1": { token: "t" }, "imageManagerTab:normal": { tabId: 3 }, "archiveJobRequest:1": {},
+      "streamCatches:v1": { tabs: {} }
+    };
+    const privateData = {
+      "downloadQueueHistory:v1": { schemaVersion: 2, jobs: [] }, "downloadLedger:v1": { entries: [] },
+      "siteGallery:v2:https://private.example": {}, "siteGalleryIndex:v2": [], "siteGalleries:v1": [],
+      "ignoredImage:https://private.example": ["url:1:0123456789abcdef"], "imageManagerTab:private": { tabId: 9 }
+    };
+    const session = storageArea({ ...kept, ...privateData });
+    const privateBrowser = {
+      ...browser,
+      windows: { onRemoved: { addListener: (listener) => { windowRemoved = listener; } }, getAll: async () => windows },
+      storage: { ...browser.storage, local: storageArea(), session }
+    };
+    startBackground(privateBrowser, {
+      globals: { setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; } }
+    });
+    assert.equal(typeof windowRemoved, "function", "windows.onRemoved is listened to from the top level");
+    assert.equal(Object.keys(privateData).every((key) => key.startsWith("download") ||
+      key.startsWith("site") || key.startsWith("ignored") || key.startsWith("imageManagerTab")), true);
+    assert.equal(await windowRemoved(1), false);
+    assert.deepEqual(Object.keys(session.data).sort(), Object.keys({ ...kept, ...privateData }).sort(),
+      "A private window is still open: nothing goes");
+
+    // A private batch that has not ended keeps everything; one later look follows.
+    windows.splice(1, 1);
+    const QueueModel = require("../extension/shared/download-queue.js");
+    session.data["downloadQueueState:v1"] = JSON.parse(JSON.stringify(QueueModel.enqueueBatch(QueueModel.emptyState(),
+      [{ url: "https://private.example/a.jpg", filename: "a.jpg" }], { folder: "Private" }).state));
+    assert.equal(await windowRemoved(2), false);
+    assert.ok(session.data["downloadQueueState:v1"] && session.data["imageManagerTab:private"],
+      "A private batch that has not ended keeps private data");
+    assert.equal(timers.filter((timer) => timer.delay === 60000).length, 1, "One later look is scheduled");
+    assert.equal(await windowRemoved(2), false);
+    assert.equal(timers.filter((timer) => timer.delay === 60000).length, 1, "…only one");
+
+    // The batch was cancelled; the later look clears what is left.
+    const cancelled = session.data["downloadQueueState:v1"];
+    for (const job of cancelled.jobs) {
+      job.status = "cancelled";
+      for (const task of job.tasks) task.status = "cancelled";
+    }
+    const reload = loadBackground({ browser: privateBrowser, globals: { ...globals,
+      setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; } }, overrides });
+    assert.ok(reload.AnyDownloadBackgroundQueue, "A fresh background reads the cancelled batch from storage");
+    await windowRemoved(2);
+    assert.deepEqual(Object.keys(session.data).sort(), Object.keys(kept).sort(),
+      "Without private windows only what normal windows use stays in session storage");
+  }
+
   console.log("All context-menu background checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

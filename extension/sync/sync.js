@@ -193,7 +193,9 @@
     await refresh(true);
     render();
     globalThis.addEventListener("focus", () => refresh());
-    const timer = globalThis.setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+    // Every status change is written to storage, so the page does not poll the
+    // background; the timer only keeps "N min ago" current.
+    const timer = globalThis.setInterval(() => { if (!document.hidden) render(); }, 30000);
     globalThis.addEventListener("pagehide", () => globalThis.clearInterval(timer), { once: true });
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) refresh();
@@ -202,6 +204,7 @@
       if (area === "local" && Object.keys(changes).some((key) => key.startsWith("cloudSync")) ||
         area === "session" && Object.keys(changes).some((key) => key.startsWith("cloudLogin"))) refresh();
     });
+    for (const event of [browser.permissions.onAdded, browser.permissions.onRemoved]) event?.addListener(() => refresh());
   }
 
   document.addEventListener("DOMContentLoaded", () => {

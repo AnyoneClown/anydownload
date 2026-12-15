@@ -3,7 +3,7 @@
 // The saved-gallery storage model: one record per website, a small index that
 // enforces the limits, and the one-time move from the old single array.
 const assert = require("node:assert/strict");
-const Gallery = require("../extension/shared/gallery.js");
+const Gallery = require("./support/gallery-reference.cjs");
 const CloudSync = require("../extension/shared/cloud-sync.js");
 
 const INDEX = Gallery.INDEX_KEY;
@@ -69,7 +69,9 @@ function applyToStore(store, message, now) {
   }
   const index = Gallery.normalizeIndex(store[INDEX]);
   assert.ok(index || !Object.keys(store).length, "A store with galleries always has a valid index");
-  const plan = Gallery.planSave(index || [], result.gallery);
+  // updateSite measures the gallery without serializing it again.
+  assert.equal(result.bytes, bytesOf(result.gallery), "updateSite reports the gallery's exact size");
+  const plan = Gallery.planSave(index || [], result.gallery, result.bytes);
   for (const evicted of plan.evicted) {
     delete store[keyFor(evicted)];
   }
@@ -483,8 +485,31 @@ function checkMigration() {
   assert.equal(bytesOf(galleriesOf(oversize)) <= Gallery.MAX_BYTES + 16, true);
 }
 
+// A save removes the records it lists in `remove` (smaller size variants the
+// manager replaced), but never a record the same save sends.
+function checkRemovedRecords() {
+  const key = (record) => Gallery.recordKey(Gallery.normalizeRecord(record, site(1)));
+  const small = photo(site(1), "small");
+  const large = photo(site(1), "large");
+  const kept = photo(site(1), "kept");
+  const saved = Gallery.updateSite(undefined, { siteKey: site(1), epoch: 0, records: [small, kept] }, 10).gallery;
+  const result = Gallery.updateSite(saved, { siteKey: site(1), epoch: 0, records: [large],
+    remove: [key(small), "not a key", 7, key(kept).slice(1)] }, 20);
+  assert.deepEqual(result.gallery.records.map((record) => record.pageTitle), ["kept", "large"]);
+  assert.equal(result.bytes, bytesOf(result.gallery));
+  const resent = Gallery.updateSite(saved, { siteKey: site(1), epoch: 0, records: [small], remove: [key(small)] }, 30);
+  assert.deepEqual(resent.gallery.records.map((record) => record.pageTitle), ["kept", "small"],
+    "A record the save sends again stays");
+  const stale = Gallery.updateSite(saved, { siteKey: site(1), epoch: 4, records: [], remove: [key(kept)] }, 40);
+  assert.equal(stale.stale, true);
+  assert.equal(stale.gallery.records.length, 2, "A stale save removes nothing");
+  const cleared = Gallery.updateSite(saved, { siteKey: site(1), action: "clear", remove: [key(kept)] }, 50);
+  assert.equal(cleared.bytes, bytesOf(cleared.gallery));
+}
+
 checkKeys();
 checkUpdateEquivalence();
+checkRemovedRecords();
 checkSavePlanning();
 checkIndexHealing();
 checkMigration();

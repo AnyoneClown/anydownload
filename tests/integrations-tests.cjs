@@ -131,6 +131,11 @@ async function clientChecks() {
   assert.equal(pendingPayload.apiKey, "", "Late credential responses are cleared even when access was invalidated in flight");
   pendingClient.dispose();
   const failed = harness({ onMessage: () => { throw new Error(KEY); } });
+  for (const [code, text] of [["duplicate", /already connected/], ["limit", /connection limit/], ["invalid", /details are invalid/]]) {
+    const refused = Integrations.create(harness({ onMessage: value => value.action === "save" ? { ok: false, code } : undefined }).browser);
+    await assert.rejects(refused.save({ provider: "immich", serverUrl: saved.serverUrl, apiKey: KEY }), text,
+      `A refused save with code "${code}" explains itself`);
+  }
   const failedClient = Integrations.create(failed.browser);
   await assert.rejects(failedClient.status(), error => !error.message.includes(KEY));
   failedClient.dispose();
@@ -633,4 +638,5 @@ async function localizationChecks() {
   await connectionLimitChecks();
   await localizationChecks();
   console.log("Integration client and settings tests passed: scoped credentials, origin binding, invalidation, privacy, permissions and tested saves.");
+  require("./support/finished.cjs")();
 })().catch(error => { console.error(error); process.exitCode = 1; });

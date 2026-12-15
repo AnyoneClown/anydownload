@@ -241,5 +241,6 @@ async function main() {
   changing.tabs.get = async () => ({ id: 4, url: PAGE + "new-chat", incognito: false });
   await assert.rejects(Telegram.transfer(changing, task, false, Media.mediaBlob), /source tab changed/);
   console.log("All Telegram transfer checks passed.");
+  require("./support/finished.cjs")();
 }
 main().catch((error) => { console.error(error); process.exitCode = 1; });

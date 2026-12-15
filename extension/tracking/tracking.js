@@ -297,6 +297,11 @@
     let privateContext = false;
     let contextReady = false;
     let reviewResult = "";
+    let searchTimer = null;
+    // Typing in the search box redraws the list once the typing pauses.
+    const SEARCH_DELAY_MS = 200;
+    const setTimer = typeof root.setTimeout === "function" ? root.setTimeout.bind(root) : setTimeout;
+    const clearTimer = typeof root.clearTimeout === "function" ? root.clearTimeout.bind(root) : clearTimeout;
     const expandedActivity = new Set();
     const expandedDetails = new Set();
 
@@ -718,7 +723,8 @@
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) selectedReviewIds.add(review.id);
         else selectedReviewIds.delete(review.id);
-        render();
+        // Only the selection changed: the list and its previews stay.
+        showReviewSelection(visibleReviews());
       });
       selectLabel.append(checkbox);
 
@@ -805,6 +811,23 @@
       filter.value = trackerIds.includes(current) ? current : "all";
       filter.disabled = privateContext || globalBusy || !reviews.length;
       const visible = visibleReviews();
+      showReviewSelection(visible);
+      elements["review-count"].textContent = filter.value !== "all"
+        ? tn(visible.length, "{count} of {total} item", "{count} of {total} items", {
+          count: visible.length.toLocaleString(),
+          total: reviews.length.toLocaleString()
+        })
+        : tn(visible.length, "{count} item", "{count} items", { count: visible.length.toLocaleString() });
+      elements["review-section"].hidden = !reviews.length || privateContext;
+      elements["review-tools"].hidden = !reviews.length || privateContext;
+      elements["review-tracker-filter"].hidden = trackerIds.length < 2;
+      elements["review-empty"].hidden = visible.length > 0 || !reviews.length;
+      elements["review-empty"].textContent = t("No items from this tracker. Choose All trackers to view the full inbox.");
+      elements["review-list"].replaceChildren(...visible.map(renderReviewItem));
+    }
+
+    // The parts of the review inbox that follow the selection.
+    function showReviewSelection(visible) {
       const selectedVisible = visible.filter((review) => selectedReviewIds.has(review.id)).length;
       const selectedCount = selectedReviewIds.size;
       const selectAll = elements["review-select-all"];
@@ -815,12 +838,6 @@
         elements[id].hidden = !selectedCount;
         elements[id].disabled = privateContext || globalBusy || refreshing || !selectedCount;
       }
-      elements["review-count"].textContent = filter.value !== "all"
-        ? tn(visible.length, "{count} of {total} item", "{count} of {total} items", {
-          count: visible.length.toLocaleString(),
-          total: reviews.length.toLocaleString()
-        })
-        : tn(visible.length, "{count} item", "{count} items", { count: visible.length.toLocaleString() });
       const hidden = selectedCount - selectedVisible;
       const selection = !selectedCount ? ""
         : hidden ? t("{count} selected ({hidden} hidden by the tracker filter).", { count: selectedCount, hidden })
@@ -828,12 +845,6 @@
       const statusText = `${reviewResult ? `${reviewResult} ` : ""}${selection}`;
       elements["review-status"].textContent = statusText;
       elements["review-status"].hidden = !statusText;
-      elements["review-section"].hidden = !reviews.length || privateContext;
-      elements["review-tools"].hidden = !reviews.length || privateContext;
-      elements["review-tracker-filter"].hidden = trackerIds.length < 2;
-      elements["review-empty"].hidden = visible.length > 0 || !reviews.length;
-      elements["review-empty"].textContent = t("No items from this tracker. Choose All trackers to view the full inbox.");
-      elements["review-list"].replaceChildren(...visible.map(renderReviewItem));
     }
 
     function visibleReviews() {
@@ -1001,20 +1012,41 @@
       elements["open-regular-window-button"].addEventListener("click", openRegularWindow);
       elements["retry-trackers-button"].addEventListener("click", () => refreshTrackers());
       elements["reset-filters-button"].addEventListener("click", () => {
+        if (searchTimer !== null) {
+          clearTimer(searchTimer);
+          searchTimer = null;
+        }
         elements["search-input"].value = "";
         elements["status-filter"].value = "all";
         render();
         elements["search-input"].focus({ preventScroll: true });
       });
-      elements["search-input"].addEventListener("input", render);
+      elements["search-input"].addEventListener("input", () => {
+        if (searchTimer !== null) clearTimer(searchTimer);
+        searchTimer = setTimer(() => {
+          searchTimer = null;
+          render();
+        }, SEARCH_DELAY_MS);
+      });
+      // Enter or leaving the box shows the result at once.
+      elements["search-input"].addEventListener("change", () => {
+        if (searchTimer === null) return;
+        clearTimer(searchTimer);
+        searchTimer = null;
+        render();
+      });
       elements["status-filter"].addEventListener("change", render);
       elements["review-tracker-filter"].addEventListener("change", render);
       elements["review-select-all"].addEventListener("change", () => {
-        for (const review of visibleReviews()) {
+        const visible = visibleReviews();
+        for (const review of visible) {
           if (elements["review-select-all"].checked) selectedReviewIds.add(review.id);
           else selectedReviewIds.delete(review.id);
+          // The items stay; only their checkboxes follow.
+          const checkbox = document.getElementById(`review-${review.id}-select`);
+          if (checkbox) checkbox.checked = selectedReviewIds.has(review.id);
         }
-        render();
+        showReviewSelection(visible);
       });
       elements["download-selected-button"].addEventListener("click", () =>
         performReviewAction(reviews.filter((review) => selectedReviewIds.has(review.id)), "approve")

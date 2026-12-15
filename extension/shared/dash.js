@@ -351,8 +351,9 @@
     return false;
   }
 
+  /** @returns {never} */
   function invalidValue(label) {
-    fail("invalid", `The manifest declares an invalid ${label}.`);
+    throw new Streams.StreamError("invalid", `The manifest declares an invalid ${label}.`);
   }
 
   function unsignedInteger(value, label, fallback) {
@@ -1138,8 +1139,9 @@
     return fail("invalid", "The segment index is not binary data.");
   }
 
+  /** @returns {never} */
   function invalidIndex() {
-    fail("invalid", "The segment index of this stream is damaged or incomplete.");
+    throw new Streams.StreamError("invalid", "The segment index of this stream is damaged or incomplete.");
   }
 
   function uint64(view, offset) {

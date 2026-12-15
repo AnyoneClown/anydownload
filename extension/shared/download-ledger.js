@@ -139,6 +139,13 @@
     return state;
   }
 
+  // A short random name each write of the ledger carries, so the writer can
+  // tell the storage change of its own write from another context's.
+  function revisionOf(value) {
+    const revision = safeProperty(value, "revision");
+    return typeof revision === "string" && /^[A-Za-z0-9]{1,32}$/.test(revision) ? revision : "";
+  }
+
   function hydrate(value) {
     if (!value || typeof value !== "object") {
       return emptyState();
@@ -191,17 +198,6 @@
     });
   }
 
-  function findEntry(inputState, siteKeyValue, fingerprintValue) {
-    const siteKey = siteKeyForUrl(siteKeyValue);
-    const fingerprint = normalizeFingerprint(fingerprintValue);
-    if (!siteKey || !fingerprint) {
-      return null;
-    }
-    return hydrate(inputState).entries.find((entry) =>
-      entry.siteKey === siteKey && entry.fingerprint === fingerprint
-    ) || null;
-  }
-
   return Object.freeze({
     SCHEMA_VERSION,
     STORAGE_KEY,
@@ -209,8 +205,8 @@
     MAX_ENTRIES_PER_SITE,
     emptyState,
     hydrate,
+    revisionOf,
     recordCompletions,
-    findEntry,
     mediaFingerprint,
     stableMediaValue,
     siteKeyForUrl,

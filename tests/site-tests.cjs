@@ -40,6 +40,13 @@ for (const page of ["privacy", "terms"]) {
   assert.deepEqual(sectionIds(page, "uk"), sectionIds(page, "en"), `${page}: the same sections in both languages`);
 }
 
+// A legal page whose text changed must show the day it changed.
+for (const [page, { updated, sha256 }] of Object.entries(Site.LEGAL)) {
+  assert.match(updated, /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(Site.legalHash(page) === sha256,
+    `site/content/legal/${page}.*.html changed: in scripts/build-site.cjs set LEGAL.${page}.updated to the day of the change and its sha256 to "${Site.legalHash(page)}"`);
+}
+
 const target = fs.mkdtempSync(path.join(os.tmpdir(), "anydownload-site-"));
 try {
   const pages = Site.build(target, { quiet: true });
@@ -58,6 +65,13 @@ try {
   }
   assert.match(fs.readFileSync(path.join(target, "_headers"), "utf8"), /Content-Security-Policy: default-src 'none'/);
   assert.match(fs.readFileSync(path.join(target, "sitemap.xml"), "utf8"), new RegExp(`${Site.SITE}/uk/terms/`));
+  for (const page of ["privacy", "terms"]) {
+    for (const prefix of ["", "/uk"]) {
+      assert.ok(fs.readFileSync(path.join(target, `${prefix}/${page}/index.html`), "utf8").includes(`<time datetime="${Site.LEGAL[page].updated}">`),
+        `${prefix}/${page}/ shows the day its text last changed`);
+    }
+    assert.ok(fs.readFileSync(path.join(target, "sitemap.xml"), "utf8").includes(`/${page}/</loc><lastmod>${Site.LEGAL[page].updated}</lastmod>`));
+  }
 } finally {
   fs.rmSync(target, { recursive: true, force: true });
 }

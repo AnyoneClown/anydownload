@@ -138,6 +138,7 @@ async function main({ tokens = [process.env.ANYDOWNLOAD_TEST_TOKEN_A, process.en
   if (cleanupFailures) throw new Error("Synthetic connection cleanup failed; delete both disposable users before retrying.");
   if (failure) throw failure;
   console.log("Live integrations passed: list/save, Vault key retrieval/replacement, albums, no-store, metadata redaction, bidirectional ownership isolation and deletion. Synthetic connections cleaned up.");
+  require("./support/finished.cjs")();
 }
 
 module.exports = { main };

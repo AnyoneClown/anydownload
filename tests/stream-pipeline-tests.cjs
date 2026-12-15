@@ -230,6 +230,38 @@ async function readerChecks() {
   assert.equal(peak <= 4, true, `At most the window plus the shared init are in flight (saw ${peak})`);
   assert.equal(fetched.filter((url) => url.endsWith("init.mp4")).length, 1, "A shared initialization section is fetched once");
 
+  // Two tracks share one request budget: together they stay within it, and
+  // the track that is not being read keeps loading meanwhile.
+  const budget = Pipeline.createRequestBudget(3);
+  let sharedInFlight = 0;
+  let sharedPeak = 0;
+  const loadedWhileIdle = [];
+  const sharedFetch = (label) => async (locator) => {
+    sharedInFlight += 1;
+    sharedPeak = Math.max(sharedPeak, sharedInFlight);
+    await new Promise((resolve) => setTimeout(resolve, 3));
+    sharedInFlight -= 1;
+    loadedWhileIdle.push(label);
+    return new Uint8Array([Number(/(\d+)\.m4s$/.exec(locator.url)?.[1] ?? 255)]);
+  };
+  const plainTrack = { segments: track.segments.map((segment) => ({ ...segment, key: null })) };
+  const videoReader = Pipeline.createSegmentReader(plainTrack, sharedFetch("video"), async (_key, bytes) => bytes, 3, budget);
+  const audioReader = Pipeline.createSegmentReader(plainTrack, sharedFetch("audio"), async (_key, bytes) => bytes, 3, budget);
+  await audioReader.next();
+  loadedWhileIdle.length = 0;
+  const videoOrder = [];
+  for (let loaded = await videoReader.next(); loaded; loaded = await videoReader.next()) {
+    videoOrder.push(loaded.data[0]);
+  }
+  assert.deepEqual(videoOrder, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.ok(loadedWhileIdle.includes("audio"), "The other track keeps loading while one is read");
+  assert.ok(sharedPeak <= 3, `Both tracks together stay within the budget (saw ${sharedPeak})`);
+  const audioOrder = [];
+  for (let loaded = await audioReader.next(); loaded; loaded = await audioReader.next()) {
+    audioOrder.push(loaded.data[0]);
+  }
+  assert.deepEqual(audioOrder, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
   const failing = Pipeline.createSegmentReader(track, async (locator) => {
     if (locator.url.endsWith("/2.m4s")) {
       throw new Streams.StreamError("network", "boom");
@@ -332,7 +364,11 @@ async function hlsPlan(fetchImplementation, masterOrMediaUrl) {
 
 async function remuxChecks(MB) {
   if (!ffmpegAvailable()) {
-    console.log("ffmpeg is not installed: skipped the real remuxing checks.");
+    // CI installs ffmpeg, so there a missing one is a broken setup, not a skip.
+    if (process.env.CI) {
+      throw new Error("ffmpeg and ffprobe are required when CI is set: the real remuxing checks cannot run.");
+    }
+    console.log("SKIPPED: ffmpeg is not installed, so the real remuxing checks did not run.");
     return;
   }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "anydownload-stream-test-"));
@@ -344,7 +380,7 @@ async function remuxChecks(MB) {
       "-pix_fmt", "yuv420p", "-b:v", "100k", "-c:a", "aac", "-b:a", "48k", "-ac", "2"
     ];
     const hls = ["-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod"];
-    for (const name of ["ts", "fmp4", "sep", "aes", "disc", "files"]) {
+    for (const name of ["ts", "fmp4", "sep", "aes", "disc", "files", "large", "change"]) {
       fs.mkdirSync(path.join(directory, name));
     }
     ffmpeg(directory, [...source, ...hls, "-hls_segment_filename", "ts/seg%03d.ts", "ts/index.m3u8"]);
@@ -358,6 +394,12 @@ async function remuxChecks(MB) {
     fs.writeFileSync(path.join(directory, "aes/keyinfo"), `key.bin\n${path.join(directory, "aes/key.bin")}\n`);
     ffmpeg(directory, [...source, ...hls, "-hls_key_info_file", "aes/keyinfo", "-hls_segment_filename", "aes/seg%03d.ts", "aes/index.m3u8"]);
     ffmpeg(directory, [...source, "-map", "0:v", "-an", "-movflags", "+faststart", "files/video.mp4"]);
+    // The same content at another picture size and sample rate.
+    ffmpeg(directory, [
+      "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=22050",
+      "-t", "4", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-sc_threshold", "0", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-ac", "2", ...hls, "-hls_segment_filename", "large/seg%03d.ts", "large/index.m3u8"
+    ]);
     ffmpeg(directory, [...source, "-map", "1:a", "-vn", "files/audio.m4a"]);
     // A playlist that plays the same three segments twice with a
     // discontinuity in between: timestamps restart and must be rebased.
@@ -370,6 +412,30 @@ async function remuxChecks(MB) {
       ...tsSegments.flatMap((name) => ["#EXTINF:2,", `../ts/${name}`]),
       "#EXT-X-ENDLIST", ""
     ].join("\n"));
+    // An inserted part (an ad) in another format after a discontinuity.
+    const largeSegments = fs.readFileSync(path.join(directory, "large/index.m3u8"), "utf8")
+      .split("\n").filter((line) => line && !line.startsWith("#"));
+    fs.writeFileSync(path.join(directory, "change/index.m3u8"), [
+      "#EXTM3U", "#EXT-X-TARGETDURATION:2",
+      ...tsSegments.flatMap((name) => ["#EXTINF:2,", `../ts/${name}`]),
+      "#EXT-X-DISCONTINUITY",
+      ...largeSegments.flatMap((name) => ["#EXTINF:2,", `../large/${name}`]),
+      "#EXT-X-ENDLIST", ""
+    ].join("\n"));
+    // Separate audio and video playlists that play their periods four times,
+    // with a discontinuity before each repeat. The audio of a period runs a
+    // little longer than its video.
+    for (const variant of ["0", "1"]) {
+      const body = fs.readFileSync(path.join(directory, `sep/s${variant}.m3u8`), "utf8").split("\n")
+        .filter((line) => line.startsWith("#EXTINF") || line.startsWith("#EXT-X-MAP") || (line && !line.startsWith("#")));
+      const lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:2"];
+      for (let period = 0; period < 4; period += 1) {
+        lines.push(...(period ? ["#EXT-X-DISCONTINUITY"] : []), ...body);
+      }
+      fs.writeFileSync(path.join(directory, `sep/d${variant}.m3u8`), [...lines, "#EXT-X-ENDLIST", ""].join("\n"));
+    }
+    fs.writeFileSync(path.join(directory, "sep/dmaster.m3u8"), fs.readFileSync(path.join(directory, "sep/master.m3u8"), "utf8")
+      .replace(/s0\.m3u8/g, "d0.m3u8").replace(/s1\.m3u8/g, "d1.m3u8"));
 
     const run = async (name, playlist, extra) => {
       const requests = [];
@@ -425,6 +491,26 @@ async function remuxChecks(MB) {
     assert.equal(discontinuity.probe.streams.h264, 300);
     assert.equal(Math.abs(discontinuity.probe.duration - 12) < 0.3, true, `Rebased duration ${discontinuity.probe.duration}`);
     assert.equal(discontinuity.probe.decodeErrors, "");
+
+    // Audio and video start each period together as in the source; the
+    // difference does not grow with every discontinuity.
+    const periods = await run("sepdisc", "sep/dmaster.m3u8");
+    assert.equal(periods.probe.decodeErrors, "");
+    const packetTimes = (selector) => childProcess.spawnSync("ffprobe", [
+      "-v", "error", "-select_streams", selector, "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+      path.join(directory, "sepdisc.out")
+    ], { encoding: "utf8" }).stdout.trim().split("\n").map(Number).sort((left, right) => left - right);
+    const video = packetTimes("v");
+    const audio = packetTimes("a");
+    assert.equal(video.length, 600);
+    const lags = [0, 1, 2, 3].map((period) =>
+      audio[Math.round(period * audio.length / 4)] - video[period * 150]);
+    assert.ok(Math.max(...lags) - Math.min(...lags) < 0.002,
+      `Audio stays with video across discontinuities (audio minus video per period: ${lags.map((lag) => lag.toFixed(4)).join(", ")})`);
+
+    // A part in another format cannot continue the file.
+    const changed = await rejectsWith(run("change", "change/index.m3u8"), "unsupported", "A format change after a discontinuity");
+    assert.match(changed.message, /changes its format/);
 
     // Whole-file tracks: a video-only and an audio-only file are merged.
     const fileRequests = [];
@@ -507,6 +593,7 @@ async function remuxChecks(MB) {
   }
   await remuxChecks(MB);
   console.log("All stream pipeline checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

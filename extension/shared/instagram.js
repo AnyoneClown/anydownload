@@ -139,7 +139,7 @@
     // random key, so results appear as they are collected; it sets `stopped`
     // to end the run early with what was found.
     const progressKey = typeof options.progressKey === "string" &&
-      /^anydownloadProgress[A-Za-z0-9]{16,64}$/.test(options.progressKey) ? options.progressKey : "";
+      /^[A-Za-z][A-Za-z0-9]{23,63}$/.test(options.progressKey) ? options.progressKey : "";
     let progress = null;
     let stoppedByUser = false;
     if (progressKey) {

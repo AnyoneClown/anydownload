@@ -742,6 +742,23 @@ function urls(result) {
   assert.deepEqual(urls(result), ["https://gallery.test/lazy/1200.webp"]);
 }
 
+// One invalid or differently described candidate does not discard the set:
+// widths win in a set that mixes them with densities, and w+h is a width.
+{
+  for (const [srcset, expected, width] of [
+    ["/mixed/a.jpg 400w, /mixed/b.jpg 2x", "/mixed/a.jpg", 400],
+    ["/mixed/small.jpg, /mixed/big.jpg 1600w", "/mixed/big.jpg", 1600],
+    ["/sized/800.jpg 800w 600h, /sized/400.jpg 400w 300h", "/sized/800.jpg", 800],
+    ["/bad/both.jpg 3000w 2x, /bad/ok.jpg 50w, /bad/tall.jpg 300h, /bad/odd.jpg 900q, /bad/twice.jpg 10w 20w", "/bad/ok.jpg", 50]
+  ]) {
+    const result = scan([
+      element("img", { src: "/mixed/thumb.jpg", srcset }, { currentSrc: "/mixed/thumb.jpg", naturalWidth: 100, naturalHeight: 100 })
+    ]);
+    assert.deepEqual(urls(result), [`https://gallery.test${expected}`], srcset);
+    assert.equal(result.images[0].width, width, srcset);
+  }
+}
+
 // Only the active picture source set should be upgraded; an inactive art-directed
 // source must not win merely because it has a larger width descriptor.
 {

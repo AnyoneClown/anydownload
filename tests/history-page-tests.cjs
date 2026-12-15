@@ -84,6 +84,16 @@ class FakeElement {
     this.append(...children);
   }
 
+  replaceWith(element) {
+    const parent = this.parentElement;
+    const index = parent ? parent.children.indexOf(this) : -1;
+    if (index >= 0) {
+      parent.children[index] = element;
+      element.parentElement = parent;
+      this.parentElement = null;
+    }
+  }
+
   async dispatch(type, detail) {
     const listener = this.listeners.get(type);
     if (listener) {
@@ -171,9 +181,11 @@ function descendants(element) {
   return found;
 }
 
-async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads, settings, notifications, i18n, streams }) {
+async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads, settings, notifications, i18n, streams, respond }) {
   const document = new FakeDocument();
   const messages = [];
+  const timers = new Map();
+  let timerId = 0;
   const storedSettings = {
     concurrency: 3,
     autoRetry: true,
@@ -212,6 +224,9 @@ async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads, 
         if (streams && message.type === StreamJobs.CANCEL_MESSAGE) {
           return streams.cancelAnswer;
         }
+        if (respond) {
+          return respond(message);
+        }
         return { ok: true, snapshot };
       }
     },
@@ -228,18 +243,36 @@ async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads, 
       navigator: { locks: { query: async () => ({ held: streams.held.map((name) => ({ name })) }) } }
     } : {}),
     browser,
-    clearTimeout() {},
+    clearTimeout(id) {
+      timers.delete(id);
+    },
     document,
     URL,
-    setTimeout() {
-      return 1;
+    // Timers run only when a check asks for them.
+    setTimeout(callback, delay) {
+      timerId += 1;
+      timers.set(timerId, { callback, delay });
+      return timerId;
     }
   };
   vm.createContext(context);
   vm.runInContext(historySource, context, { filename: "history.js" });
   await document.dispatch("DOMContentLoaded");
-  return { document, messages, settingsFailures, storedSettings };
+  // Runs the waiting timers with this delay, such as the search box's.
+  const runTimers = async (delay) => {
+    for (const [id, timer] of Array.from(timers)) {
+      if (timer.delay === delay) {
+        timers.delete(id);
+        await timer.callback();
+      }
+    }
+  };
+  // Moves the page's clock forward.
+  const advanceClock = (ms) => vm.runInContext(`Date.now = ((now) => () => now() + ${Number(ms)})(Date.now);`, context);
+  return { document, messages, settingsFailures, storedSettings, runTimers, timers, advanceClock };
 }
+
+const SEARCH_DELAY_MS = 200;
 
 async function exercisePrivateContextAndStats() {
   let windowLookupCount = 0;
@@ -361,6 +394,142 @@ async function exerciseUnchangedRefreshSkipsDomRebuild() {
   );
 }
 
+// The page sends the revision it shows and keeps its cards while the queue
+// is unchanged; a changed batch redraws only its own card.
+async function exerciseRevisionsAndKeyedCards() {
+  const job = (id, revision, bytes) => ({
+    id, label: id, folder: id, status: "active", createdAt: id === "first" ? 2000 : 1000, revision,
+    counts: { total: 1, active: 1, pending: 1 },
+    tasks: [{ id: `${id}-file`, filename: `${id}.jpg`, status: "in_progress", bytesReceived: bytes, totalBytes: 100, downloadId: 1 }]
+  });
+  let current = { revision: "rev-1", snapshot: emptySnapshot({ summary: { total: 2, active: 2 }, jobs: [job("first", "a-1", 10), job("second", "b-1", 10)] }) };
+  const page = await loadHistoryPage({
+    snapshot: null,
+    downloads: {},
+    respond(message) {
+      if (message.revision === current.revision) {
+        return { ok: true, unchanged: true, revision: current.revision };
+      }
+      // Batches the page already has come as references, as from the
+      // background page.
+      const known = new Set(message.knownJobs || []);
+      const forget = message.knownJobs && current.forget || new Set();
+      return { ok: true, revision: current.revision, snapshot: { ...current.snapshot, jobs: current.snapshot.jobs.map((job) =>
+        known.has(job.revision) || forget.has(job.revision) ? { id: job.id, revision: job.revision, same: true } : job) } };
+    }
+  });
+  const list = page.document.getElementById("job-list");
+  const dashboardMessages = () => page.messages.filter((message) => message.type === "GET_DOWNLOAD_DASHBOARD");
+  assert.equal(dashboardMessages()[0].revision, undefined, "The first request asks for the whole snapshot");
+  const [firstCard, secondCard] = list.children;
+  await page.document.getElementById("refresh-button").dispatch("click");
+  assert.equal(dashboardMessages().at(-1).revision, "rev-1");
+  assert.equal(list.replaceCount, 1);
+  assert.equal(list.children[0], firstCard, "An unchanged queue keeps every card");
+  assert.equal(list.children[1], secondCard);
+
+  current = { revision: "rev-2", snapshot: emptySnapshot({ summary: { total: 2, active: 2 }, jobs: [job("first", "a-1", 10), job("second", "b-2", 60)] }) };
+  await page.document.getElementById("refresh-button").dispatch("click");
+  assert.deepEqual(dashboardMessages().at(-1).knownJobs, ["a-1", "b-1"], "The page names the batches it has");
+  assert.equal(list.replaceCount, 1, "The list is not rebuilt for one changed batch");
+  assert.equal(list.children[0], firstCard, "An unchanged batch keeps its card");
+  assert.notEqual(list.children[1], secondCard, "The changed batch is drawn again");
+  assert.ok(descendants(list.children[1]).some((element) => element.textContent === "60 B / 100 B"));
+
+  // A new batch changes the order: the list is put together again, with the
+  // cards that did not change.
+  current = { revision: "rev-3", snapshot: emptySnapshot({ summary: { total: 3, active: 3 },
+    jobs: [{ ...job("third", "c-1", 0), createdAt: 3000 }, job("first", "a-1", 10), job("second", "b-2", 60)] }) };
+  const changedSecond = list.children[1];
+  await page.document.getElementById("refresh-button").dispatch("click");
+  assert.equal(list.replaceCount, 2);
+  assert.deepEqual(list.children.map((card) => card.dataset.focusScope), ["job:third", "job:first", "job:second"]);
+  assert.equal(list.children[1], firstCard);
+  assert.equal(list.children[2], changedSecond);
+  assert.ok(descendants(list.children[1]).some((element) => element.textContent === "10 B / 100 B"),
+    "A batch the page had is shown from its own copy");
+
+  // A reference to a batch the page does not have asks again for everything.
+  current = { revision: "rev-4", forget: new Set(["d-1"]), snapshot: emptySnapshot({ summary: { total: 1, active: 1 }, jobs: [job("fourth", "d-1", 5)] }) };
+  const asked = dashboardMessages().length;
+  await page.document.getElementById("refresh-button").dispatch("click");
+  assert.equal(dashboardMessages().length, asked + 2);
+  assert.equal(dashboardMessages().at(-1).knownJobs, undefined);
+  assert.equal(dashboardMessages().at(-1).revision, undefined);
+}
+
+// A video that changes while the queue does not is still drawn again.
+async function exerciseStreamChangeWithUnchangedQueue() {
+  const now = Date.now();
+  const running = StreamJobs.normalizeJob({
+    id: "steady-queue-0001", incognito: false, title: "A lecture", state: "downloading", source: "https://video.example/watch/1",
+    folder: "Website media/video.example", bytes: 1024, partsDone: 1, partsTotal: 4, createdAt: now - 1000, updatedAt: now
+  });
+  const streams = { jobs: [running], held: [StreamJobs.lockName(running.id)], cancelAnswer: { ok: true } };
+  const page = await loadHistoryPage({
+    snapshot: null, downloads: {}, streams,
+    respond(message) {
+      return message.revision === "steady"
+        ? { ok: true, unchanged: true, revision: "steady" }
+        : { ok: true, revision: "steady", snapshot: emptySnapshot() };
+    }
+  });
+  const list = page.document.getElementById("job-list");
+  const pill = () => descendants(list.children[0]).find((element) => /^status-pill/.test(element.className)).textContent;
+  assert.equal(pill(), "Downloading");
+  streams.jobs = [StreamJobs.normalizeJob({ ...running, state: "cancelled", finishedAt: now, updatedAt: now })];
+  streams.held = [];
+  await page.document.getElementById("refresh-button").dispatch("click");
+  assert.equal(page.messages.filter((message) => message.type === "GET_DOWNLOAD_DASHBOARD").at(-1).revision, "steady");
+  assert.equal(pill(), "Cancelled");
+}
+
+// An opened batch shows its files a page at a time.
+async function exercisePagedFileLists() {
+  const tasks = Array.from({ length: 450 }, (_, index) => ({
+    id: `file-${index}`, filename: `photo-${index}.jpg`, status: "complete", bytesReceived: 1, totalBytes: 1, downloadId: index + 1
+  }));
+  const page = await loadHistoryPage({
+    snapshot: emptySnapshot({ jobs: [{
+      id: "large", label: "Large set", folder: "large", status: "complete", createdAt: 1000, finishedAt: 2000,
+      counts: { total: 450, complete: 450, pending: 0 }, tasks
+    }] }),
+    downloads: {}
+  });
+  const list = page.document.getElementById("job-list");
+  const rows = () => descendants(list).filter((element) => element.className === "task-row").length;
+  const buttons = () => descendants(list).filter((element) => element.className === "show-more-button");
+  assert.equal(rows(), 0);
+  assert.deepEqual(buttons().map((element) => element.textContent), ["Show 200 files"]);
+  await buttons()[0].dispatch("click");
+  assert.equal(rows(), 200);
+  assert.deepEqual(buttons().map((element) => element.textContent), ["Hide files", "Show 200 more files"]);
+  await buttons()[1].dispatch("click");
+  assert.equal(rows(), 400);
+  assert.deepEqual(buttons().map((element) => element.textContent), ["Hide files", "Show 50 more files"]);
+  await buttons()[1].dispatch("click");
+  assert.equal(rows(), 450);
+  assert.deepEqual(buttons().map((element) => element.textContent), ["Hide files"]);
+  await buttons()[0].dispatch("click");
+  assert.equal(rows(), 0);
+
+  // Typing in the search box redraws once the typing pauses, or at once on
+  // Enter.
+  const search = page.document.getElementById("search-input");
+  const card = list.children[0];
+  search.value = "photo-44";
+  await search.dispatch("input");
+  assert.equal(list.children[0], card, "Each key press does not redraw the list");
+  await page.runTimers(SEARCH_DELAY_MS);
+  assert.equal(rows(), 11);
+  search.value = "photo-449";
+  await search.dispatch("input");
+  await search.dispatch("change");
+  assert.equal(rows(), 1);
+  assert.equal(page.timers.size > 0 && Array.from(page.timers.values()).some((timer) => timer.delay === SEARCH_DELAY_MS), false,
+    "Enter leaves no redraw waiting");
+}
+
 async function exerciseDownloadsApiFailures() {
   const snapshot = emptySnapshot({
     summary: { total: 1, complete: 1 },
@@ -399,6 +568,31 @@ async function exerciseDownloadsApiFailures() {
   assert.ok(showButton);
   await showButton.dispatch("click");
   assert.equal(page.document.getElementById("error-banner").textContent, "Could not reveal file");
+
+  // Firefox reuses download ids after a restart: Show reveals a file only
+  // while Firefox still lists the same finished file under that id.
+  const shown = [];
+  let listed = { id: 17, state: "complete", filename: "/Users/tester/Downloads/other-archive.zip" };
+  const verifying = await loadHistoryPage({
+    snapshot,
+    tabs: { async getCurrent() { return { incognito: false }; } },
+    downloads: {
+      async search(query) { return query.id === 17 && listed ? [listed] : []; },
+      async show(id) { shown.push(id); }
+    }
+  });
+  const verifiedShow = () => descendants(verifying.document.getElementById("job-list"))
+    .find((element) => element.tagName === "BUTTON" && element.textContent === "Show");
+  await verifiedShow().dispatch("click");
+  assert.deepEqual(shown, [], "Another file listed under a reused id is never revealed");
+  assert.equal(verifying.document.getElementById("error-banner").textContent,
+    "This file is no longer in Firefox’s download list.");
+  listed = null;
+  await verifiedShow().dispatch("click");
+  assert.deepEqual(shown, []);
+  listed = { id: 17, state: "complete", filename: "/Users/tester/Downloads/images/complete(1).jpg" };
+  await verifiedShow().dispatch("click");
+  assert.deepEqual(shown, [17], "The same file, with Firefox's conflict suffix, is revealed");
 
   const unsupportedPage = await loadHistoryPage({
     snapshot,
@@ -451,12 +645,15 @@ async function exerciseFileFiltersAndLiveFocus() {
   const search = page.document.getElementById("search-input");
   search.value = "SAVED.JPG";
   await search.dispatch("input");
+  await page.runTimers(SEARCH_DELAY_MS);
   assert.deepEqual(descendants(list).filter((element) => element.className === "task-title").map((element) => element.textContent), ["saved.jpg"]);
   search.value = "gallery.example";
   await search.dispatch("input");
+  await page.runTimers(SEARCH_DELAY_MS);
   assert.equal(descendants(list).filter((element) => element.className === "task-row").length, 3);
   search.value = "does-not-exist";
   await search.dispatch("input");
+  await page.runTimers(SEARCH_DELAY_MS);
   assert.equal(list.children.length, 0);
   assert.equal(page.document.getElementById("history-empty").hidden, false);
 }
@@ -601,6 +798,7 @@ async function exerciseConditionalActionsAndFilterRecovery() {
   const search = get("search-input");
   search.value = "missing";
   await search.dispatch("input");
+  await page.runTimers(SEARCH_DELAY_MS);
   assert.equal(get("history-empty-title").textContent, "No matching downloads");
   assert.equal(get("reset-filters-button").hidden, false);
   await get("reset-filters-button").dispatch("click");
@@ -675,10 +873,15 @@ async function exerciseAutomaticRetryRows() {
   assert.equal(get("queue-description").textContent, "2 downloading · 1 queued · 2 waiting to retry");
   assert.equal(get("queue-section").hidden, false);
 
-  // The countdown follows the clock, so an unchanged snapshot is redrawn.
+  // The countdown follows the clock, so an unchanged snapshot is redrawn
+  // once its seconds change; only the cards with a countdown are.
   const drawn = list.replaceCount;
+  const cardsBefore = list.children.slice();
+  page.advanceClock(1000);
   await get("refresh-button").dispatch("click");
-  assert.equal(list.replaceCount, drawn + 1, "A visible retry countdown must keep counting");
+  assert.equal(list.replaceCount, drawn, "The list keeps its other cards");
+  assert.ok(list.children.every((card, index) => card !== cardsBefore[index]),
+    "A visible retry countdown must keep counting");
 
   const retryNow = descendants(list).find(element => element.dataset.focusKey === "task:waiting:retry");
   await retryNow.dispatch("click");
@@ -689,8 +892,10 @@ async function exerciseAutomaticRetryRows() {
   snapshot.jobs.forEach(job => job.tasks.forEach(task => { task.retryAt = 0; }));
   await get("refresh-button").dispatch("click");
   const settled = list.replaceCount;
+  const settledCards = list.children.slice();
   await get("refresh-button").dispatch("click");
   assert.equal(list.replaceCount, settled);
+  assert.ok(list.children.every((card, index) => card === settledCards[index]));
 }
 
 async function exerciseDownloadSettingsPanel() {
@@ -1001,6 +1206,7 @@ async function exerciseCollapsedFinishedBatches() {
   const search = page.document.getElementById("search-input");
   search.value = "photo-2";
   await search.dispatch("input");
+  await page.runTimers(SEARCH_DELAY_MS);
   assert.deepEqual(descendants(list).filter((element) => element.className === "task-title").map((element) => element.textContent), ["photo-2.jpg"]);
 }
 
@@ -1110,9 +1316,11 @@ async function exerciseStreamingDownloads() {
   const search = page.document.getElementById("search-input");
   search.value = "720P";
   await search.dispatch("input");
+  await page.runTimers(SEARCH_DELAY_MS);
   assert.deepEqual(titles(), ["A lecture 720p.mp4"]);
   search.value = "";
   await search.dispatch("input");
+  await page.runTimers(SEARCH_DELAY_MS);
 
   // Clear history removes finished videos as well as finished batches.
   await page.document.getElementById("clear-history-button").dispatch("click");
@@ -1140,6 +1348,9 @@ Promise.resolve()
   .then(exerciseWindowContextFallback)
   .then(exerciseRetryControls)
   .then(exerciseUnchangedRefreshSkipsDomRebuild)
+  .then(exerciseRevisionsAndKeyedCards)
+  .then(exercisePagedFileLists)
+  .then(exerciseStreamChangeWithUnchangedQueue)
   .then(exerciseDownloadsApiFailures)
   .then(exerciseFileFiltersAndLiveFocus)
   .then(exerciseAutomaticRetryRows)
@@ -1148,6 +1359,7 @@ Promise.resolve()
   .then(exerciseUkrainianText)
   .then(() => {
     console.log("All download dashboard page checks passed.");
+    require("./support/finished.cjs")();
   })
   .catch((error) => {
     console.error(error);

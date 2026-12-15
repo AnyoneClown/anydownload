@@ -211,6 +211,7 @@ Promise.resolve()
   .then(exerciseLiveness)
   .then(() => {
     console.log("All streaming job record checks passed.");
+    require("./support/finished.cjs")();
   })
   .catch((error) => {
     console.error(error);

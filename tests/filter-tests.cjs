@@ -233,4 +233,23 @@ assert.equal(Filters.hasActiveSmartFilters({ minHeight: 1 }), true);
 assert.equal(Filters.hasActiveSmartFilters({ orientation: "portrait" }), true);
 assert.equal(Filters.hasActiveSmartFilters({ format: "invalid", minWidth: -5 }), false);
 
+// The photo verdict is kept with the item and follows every value it reads.
+const cachedPhoto = { url: "https://site.test/photo.jpg", width: 1200, height: 800 };
+assert.equal(Filters.isLikelyPhoto(cachedPhoto), true);
+cachedPhoto.width = 60;
+assert.equal(Filters.isLikelyPhoto(cachedPhoto), false, "A changed size gives a new verdict");
+cachedPhoto.width = 1200;
+assert.equal(Filters.isLikelyPhoto(cachedPhoto), true);
+cachedPhoto.alt = "site logo";
+assert.equal(Filters.isLikelyPhoto(cachedPhoto), false, "Changed text gives a new verdict");
+delete cachedPhoto.alt;
+cachedPhoto.mediaType = "video";
+assert.equal(Filters.isLikelyPhoto(cachedPhoto), false);
+let urlReads = 0;
+const counted = { width: 1200, height: 800, get url() { urlReads += 1; return "https://site.test/%E0%A4%A.jpg"; } };
+Filters.isLikelyPhoto(counted);
+const firstReads = urlReads;
+assert.equal(Filters.isLikelyPhoto(counted), true);
+assert.ok(urlReads - firstReads <= 2, "A repeated verdict does not search the text again");
+
 console.log("All smart-filter checks passed.");

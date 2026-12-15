@@ -26,6 +26,12 @@
   // Core.sanitizePathSegment, which backs Core.sanitizeFilename, caps a single
   // Downloads path segment at 100 UTF-16 code units.
   const MAX_FILENAME_LENGTH = 100;
+  // Most file systems allow 255 bytes in a name; 100 CJK characters take 300.
+  const MAX_FILENAME_BYTES = 255;
+  // Tokens whose text comes from the page or the file and can be long. A name
+  // that is too long loses text from these first, so that the rest of the
+  // template, such as {index}, survives.
+  const VARIABLE_TOKENS = Object.freeze(["page-title", "name", "filename"]);
   const TOKENS = Object.freeze([
     "filename",
     "name",
@@ -99,10 +105,18 @@
     return normalized.trim();
   }
 
+  /**
+   * The result of validate(): `value` is the normalized template; a valid one
+   * lists its `tokens`, an invalid one explains itself in `error`.
+   * @typedef {Readonly<{ ok: boolean, value: string, tokens: readonly string[], error?: string, changed?: boolean }>} TemplateValidation
+   */
+
+  /** @returns {TemplateValidation} */
   function validationError(error, value) {
     return Object.freeze({ ok: false, value: value || "", tokens: Object.freeze([]), error });
   }
 
+  /** @returns {TemplateValidation} */
   function validate(value) {
     if (typeof value !== "string") {
       return validationError("Filename templates must be text.", "");
@@ -208,6 +222,46 @@
     return truncated;
   }
 
+  function utf8Length(value) {
+    let bytes = 0;
+    for (const character of value) {
+      const point = character.codePointAt(0);
+      bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+    }
+    return bytes;
+  }
+
+  // Shortens `stem` so that it and `tail` fit in one name, by length and by
+  // UTF-8 bytes, without splitting a character.
+  function fitStem(stem, tail) {
+    let fitted = truncateWithoutSplittingSurrogate(stem, Math.max(1, MAX_FILENAME_LENGTH - tail.length));
+    const budget = MAX_FILENAME_BYTES - utf8Length(tail);
+    // A UTF-16 code unit takes at most 3 bytes.
+    if (fitted.length * 3 > budget && utf8Length(fitted) > budget) {
+      let bytes = 0;
+      let end = 0;
+      for (const character of fitted) {
+        bytes += utf8Length(character);
+        if (bytes > budget) {
+          break;
+        }
+        end += character.length;
+      }
+      fitted = fitted.slice(0, end);
+    }
+    return fitted;
+  }
+
+  function capBytes(name, fallback) {
+    if (name.length * 3 <= MAX_FILENAME_BYTES || utf8Length(name) <= MAX_FILENAME_BYTES) {
+      return name;
+    }
+    const existing = extensionFromFilename(name);
+    const tail = existing ? name.slice(-(existing.length + 1)) : "";
+    const stem = fitStem(name.slice(0, name.length - tail.length), tail).replace(/[. ]+$/g, "");
+    return `${stem || fallback}${tail}`;
+  }
+
   function positiveInteger(value, fallback) {
     let number;
     try {
@@ -266,21 +320,20 @@
   function ensureExtension(value, extension, fallback) {
     let safe = Core.sanitizeFilename(value, fallback);
     if (!extension) {
-      return safe;
+      return capBytes(safe, fallback);
     }
 
     const existing = extensionFromFilename(safe);
     if (existing && equivalentExtension(existing, extension)) {
-      return safe;
+      return capBytes(safe, fallback);
     }
     if (existing) {
       safe = safe.slice(0, -(existing.length + 1));
     }
     const extensionText = `.${extension}`;
-    const maximumStemLength = Math.max(1, MAX_FILENAME_LENGTH - extensionText.length);
-    const stem = truncateWithoutSplittingSurrogate(safe || fallback, maximumStemLength)
+    const stem = fitStem(safe || fallback, extensionText)
       .replace(/[. ]+$/g, "") || fallback;
-    return Core.sanitizeFilename(`${stem}.${extension}`, `${fallback}.${extension}`);
+    return capBytes(Core.sanitizeFilename(`${stem}.${extension}`, `${fallback}.${extension}`), fallback);
   }
 
   function formatDate(value) {
@@ -353,9 +406,7 @@
     const fallback = `${mediaType}-${sequence}`;
     const url = safeText(safeProperty(metadata, "url"), 16384);
     const providedFilename = safeText(safeProperty(metadata, "filename"), 500).trim();
-    const inferredFilename = typeof Core.filenameForMedia === "function"
-      ? Core.filenameForMedia(url, index - 1, mediaType)
-      : Core.filenameForImage(url, index - 1);
+    const inferredFilename = Core.filenameForMedia(url, index - 1, mediaType);
     const baseFilename = Core.sanitizeFilename(providedFilename || inferredFilename, fallback);
     const extension = normalizeMediaExtension(safeProperty(metadata, "ext"), mediaType) ||
       extensionFromMime(safeProperty(metadata, "mimeType"), mediaType) ||
@@ -485,7 +536,11 @@
 
     let candidate = value;
     let suffix = 1;
-    const resumeKey = `${value}\u0000${extension || ""}\u0000${fallback || ""}`;
+    // The fallback names the item (`image-0042`), so it is left out of the
+    // key: identical names then resume where the last one stopped instead of
+    // trying every taken suffix again. The loop below still checks each
+    // candidate, so a skipped suffix can never produce a duplicate.
+    const resumeKey = `${value}\u0000${extension || ""}`;
     const usedSize = Number(usedNames.size);
     let resume = lastUniquifySuffixes.get(usedNames);
     if (!resume || !Number.isFinite(usedSize) || resume.size > usedSize) {
@@ -501,9 +556,8 @@
       const stem = existingExtension
         ? value.slice(0, -(existingExtension.length + 1))
         : value;
-      const maximumStemLength = Math.max(1, MAX_FILENAME_LENGTH - suffixText.length - extensionText.length);
       candidate = Core.sanitizeFilename(
-        `${truncateWithoutSplittingSurrogate(stem, maximumStemLength)}${suffixText}${extensionText}`,
+        `${fitStem(stem, `${suffixText}${extensionText}`)}${suffixText}${extensionText}`,
         `${fallback}${suffixText}${extensionText}`
       );
       candidate = ensureExtension(candidate, extension, `${fallback}${suffixText}`);
@@ -520,6 +574,51 @@
     return candidate;
   }
 
+  // Whether text, once cleaned and given its extension, fits in one name
+  // without being cut.
+  function fitsOneName(text, extension) {
+    let name = (typeof text.normalize === "function" ? text.normalize("NFKC") : text).replace(/\s+/g, " ").trim();
+    const existing = extensionFromFilename(name);
+    if (extension && !(existing && equivalentExtension(existing, extension))) {
+      name = `${name}.${extension}`;
+    }
+    return name.length <= MAX_FILENAME_LENGTH && (name.length * 3 <= MAX_FILENAME_BYTES || utf8Length(name) <= MAX_FILENAME_BYTES);
+  }
+
+  // The longest cut of the variable tokens (all to the same length) that fits.
+  function shortenVariableTokens(tokens, values, fits) {
+    const variable = VARIABLE_TOKENS.filter((token) => tokens.includes(token));
+    // {filename} keeps its extension.
+    const own = extensionFromFilename(values.filename);
+    const filenameTail = own ? values.filename.slice(-(own.length + 1)) : "";
+    const filenameStem = values.filename.slice(0, values.filename.length - filenameTail.length);
+    const cut = (text, length) => {
+      if (text.length <= length) {
+        return text;
+      }
+      const truncated = truncateWithoutSplittingSurrogate(text, length);
+      return truncated.replace(/[\s.]+$/g, "") || truncated;
+    };
+    const shortened = (length) => {
+      const candidate = { ...values };
+      for (const token of variable) {
+        candidate[token] = token === "filename" ? `${cut(filenameStem, length)}${filenameTail}` : cut(values[token], length);
+      }
+      return candidate;
+    };
+    let low = 1;
+    let high = Math.max(1, ...variable.map((token) => (token === "filename" ? filenameStem : values[token]).length));
+    while (low < high) {
+      const middle = Math.ceil((low + high) / 2);
+      if (fits(shortened(middle))) {
+        low = middle;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return shortened(low);
+  }
+
   function render(template, metadata, options) {
     const result = validate(template);
     if (!result.ok) {
@@ -527,7 +626,11 @@
     }
 
     const values = metadataValues(metadata);
-    const output = result.value.replace(/\{([^{}]+)\}/g, (_match, token) => values[token]);
+    const fill = (tokens) => result.value.replace(/\{([^{}]+)\}/g, (_match, token) => tokens[token]);
+    let output = fill(values);
+    if (!fitsOneName(output, values.extension)) {
+      output = fill(shortenVariableTokens(result.tokens, values, (candidate) => fitsOneName(fill(candidate), values.extension)));
+    }
     const safe = ensureExtension(output, values.extension, values.fallback);
     const usedNames = safeProperty(options, "usedNames");
     return uniquify(safe, values.extension, values.fallback, usedNames);

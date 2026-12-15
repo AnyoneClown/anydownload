@@ -150,6 +150,9 @@ function manager(options) {
           const reply = state.replies[message.action];
           return typeof reply === "function" ? reply(message) : reply;
         }
+        if (message.type === "PERMISSION_FOLLOW_UP" && message.action === "claim") {
+          return state.replies.claim || { ok: true, started: false };
+        }
         return { ok: true };
       }
     },
@@ -359,9 +362,19 @@ const candidates = [{ url: MASTER, kind: "hls" }, { url: VARIANT, kind: "hls" }]
   assert.deepEqual(shown.buttons, ["Allow and download"]);
   gated.state.granted = false;
   gated.state.order.length = 0;
+  const before = gated.state.messages.length;
   shown.button("Allow and download").click();
-  assert.deepEqual(gated.state.order, ["permission"]);
+  // Firefox closes the toolbar popup while it asks: the download is handed to
+  // the background first, and taken back when the answer comes.
+  assert.deepEqual(gated.state.order, ["hold", "permission"]);
   await tick();
+  const [hold, claim] = gated.state.messages.slice(before).filter((message) => message.type === "PERMISSION_FOLLOW_UP");
+  assert.deepEqual({ ...hold, id: "" }, {
+    type: "PERMISSION_FOLLOW_UP", action: "hold", id: "", origins: ["https://parts.example/*"],
+    task: { kind: "stream", url: MASTER, streamKind: "hls", pageUrl: PAGE, option: 0, pageTitle: "Watch a film", title: "Watch a film", folder: "Films" }
+  });
+  assert.match(hold.id, /^[a-z0-9-]{8,80}$/i);
+  assert.deepEqual(claim, { type: "PERMISSION_FOLLOW_UP", action: "claim", id: hold.id });
   assert.deepEqual(gated.state.permissionRequests.at(-1), ["https://parts.example/*"]);
   assert.equal(gated.service("start").length, 1, "Without access no download is asked for");
   assert.equal(gated.view().status.textContent, "Without access to parts.example this video cannot be downloaded.");
@@ -373,6 +386,16 @@ const candidates = [{ url: MASTER, kind: "hls" }, { url: VARIANT, kind: "hls" }]
   assert.equal(gated.service("start").length, 2);
   assert.equal(gated.view().status.textContent, "3 streaming downloads are already running. Wait for one to finish.");
   assert.deepEqual(gated.view().buttons, ["Download"]);
+  // The background already started it: the card does not ask again.
+  gated.state.replies.claim = { ok: true, started: true };
+  gated.state.replies.start = { ok: false, access: ["https://parts.example/*"] };
+  gated.view().button("Download").click();
+  await tick();
+  gated.view().button("Allow and download").click();
+  await tick();
+  assert.equal(gated.service("start").length, 3, "Only the first click asked for the download itself");
+  assert.equal(gated.view().status.hidden, true);
+  delete gated.state.replies.claim;
   gated.state.replies.start = { ok: false, error: "Cancelled.", cancelled: true };
   gated.view().button("Download").click();
   await tick();
@@ -440,6 +463,7 @@ const candidates = [{ url: MASTER, kind: "hls" }, { url: VARIANT, kind: "hls" }]
   assert.equal(crowded.section.hidden, true);
 
   console.log("All stream card checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

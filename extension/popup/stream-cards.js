@@ -16,6 +16,7 @@
   const { t, tn, localize } = root.AnyDownloadI18n || (inNode ? require("../shared/i18n.js") : null);
 
   const SERVICE_MESSAGE = "STREAM_SERVICE";
+  const FOLLOW_UP_MESSAGE = "PERMISSION_FOLLOW_UP";
   const MAX_SHOWN = 3;
   // How long a failure stays on its card after it happened.
   const RECENT_FAILURE_MS = 10 * 60 * 1000;
@@ -216,6 +217,34 @@
       }
     }
 
+    // Firefox closes the toolbar popup while it asks for access, and the
+    // download would go with it. So the download is first handed to the
+    // background, which starts it once the access is granted; when this page
+    // is still open for the answer it takes the download back. Resolves to
+    // { granted, here }: here is false when the background already started it.
+    function holdUntilGranted(origins, task) {
+      const answer = (permission) => permission.then((granted) => ({ granted, here: true }));
+      if (!origins.length) {
+        return answer;
+      }
+      const cryptoObject = root.crypto;
+      const id = cryptoObject && typeof cryptoObject.randomUUID === "function"
+        ? cryptoObject.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+      const tell = (message) => {
+        try {
+          return send({ type: FOLLOW_UP_MESSAGE, id, ...message });
+        } catch (error) {
+          return Promise.reject(error);
+        }
+      };
+      tell({ action: "hold", origins, task }).catch(() => undefined);
+      const claim = () => tell({ action: "claim" }).then((reply) => !(reply && reply.ok && reply.started), () => true);
+      return (permission) => permission.then(
+        (granted) => claim().then((here) => ({ granted, here })),
+        (error) => claim().then(() => Promise.reject(error)));
+    }
+
     function allow(card) {
       const origins = card.access.slice();
       askFor(origins).then((granted) => {
@@ -246,8 +275,13 @@
         return;
       }
       const origins = card.access.slice();
-      const permission = askFor(origins);
       const current = context();
+      const option = Number(card.select.value) || 0;
+      const settle = holdUntilGranted(origins, {
+        kind: "stream", url: card.url, streamKind: card.kind, pageUrl: current.pageUrl, option,
+        pageTitle: current.pageTitle, title: card.title, folder: current.folder
+      });
+      const permission = settle(askFor(origins));
       const job = jobs.get(card.key);
       if (job) {
         card.dismissed.add(job.id);
@@ -255,14 +289,19 @@
       card.starting = true;
       card.error = "";
       render();
-      permission.then(async (granted) => {
+      permission.then(async ({ granted, here }) => {
         if (!granted) {
           card.error = t("Without access to {hosts} this video cannot be downloaded.", { hosts: hostsLabel(origins) });
           return;
         }
         card.access = [];
+        if (!here) {
+          // The background started it when the access was granted.
+          await refreshJobs();
+          return;
+        }
         const reply = await request("start", card, {
-          option: Number(card.select.value) || 0,
+          option,
           pageTitle: current.pageTitle,
           title: card.title,
           folder: current.folder

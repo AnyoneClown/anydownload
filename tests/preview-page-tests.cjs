@@ -225,6 +225,7 @@ async function openPreview({ session = {}, cache = new Map(), clock = now, searc
     assert.equal(ukrainianExpired.elements.get("image-meta").textContent, "Попередній перегляд недоступний");
   }
   console.log("Preview page checks passed.");
+  require("./support/finished.cjs")();
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;

@@ -235,6 +235,7 @@ async function main() {
   assert.equal(restored.status, "complete");
   assert.ok(!JSON.stringify(restored).includes("assetData"));
   console.log("Upload job, retry, cancellation, separation, and redaction tests passed.");
+  require("./support/finished.cjs")();
 }
 
 main().catch((error) => { console.error(error); process.exitCode = 1; });

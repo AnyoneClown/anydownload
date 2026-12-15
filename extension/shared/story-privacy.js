@@ -61,7 +61,19 @@
 
   async function registered(scripting) {
     const scripts = await scripting.getRegisteredContentScripts({ ids: [SCRIPT_ID] });
-    return Array.isArray(scripts) && scripts.some((script) => script && script.id === SCRIPT_ID);
+    return Array.isArray(scripts) && scripts.find((script) => script && script.id === SCRIPT_ID) || null;
+  }
+
+  // Whether a registration Firefox kept is this version's. Firefox may name
+  // the file with the add-on's base address and leave out fields it does
+  // not report.
+  function currentRegistration(script) {
+    const wanted = scriptDefinition();
+    const js = Array.isArray(script.js) ? script.js.map(String) : [];
+    return js.length === 1 && (js[0] === SCRIPT_FILE || js[0].endsWith(`/${SCRIPT_FILE}`)) &&
+      Array.isArray(script.matches) && script.matches.length === 1 && script.matches[0] === ORIGIN &&
+      ["runAt", "world", "allFrames", "persistAcrossSessions"].every((key) =>
+        script[key] === undefined || script[key] === wanted[key]);
   }
 
   // Makes the registration match the setting and the granted access.
@@ -75,8 +87,10 @@
     const present = await registered(scripting);
     if (wanted && !present) {
       await scripting.registerContentScripts([scriptDefinition()]);
-    } else if (wanted && typeof scripting.updateContentScripts === "function") {
-      // A registration kept from an earlier version takes this version's file.
+    } else if (wanted && !currentRegistration(present) && typeof scripting.updateContentScripts === "function") {
+      // A registration kept from an earlier version takes this version's
+      // file. A current one is left alone: Firefox writes every update of
+      // a lasting registration to disk, and this runs on every wake.
       await scripting.updateContentScripts([scriptDefinition()]);
     } else if (!wanted && present) {
       await scripting.unregisterContentScripts({ ids: [SCRIPT_ID] });
@@ -85,6 +99,7 @@
   }
 
   function attachToBackground(browserObject) {
+    /** @type {Promise<unknown>} */
     let queue = Promise.resolve();
     // One change at a time: two overlapping registrations of the same id fail.
     function sync() {

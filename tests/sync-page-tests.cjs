@@ -71,7 +71,8 @@ async function openPage(options = {}) {
   return {
     nodes, messages, requests,
     permissionReads: () => permissionReads,
-    async updateStatus(values) { current = { ...current, ...values }; poll(); await flush(); },
+    async updateStatus(values) { current = { ...current, ...values }; changeListener({ "cloudSyncStatus:v1": { newValue: {} } }, "local"); await flush(); },
+    async tick() { poll(); await flush(); },
     async resolveStatus() { statusResolver(); await flush(); },
     setTransportError(value) { transportError = value; },
     resolvePermission: granted => permissionResolver(granted),
@@ -221,6 +222,9 @@ async function run() {
   await returning.updateStatus({ permissionGranted: true, lastSync: Date.now(), error: "" });
   assert.match(returning.nodes["last-sync"].textContent, /just now/);
   assert.equal(returning.nodes["sync-status"].hidden, true, "A healthy connection should not repeat explanatory status paragraphs");
+  const sent = returning.messages.length;
+  await returning.tick();
+  assert.equal(returning.messages.length, sent, "The page's timer only re-renders; storage changes report the status");
   const pending = await openPage({ status: { pendingLogin: true } });
   assert.equal(pending.nodes["setup-section"].hidden, true);
   assert.equal(pending.nodes["signin-button"].hidden, true);
@@ -264,6 +268,7 @@ async function run() {
   assert.match(html, /Cloud-account deletion is currently managed by the service administrator/);
   await ukrainianChecks();
   console.log("Cloud sync UI tests passed: private isolation, explicit consent, permissions, account binding, and safe status updates.");
+  require("./support/finished.cjs")();
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });

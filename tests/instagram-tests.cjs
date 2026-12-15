@@ -2777,6 +2777,7 @@ async function run() {
   }
 
   console.log("All Instagram route-scoped media adapter checks passed.");
+  require("./support/finished.cjs")();
 }
 
 run().catch((error) => {

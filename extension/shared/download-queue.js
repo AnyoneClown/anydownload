@@ -231,6 +231,21 @@
     return Number.isInteger(value) && value >= 0 ? value : null;
   }
 
+  // Firefox numbers downloads from 1 again in every browser session, so a
+  // download id is only meaningful together with the session it came from.
+  // The background names each browser session with a random token.
+  function normalizeDownloadSession(value) {
+    return typeof value === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(value) ? value : "";
+  }
+
+  // A task whose download id can still receive Firefox events: it is running,
+  // or it finished but its final Firefox metadata has not been read yet. A
+  // finished, reconciled task keeps its id only for history.
+  function isLiveDownloadTask(task) {
+    return Boolean(task) && task.downloadId !== null && task.downloadId !== undefined &&
+      (!TERMINAL_STATUSES.has(task.status) || task.needsReconciliation === true);
+  }
+
   function normalizeSiteKey(value) {
     const candidate = boundedString(value, MAX_SITE_KEY_LENGTH, "");
     try {
@@ -318,6 +333,9 @@
       ledgerRecorded: Boolean(read(value, "ledgerRecorded", false)) && status === "complete",
       status,
       downloadId,
+      downloadSession: downloadId === null
+        ? ""
+        : normalizeDownloadSession(read(value, "downloadSession", "")),
       attempt,
       recordedAttempt,
       autoRetries: finiteInteger(read(value, "autoRetries", 0), 0, AUTO_RETRY_LIMIT),
@@ -705,6 +723,7 @@
       ledgerRecorded: false,
       status: "queued",
       downloadId: null,
+      downloadSession: "",
       attempt: 1,
       recordedAttempt: 0,
       autoRetries: 0,
@@ -896,6 +915,7 @@
           continue;
         }
         task.downloadId = null;
+        task.downloadSession = "";
         task.needsReconciliation = false;
         if (!TERMINAL_STATUSES.has(task.status)) {
           task.status = "interrupted";
@@ -911,10 +931,25 @@
       }
     }
     found.task.downloadId = safeDownloadId;
+    found.task.downloadSession = normalizeDownloadSession(read(options, "session", ""));
     found.task.status = "in_progress";
     found.task.needsReconciliation = false;
     found.task.updatedAt = now;
     refreshJob(state, found.job, now);
+    return state;
+  }
+
+  // A task whose download id was verified again (see bindDownload) now
+  // belongs to the current browser session.
+  function adoptDownloadSession(inputState, taskId, session, options) {
+    const now = resolveNow(read(options, "now", undefined));
+    const safeTaskId = safeId(taskId);
+    const safeSession = normalizeDownloadSession(session);
+    const state = cloneState(inputState, now, (task) => task.id === safeTaskId);
+    const found = locateTask(state, safeTaskId);
+    if (found && safeSession && found.task.downloadId !== null) {
+      found.task.downloadSession = safeSession;
+    }
     return state;
   }
 
@@ -1129,14 +1164,31 @@
     return true;
   }
 
+  // The task that owns a download event or snapshot: the one named by
+  // `taskId` when the caller already identified it, otherwise the first task
+  // that is still live for this id. Finished, reconciled tasks of earlier
+  // browser sessions keep old ids and must never receive a new download's data.
+  function downloadTaskMatcher(downloadId, taskId) {
+    const safeTaskId = taskId ? safeId(taskId) : "";
+    return (task) => downloadId !== null && task.downloadId === downloadId && (
+      safeTaskId ? task.id === safeTaskId : isLiveDownloadTask(task)
+    );
+  }
+
   function applyDownloadSnapshot(inputState, snapshot, options) {
     const now = resolveNow(read(options, "now", undefined));
     const reconciled = read(options, "reconciled", true) !== false;
     const autoRetry = read(options, "autoRetry", false) === true;
     const downloadId = normalizeDownloadId(read(snapshot, "id", null));
-    const state = cloneState(inputState, now, (task) => (
-      downloadId !== null && task.downloadId === downloadId
-    ));
+    const matches = downloadTaskMatcher(downloadId, read(options, "taskId", ""));
+    let selected = false;
+    const state = cloneState(inputState, now, (task) => {
+      if (!selected && matches(task)) {
+        selected = true;
+        return true;
+      }
+      return false;
+    });
     if (!isRecord(snapshot)) {
       return state;
     }
@@ -1144,7 +1196,7 @@
       return state;
     }
     for (const job of state.jobs) {
-      const task = job.tasks.find((candidate) => candidate.downloadId === downloadId);
+      const task = job.tasks.find(matches);
       if (task) {
         if (applySnapshotToTask(state, { job, task }, snapshot, now, reconciled, autoRetry)) {
           refreshJob(state, job, now);
@@ -1164,13 +1216,23 @@
       normalizeDownloadId(read(snapshot, "id", null))
     )));
     const markMissing = read(options, "markMissing", false) === true;
+    // Snapshots the caller verified against one task name it as `taskId`;
+    // those tasks join the current browser session when `session` is given.
+    const session = normalizeDownloadSession(read(options, "session", ""));
+    const snapshotTaskIds = new Set(boundedSnapshots
+      .map((snapshot) => safeId(read(snapshot, "taskId", "")))
+      .filter(Boolean));
     const state = cloneState(inputState, now, (task) => (
-      task.downloadId !== null && (markMissing || snapshotIds.has(task.downloadId))
+      task.downloadId !== null && (
+        snapshotTaskIds.has(task.id) ||
+        (isLiveDownloadTask(task) && (markMissing || snapshotIds.has(task.downloadId)))
+      )
     ));
     if (!Array.isArray(snapshots)) {
       return state;
     }
     const tasksByDownloadId = new Map();
+    const tasksById = new Map();
     const nonterminalByJob = new Map();
     for (const job of state.jobs) {
       let nonterminal = 0;
@@ -1178,7 +1240,10 @@
         if (!TERMINAL_STATUSES.has(task.status)) {
           nonterminal += 1;
         }
-        if (task.downloadId !== null) {
+        if (snapshotTaskIds.has(task.id) && task.downloadId !== null) {
+          tasksById.set(task.id, { job, task });
+        }
+        if (isLiveDownloadTask(task) && !tasksByDownloadId.has(task.downloadId)) {
           tasksByDownloadId.set(task.downloadId, { job, task });
         }
       }
@@ -1203,9 +1268,21 @@
         continue;
       }
       const downloadId = normalizeDownloadId(read(snapshot, "id", null));
-      const found = downloadId === null ? null : tasksByDownloadId.get(downloadId);
-      if (found) {
+      const snapshotTaskId = safeId(read(snapshot, "taskId", ""));
+      const named = snapshotTaskId ? tasksById.get(snapshotTaskId) : null;
+      const found = downloadId === null
+        ? null
+        : snapshotTaskId
+          ? named && named.task.downloadId === downloadId ? named : null
+          : tasksByDownloadId.get(downloadId);
+      // A task this batch already finished and reconciled takes no more data,
+      // exactly as when the snapshots are applied one by one.
+      if (found && (snapshotTaskId || isLiveDownloadTask(found.task))) {
         matchedDownloadIds.add(downloadId);
+        if (session && found.task.downloadSession !== session) {
+          found.task.downloadSession = session;
+          found.task.updatedAt = now;
+        }
         const previouslyTerminal = TERMINAL_STATUSES.has(found.task.status);
         if (applySnapshotToTask(state, found, snapshot, now, reconciled, autoRetry)) {
           rememberChangedJob(found, previouslyTerminal);
@@ -1277,7 +1354,8 @@
     return applyDownloadSnapshot(inputState, snapshot, {
       now: read(options, "now", undefined),
       reconciled: false,
-      autoRetry: read(options, "autoRetry", false) === true
+      autoRetry: read(options, "autoRetry", false) === true,
+      taskId: read(options, "taskId", "")
     });
   }
 
@@ -1416,6 +1494,7 @@
     }
     task.status = "queued";
     task.downloadId = null;
+    task.downloadSession = "";
     task.attempt += 1;
     // A manual retry starts a fresh budget of automatic retries.
     task.autoRetries = 0;
@@ -1686,6 +1765,9 @@
     TASK_STATUSES: Object.freeze(Array.from(TASK_STATUSES)),
     emptyState,
     hydrate,
+    isLiveDownloadTask,
+    normalizeDownloadSession,
+    adoptDownloadSession,
     enqueueBatch,
     claimNextTasks,
     bindDownload,

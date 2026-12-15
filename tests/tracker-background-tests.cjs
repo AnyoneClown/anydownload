@@ -1,18 +1,14 @@
 "use strict";
 
 const assert = require("assert").strict;
-const fs = require("fs");
-const path = require("path");
-const vm = require("vm");
-const Core = require("../extension/shared/core.js");
-const Filters = require("../extension/shared/filters.js");
-const Templates = require("../extension/shared/templates.js");
+const { loadBackground } = require("./support/load-background.cjs");
 const Tracker = require("../extension/shared/tracker.js");
 const DownloadLedger = require("../extension/shared/download-ledger.js");
-const DownloadQueue = require("../extension/shared/download-queue.js");
 const I18n = require("../extension/shared/i18n.js");
 
-function storageArea() {
+// Writes through set() are reported to storage.onChanged listeners, as in Firefox.
+const storageListeners = [];
+function storageArea(areaName) {
   const data = {};
   return {
     data,
@@ -24,7 +20,9 @@ function storageArea() {
       return Object.fromEntries(names.filter((name) => name in data).map((name) => [name, data[name]]));
     },
     async set(values) {
+      const changes = Object.fromEntries(Object.entries(values).map(([key, value]) => [key, { oldValue: data[key], newValue: value }]));
       Object.assign(data, values);
+      for (const listener of storageListeners) listener(changes, areaName);
     },
     async remove(keys) {
       for (const key of Array.isArray(keys) ? keys : [keys]) {
@@ -123,12 +121,12 @@ function errorResponse(url, status, retryAfter) {
 }
 
 (async () => {
-  const source = fs.readFileSync(
-    path.resolve(__dirname, "../extension/background.js"),
-    "utf8"
-  );
-  const local = storageArea();
-  const session = storageArea();
+  const local = storageArea("local");
+  const session = storageArea("session");
+  // Every task of the queue: running work and finished jobs are kept apart.
+  const queueTasks = () => ["downloadQueueState:v1", "downloadQueueHistory:v1"]
+    .flatMap((key) => local.data[key] ? local.data[key].jobs : [])
+    .flatMap((job) => job.tasks);
   const alarms = new Map();
   const fetchRequests = [];
   const fetchOverrides = new Map();
@@ -214,11 +212,12 @@ function errorResponse(url, status, retryAfter) {
       onStartup: { addListener() {} },
       onMessage: {
         addListener(listener) {
-          runtimeMessage = listener;
+          runtimeMessage = (message, sender = { url: "moz-extension://tracker-test/tracking/tracking.html" }) =>
+            listener(message, sender);
         }
       }
     },
-    storage: { local, session },
+    storage: { local, session, onChanged: { addListener(listener) { storageListeners.push(listener); } } },
     tabs: {
       async create(details) {
         openedTabs.push(details);
@@ -229,41 +228,31 @@ function errorResponse(url, status, retryAfter) {
   };
 
   const trackedUrl = "https://example.test/gallery";
-  const sandbox = {
-    AbortController: AbortControllerFixture,
-    AnyDownloadI18n: I18n,
-    AnyDownloadTracker: Tracker,
-    AnyDownloadLedger: DownloadLedger,
-    Blob: class BlobFixture {},
-    DOMParser: DOMParserFixture,
-    Date,
-    ImageDownloaderArchive: {},
-    ImageDownloaderCore: Core,
-    ImageDownloaderDownloadQueue: DownloadQueue,
-    ImageDownloaderFilters: Filters,
-    ImageDownloaderTemplates: Templates,
-    TextDecoder,
-    Uint8Array,
-    URL,
-    browser,
-    clearTimeout,
-    console,
-    crypto: {
-      randomUUID() {
-        return `00000000-0000-4000-8000-${String(nextUuid++).padStart(12, "0")}`;
+  // One start of the background page. Cloud sync has its own message
+  // listener; these checks use the tracker's.
+  const startBackground = (backgroundBrowser, overrides = {}) => loadBackground({
+    browser: backgroundBrowser,
+    globals: {
+      AbortController: AbortControllerFixture,
+      Blob: class BlobFixture {},
+      DOMParser: DOMParserFixture,
+      crypto: {
+        randomUUID() {
+          return `00000000-0000-4000-8000-${String(nextUuid++).padStart(12, "0")}`;
+        }
+      },
+      async fetch(url, options) {
+        fetchRequests.push({ url, options });
+        if (fetchOverrides.has(url)) {
+          const override = fetchOverrides.get(url);
+          return typeof override === "function" ? override(url, options) : override;
+        }
+        return htmlResponse(url, pageHtml);
       }
     },
-    async fetch(url, options) {
-      fetchRequests.push({ url, options });
-      if (fetchOverrides.has(url)) {
-        const override = fetchOverrides.get(url);
-        return typeof override === "function" ? override(url, options) : override;
-      }
-      return htmlResponse(url, pageHtml);
-    },
-    setTimeout
-  };
-  vm.runInNewContext(source, sandbox, { filename: "background-tracker.js" });
+    overrides: { AnyDownloadCloudRuntime: null, ...overrides }
+  });
+  startBackground(browser);
   await new Promise((resolve) => setImmediate(resolve));
 
   assert.equal(typeof runtimeMessage, "function");
@@ -504,8 +493,7 @@ function errorResponse(url, status, retryAfter) {
   assert.equal(approved.ok, true);
   assert.equal(approved.queued, 1);
   assert.equal(approved.reviews.length, 0);
-  const approvedTask = local.data["downloadQueueState:v1"].jobs
-    .flatMap((job) => job.tasks)
+  const approvedTask = queueTasks()
     .find((task) => task.url === "https://example.test/media/review-me.jpg?token=two");
   assert.ok(
     approvedTask,
@@ -578,7 +566,7 @@ function errorResponse(url, status, retryAfter) {
   });
   const completedUrl = "https://example.test/media/already-downloaded.jpg";
   const completedFingerprint = Tracker.mediaFingerprint({ url: completedUrl });
-  local.data[DownloadLedger.STORAGE_KEY] = DownloadLedger.recordCompletions(
+  await local.set({ [DownloadLedger.STORAGE_KEY]: DownloadLedger.recordCompletions(
     DownloadLedger.emptyState(),
     [{
       siteKey: trackedUrl,
@@ -586,21 +574,18 @@ function errorResponse(url, status, retryAfter) {
       filename: "already-downloaded.jpg",
       completedAt: Date.now()
     }]
-  );
-  const queueTasksBeforeCompletedMatch = local.data["downloadQueueState:v1"].jobs
-    .reduce((total, job) => total + job.tasks.length, 0);
+  ) });
+  const queueTasksBeforeCompletedMatch = queueTasks().length;
   pageHtml += "<img src='/media/already-downloaded.jpg' alt='already downloaded'>";
   const skippedCompleted = await runtimeMessage({ type: "RUN_TRACKER", id: autoTracker.tracker.id });
-  const queueTasksAfterCompletedMatch = local.data["downloadQueueState:v1"].jobs
-    .reduce((total, job) => total + job.tasks.length, 0);
+  const queueTasksAfterCompletedMatch = queueTasks().length;
   assert.equal(skippedCompleted.tracker.lastQueued, 0);
   assert.equal(skippedCompleted.tracker.lastDiscovered, 0);
   assert.equal(queueTasksAfterCompletedMatch, queueTasksBeforeCompletedMatch, "Trackers must not enqueue media already completed manually");
 
   // A background started in Ukrainian translates the notifications it shows
   // by itself. What it stores for the tracking page stays English.
-  vm.runInNewContext(source, {
-    ...sandbox,
+  startBackground(browser, {
     AnyDownloadI18n: I18n.create({
       language: "uk",
       locales: {
@@ -624,7 +609,7 @@ function errorResponse(url, status, retryAfter) {
         }
       }
     })
-  }, { filename: "background-tracker-ukrainian.js" });
+  });
   await new Promise((resolve) => setImmediate(resolve));
   fetchOverrides.set(trackedUrl, errorResponse(trackedUrl, 429, "120"));
   const ukrainianFailure = await runtimeMessage({ type: "RUN_TRACKER", id: autoTracker.tracker.id });
@@ -652,7 +637,34 @@ function errorResponse(url, status, retryAfter) {
     message: "До «Завантажень» додано 2 нові збіги зі сторінки «Review gallery»."
   });
 
+  // A later wake of the background page: the alarms Firefox kept are the
+  // schedule, so the saved trackers are not read. With no tracker alarm left, as after a restart, it is rebuilt.
+  const wake = async () => {
+    const reads = [];
+    const counting = (area) => ({ ...area, async get(keys) {
+      reads.push(...(Array.isArray(keys) ? keys : [keys]));
+      return area.get(keys);
+    } });
+    const wakeStorage = { ...browser.storage, local: counting(local), session: counting(session) };
+    startBackground({ ...browser, storage: wakeStorage });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return reads;
+  };
+  const scheduled = Array.from(alarms.keys()).filter((name) => name.startsWith(Tracker.ALARM_PREFIX)).sort();
+  assert.ok(scheduled.length > 0);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const quietWake = await wake();
+  assert.equal(quietWake.includes(Tracker.STORAGE_KEY), false, "A wake with the schedule in place does not read every tracker");
+  for (const name of scheduled) {
+    alarms.delete(name);
+  }
+  const restartWake = await wake();
+  assert.ok(restartWake.includes(Tracker.STORAGE_KEY));
+  assert.deepEqual(Array.from(alarms.keys()).filter((name) => name.startsWith(Tracker.ALARM_PREFIX)).sort(), scheduled,
+    "With no tracker alarm left, the schedule is rebuilt");
+
   console.log("Background tracker integration tests passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

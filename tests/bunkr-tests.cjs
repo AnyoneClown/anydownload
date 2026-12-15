@@ -218,6 +218,26 @@ function bunkrFetch(log, overrides = {}) {
     assert.ok(result.warnings.includes("3 Bunkr files could not be resolved to the full-size original."));
   }
 
+  // An answer without a length is read only up to the limit, then cancelled.
+  {
+    let pulled = 0;
+    let cancelled = false;
+    const endless = () => new Response(new ReadableStream({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(new Uint8Array(8192).fill(32));
+      },
+      cancel() { cancelled = true; }
+    }), { status: 200, headers: { "content-type": "application/json" } });
+    const result = await withGlobals({
+      document: fakeDocument({ scripts: [albumScript] }),
+      fetch: bunkrFetch([], { api: () => endless() })
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB", maxDocumentBytes: 16384, maxConcurrency: 1 }));
+    assert.deepEqual(result.images, []);
+    assert.equal(cancelled, true, "An oversized answer is cancelled");
+    assert.ok(pulled < 40, `An oversized answer stops being read at its limit (${pulled} chunks read)`);
+  }
+
   // No album list at all hands the page to the ordinary scan.
   {
     const result = await withGlobals({
@@ -295,6 +315,7 @@ function bunkrFetch(log, overrides = {}) {
   }
 
   console.log("Bunkr tests passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

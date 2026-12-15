@@ -642,8 +642,11 @@
     elements["cancel-button"].addEventListener("click", () => { actionController?.abort(); client.cancel(); });
     root.addEventListener?.("pagehide", () => { epoch += 1; client.dispose(); files = []; items = []; }, { once: true });
     root.addEventListener?.("focus", () => { if (!busy) refresh().catch(() => error(t("Could not refresh your account. Reopen this page."))); });
+    // Only another account or withdrawn consent matters here, not a token rotation or a sync.
+    const { identity } = root.AnyDownloadIntegrations || require("../shared/integrations.js");
     browser.storage.onChanged.addListener((changes, area) => {
-      if (area === "local" && changes["cloudSync:v1"]) refresh().catch(() => { client.cancel(); error(t("Account access changed. Reopen this page.")); });
+      const change = area === "local" && changes["cloudSync:v1"];
+      if (change && identity(change.oldValue) !== identity(change.newValue)) refresh().catch(() => { client.cancel(); error(t("Account access changed. Reopen this page.")); });
     });
     browser.runtime.onMessage.addListener((message, sender) => {
       if (message?.type === "INTEGRATIONS_CHANGED" && sender?.id === browser.runtime.id) refresh().catch(() => { client.cancel(); error(t("The saved connection changed. Reopen this page.")); });

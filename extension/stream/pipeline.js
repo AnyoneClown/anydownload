@@ -292,12 +292,49 @@
     };
   }
 
+  // Lets the segment readers of several tracks share one limit on requests
+  // in flight. Whenever a request ends, every reader tops up its window, so
+  // the track that is not being written keeps downloading meanwhile.
+  function createRequestBudget(limit) {
+    let active = 0;
+    const waiting = [];
+    const readers = new Set();
+    return {
+      readers,
+      async run(task) {
+        if (active < limit) {
+          active += 1;
+        } else {
+          await new Promise((resolve) => waiting.push(resolve));
+        }
+        try {
+          return await task();
+        } finally {
+          const next = waiting.shift();
+          if (next) {
+            next();
+          } else {
+            active -= 1;
+          }
+          for (const reader of readers) {
+            reader.fill();
+          }
+        }
+      }
+    };
+  }
+
   // Yields a track's segments in order while keeping up to `concurrency`
-  // requests in flight.
-  function createSegmentReader(track, fetchBytes, decrypt, concurrency) {
+  // segments loading or loaded ahead. With a shared `budget` the requests of
+  // all tracks together stay within the budget's limit.
+  function createSegmentReader(track, fetchBytes, decrypt, concurrency, budget) {
     const pending = [];
     const inits = new Map();
     let nextIndex = 0;
+    if (budget) {
+      const unlimited = fetchBytes;
+      fetchBytes = (locator, maximumBytes) => budget.run(() => unlimited(locator, maximumBytes));
+    }
 
     function load(segment, index) {
       let initPromise = null;
@@ -317,19 +354,28 @@
       return combined;
     }
 
-    return {
+    function fill() {
+      while (pending.length < concurrency && nextIndex < track.segments.length) {
+        pending.push(load(track.segments[nextIndex], nextIndex));
+        nextIndex += 1;
+      }
+    }
+
+    const reader = {
       total: track.segments.length,
       get remaining() {
         return track.segments.length - nextIndex + pending.length;
       },
+      fill,
       async next() {
-        while (pending.length < concurrency && nextIndex < track.segments.length) {
-          pending.push(load(track.segments[nextIndex], nextIndex));
-          nextIndex += 1;
-        }
+        fill();
         return pending.length ? pending.shift() : null;
       }
     };
+    if (budget) {
+      budget.readers.add(reader);
+    }
+    return reader;
   }
 
   function wantedKinds(trackType) {
@@ -411,6 +457,51 @@
     return { codec, config };
   }
 
+  function configBytes(value) {
+    if (!value) {
+      return null;
+    }
+    if (value instanceof ArrayBuffer) {
+      return new Uint8Array(value);
+    }
+    return ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null;
+  }
+
+  // Whether packets described by `next` can continue a track that was
+  // started with `first`: the same codec, picture size, sample rate,
+  // channels and codec description.
+  function sameFormat(first, next) {
+    const left = first.config || {};
+    const right = next.config || {};
+    if (first.codec !== next.codec || left.codec !== right.codec ||
+      left.codedWidth !== right.codedWidth || left.codedHeight !== right.codedHeight ||
+      left.sampleRate !== right.sampleRate || left.numberOfChannels !== right.numberOfChannels) {
+      return false;
+    }
+    const leftBytes = configBytes(left.description);
+    const rightBytes = configBytes(right.description);
+    if (!leftBytes || !rightBytes) {
+      return !leftBytes && !rightBytes;
+    }
+    return leftBytes.byteLength === rightBytes.byteLength && leftBytes.every((byte, index) => byte === rightBytes[index]);
+  }
+
+  function initKeyOf(segment) {
+    const init = segment && segment.init;
+    return init ? `${init.url} ${init.range ? `${init.range.start}-${init.range.end}` : ""}` : "";
+  }
+
+  async function firstTimestampOf(current) {
+    let start = Infinity;
+    for (const entry of current.tracks) {
+      const first = await entry.track.getFirstTimestampOrNull();
+      if (first !== null) {
+        start = Math.min(start, first);
+      }
+    }
+    return start;
+  }
+
   function unreadable(index, error) {
     if (error instanceof StreamError) {
       return error;
@@ -429,18 +520,41 @@
     const { MB, sink, fetcher, signal } = options;
     const plan = Streams.validatePlan(options.plan);
     const decrypt = createDecryptor(fetcher.fetchBytes, options.subtle);
-    const perTrack = Math.max(1, Math.floor(
-      (Number.isInteger(options.concurrency) ? options.concurrency : LIMITS.FETCH_CONCURRENCY) / plan.tracks.length
-    ));
+    const concurrency = Math.max(1, Number.isInteger(options.concurrency) ? options.concurrency : LIMITS.FETCH_CONCURRENCY);
+    // Separate audio and video playlists share one request budget.
+    const budget = plan.tracks.length > 1 ? createRequestBudget(concurrency) : null;
     const states = plan.tracks.map((track) => ({
       type: track.type,
-      reader: createSegmentReader(track, fetcher.fetchBytes, decrypt, perTrack),
+      reader: createSegmentReader(track, fetcher.fetchBytes, decrypt, concurrency, budget),
       outputs: new Map(),
       current: null,
       offset: 0,
       end: 0,
-      started: false
+      started: false,
+      // Which period of the stream (the start, then each discontinuity) the
+      // track is in, and the initialization section of its last segment.
+      period: 0,
+      initKey: ""
     }));
+    // Every period is placed on the output timeline with one offset that all
+    // tracks share, so audio and video stay together across discontinuities
+    // even when one track's previous period ran a little longer.
+    const periodOffsets = [];
+    // A segment opens a new period at a discontinuity tag, or when its
+    // timestamps jump away from where the track ended.
+    const opensPeriod = (state, current, segmentStart) => state.started && Number.isFinite(segmentStart) &&
+      (current.loaded.segment.discontinuity ||
+        Math.abs(segmentStart + state.offset - state.end) > DISCONTINUITY_TOLERANCE_SECONDS);
+    // Inserted ads and some live streams change their format midway; packets
+    // of another format cannot continue a track of one file.
+    const checkFormat = async (state, current) => {
+      for (const entry of current.tracks) {
+        const target = state.outputs.get(entry.kind);
+        if (target && !sameFormat(target, await describeTrack(entry))) {
+          fail("unsupported", "The stream changes its format partway through (for example for inserted ads), so its parts cannot be joined into one video file.");
+        }
+      }
+    };
     const segmentsTotal = states.reduce((total, state) => total + state.reader.total, 0);
     let segmentsDone = 0;
     const report = () => {
@@ -480,6 +594,7 @@
         if (!state.current || !state.current.tracks.length) {
           fail("unsupported", "The stream's first part does not contain the expected audio or video.");
         }
+        state.initKey = initKeyOf(state.current.loaded.segment);
         for (const entry of state.current.tracks) {
           const description = await describeTrack(entry);
           state.outputs.set(entry.kind, { ...description, source: null, wroteFirst: false });
@@ -494,6 +609,7 @@
         origin = 0;
       }
       created = createOutput(MB, sink, codecs, options.fragmented);
+      periodOffsets.push(-origin);
       for (const state of states) {
         state.offset = -origin;
         for (const [kind, description] of state.outputs) {
@@ -518,20 +634,33 @@
         }
         const current = state.current;
         try {
-          let segmentStart = Infinity;
-          for (const entry of current.tracks) {
-            const first = await entry.track.getFirstTimestampOrNull();
-            if (first !== null) {
-              segmentStart = Math.min(segmentStart, first);
+          const segmentStart = await firstTimestampOf(current);
+          const initKey = initKeyOf(current.loaded.segment);
+          if (opensPeriod(state, current, segmentStart)) {
+            const period = state.period + 1;
+            if (periodOffsets[period] === undefined) {
+              // The first track to reach this period places it right after
+              // the longest track, and starts it at the earliest first
+              // timestamp of the tracks whose next segment opens it too.
+              let start = segmentStart;
+              for (const other of states) {
+                if (other !== state && other.current && other.period + 1 === period) {
+                  const otherStart = await firstTimestampOf(other.current);
+                  if (opensPeriod(other, other.current, otherStart)) {
+                    start = Math.min(start, otherStart);
+                  }
+                }
+              }
+              periodOffsets[period] = Math.max(...states.map((candidate) => candidate.end)) - start;
             }
+            state.period = period;
+            // Never earlier than where this track ended.
+            state.offset = Math.max(periodOffsets[period], state.end - segmentStart);
+            await checkFormat(state, current);
+          } else if (initKey !== state.initKey) {
+            await checkFormat(state, current);
           }
-          if (Number.isFinite(segmentStart) && state.started) {
-            const expected = state.end;
-            const actual = segmentStart + state.offset;
-            if (current.loaded.segment.discontinuity || Math.abs(actual - expected) > DISCONTINUITY_TOLERANCE_SECONDS) {
-              state.offset = expected - segmentStart;
-            }
-          }
+          state.initKey = initKey;
           let segmentEnd = state.end;
           for (const entry of current.tracks) {
             const target = state.outputs.get(entry.kind);
@@ -786,6 +915,7 @@
     createDecryptor,
     createFetcher,
     createMemorySink,
+    createRequestBudget,
     createSegmentReader,
     downloadFiles,
     downloadSegments

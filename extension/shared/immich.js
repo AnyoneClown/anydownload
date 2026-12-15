@@ -9,6 +9,7 @@
   const ALBUM_PERMISSIONS = Object.freeze(["album.read", "albumAsset.create", "user.read"]);
   const MESSAGES = Object.freeze({
     invalid_server: "Enter an HTTP or HTTPS Immich server address, optionally ending in /albums, without a query, fragment, or login details.",
+    insecure_server: "Use an https:// address for this server. Plain http:// sends the API key unencrypted, so it is accepted only for a server on this computer or your local network.",
     invalid_key: "The Immich API key is missing or invalid. Replace the key in Integrations.",
     missing_upload_permission: "This Immich API key needs the asset.upload permission.",
     missing_album_permission: "Album selection needs album.read, albumAsset.create, and user.read API-key permissions. Library uploads need only asset.upload.",
@@ -35,15 +36,35 @@
     }
   }
 
+  // This computer or the local network: loopback, private and link-local
+  // addresses (and 100.64/10, which Tailscale uses), single-label names and
+  // the names of local networks.
+  function isLocalNetworkHost(hostname) {
+    const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+    if (host.includes(":")) {
+      return host === "::1" || /^f[cd][0-9a-f]{0,2}:/.test(host) || /^fe[89ab][0-9a-f]?:/.test(host);
+    }
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
+    if (ipv4) {
+      const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+      return a === 10 || a === 127 || a === 192 && b === 168 || a === 172 && b >= 16 && b <= 31 ||
+        a === 169 && b === 254 || a === 100 && b >= 64 && b <= 127;
+    }
+    return !host.includes(".") || /(?:^|\.)(?:localhost|local|lan|internal|home\.arpa)$/.test(host);
+  }
+
   function normalizeServerUrl(value) {
+    let parsed;
     try {
       if (typeof value !== "string" || value.length > 2048 || /[\s\\?#]/.test(value.trim())) throw new Error();
-      const parsed = new URL(value.trim());
+      parsed = new URL(value.trim());
       if (!["http:", "https:"].includes(parsed.protocol) || !parsed.hostname || parsed.hostname.includes("*") ||
           parsed.username || parsed.password || parsed.search || parsed.hash ||
           !["/", "/albums", "/albums/"].includes(parsed.pathname)) throw new Error();
-      return parsed.origin;
     } catch (_error) { throw new ImmichError("invalid_server"); }
+    // The API key travels with every request.
+    if (parsed.protocol === "http:" && !isLocalNetworkHost(parsed.hostname)) throw new ImmichError("insecure_server");
+    return parsed.origin;
   }
 
   function permissionPattern(value) {
@@ -78,6 +99,11 @@
     } finally { reader.releaseLock(); }
   }
 
+  /**
+   * @param {{ serverUrl: string, apiKey: string }} connection
+   * @param {string} path
+   * @param {{ signal?: AbortSignal, method?: string, body?: BodyInit }} [options]
+   */
   async function request(connection, path, { signal, method = "GET", body } = {}) {
     const serverUrl = normalizeServerUrl(connection && connection.serverUrl);
     const apiKey = connection && connection.apiKey;

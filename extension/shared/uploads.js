@@ -81,7 +81,7 @@
         if (!Number.isSafeInteger(lastModified) || lastModified < 0) throw failure("invalid_job");
       }
       const fallback = url
-        ? (Core.filenameForMedia || Core.filenameForImage)(url, index, mediaType)
+        ? Core.filenameForMedia(url, index, mediaType)
         : `${mediaType}-${index + 1}`;
       if (item.filename !== undefined && typeof item.filename !== "string") throw failure("invalid_job");
       const filename = Core.sanitizeFilename(item.filename || item.file && item.file.name || fallback, fallback);
@@ -133,6 +133,13 @@
     };
   }
 
+  /**
+   * @param job the saved job; recoverJob() checks it
+   * @param {{ credential?: { serverUrl: string, apiKey: string, ownerId?: string, connectionId?: string },
+   *   signal?: AbortSignal, onChange?: (job: object, item: object | null, durable: boolean) => unknown,
+   *   fetchImage?: (item: object, signal: AbortSignal) => Promise<Blob | { bytes: Uint8Array<ArrayBuffer>, contentType?: string }>,
+   *   provider?: typeof Immich }} [options]
+   */
   async function run(job, { credential, signal = new AbortController().signal, onChange, fetchImage, provider = Immich } = {}) {
     const normalized = recoverJob(job);
     if (!credential || Immich.normalizeServerUrl(credential.serverUrl) !== normalized.serverUrl ||
@@ -160,8 +167,10 @@
           let blob;
           try {
             const fetched = await fetchImage(item, signal);
+            // A picked file must still be the same file: a File carries its name and date.
+            const file = /** @type {File} */ (fetched);
             if (item.source === "file" && (!(fetched instanceof Blob) || fetched.size !== item.size ||
-                fetched.lastModified !== item.lastModified || Core.sanitizeFilename(fetched.name, "media") !== item.filename)) {
+                file.lastModified !== item.lastModified || Core.sanitizeFilename(file.name, "media") !== item.filename)) {
               throw failure("file_required");
             }
             blob = await ImageFetch.mediaBlob(fetched instanceof Blob ? fetched :

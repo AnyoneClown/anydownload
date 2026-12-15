@@ -147,9 +147,7 @@
       // Storage may be unavailable; the original session payload still works.
     }
     const payload = stored[key] || (cached && cached.id === id ? cached.payload : null);
-    const validateUrl = typeof Core.validateMediaUrl === "function"
-      ? Core.validateMediaUrl
-      : Core.validateDownloadUrl;
+    const validateUrl = Core.validateMediaUrl;
     let urlResult = validateUrl(payload && payload.url);
     const sourceResult = validateUrl(payload && payload.sourceUrl);
     if (sourceResult.ok && /^https:\/\/web\.telegram\.org\//.test(payload.sourceUrl)) sourceResult.value = payload.sourceUrl;

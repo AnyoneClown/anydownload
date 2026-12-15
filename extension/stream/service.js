@@ -16,6 +16,7 @@
   const StreamJobs = root.AnyDownloadStreamJobs || (inNode ? require("../shared/stream-jobs.js") : null);
   const Pipeline = root.AnyDownloadStreamPipeline || (inNode ? require("./pipeline.js") : null);
   const Runner = root.AnyDownloadStreamRunner || (inNode ? require("./runner.js") : null);
+  const { t, localize } = root.AnyDownloadI18n || (inNode ? require("../shared/i18n.js") : null);
 
   const MESSAGE = "STREAM_SERVICE";
   const MAX_RUNNING = 3;
@@ -27,6 +28,50 @@
   const KEEP_ALIVE_MS = 20 * 1000;
   const PRIVATE_ERROR = "Streams of private windows are downloaded on the Streaming video page.";
   const BUSY_ERROR = `${MAX_RUNNING} streaming downloads are already running. Wait for one to finish.`;
+  // A finished video's notification: a click shows the file. A failed one
+  // uses the prefix of the queue's notifications, whose click opens Downloads.
+  const NOTIFICATION_PREFIX = "anydownload-stream:";
+  const DOWNLOADS_NOTIFICATION_PREFIX = "anydownload-downloads:normal:";
+  const DOWNLOAD_SETTINGS_KEY = "downloadSettings:v1";
+
+  // Tells the user that a download running in the background has ended, unless
+  // "Notify when downloads finish" (Settings and Downloads) is turned off. Only downloads
+  // of normal windows run here, so the video's name may be shown.
+  async function announce(browserObject, outcome, name) {
+    const notifications = browserObject.notifications;
+    if (!notifications || typeof notifications.create !== "function" || !["complete", "failed"].includes(outcome.state)) {
+      return;
+    }
+    const stored = (await browserObject.storage.local.get(DOWNLOAD_SETTINGS_KEY))[DOWNLOAD_SETTINGS_KEY];
+    if (stored && stored.notifyOnComplete === false) {
+      return;
+    }
+    const complete = outcome.state === "complete";
+    const showable = complete && Number.isInteger(outcome.downloadId) && outcome.downloadId >= 0 &&
+      Boolean(browserObject.downloads) && typeof browserObject.downloads.show === "function";
+    const label = Streams.boundedText(name, 200) || outcome.filename || t("Streaming video");
+    await notifications.create(showable
+      ? `${NOTIFICATION_PREFIX}${outcome.downloadId}:${outcome.id}`
+      : `${DOWNLOADS_NOTIFICATION_PREFIX}stream-${outcome.id}`, {
+      type: "basic",
+      iconUrl: browserObject.runtime.getURL("icons/image-downloader-illustrated-v2-96.png"),
+      title: complete ? t("Video downloaded") : t("Video download failed"),
+      message: complete ? label : [label, localize(outcome.message)].filter(Boolean).join("\n")
+    });
+  }
+
+  // A click on a finished video's notification shows the file in its folder.
+  function openNotification(browserObject, notificationId) {
+    const match = /^anydownload-stream:(\d{1,15}):/.exec(String(notificationId || ""));
+    if (!match) {
+      return undefined;
+    }
+    return Promise.resolve()
+      .then(() => browserObject.downloads.show(Number(match[1])))
+      .catch(() => undefined)
+      .then(() => browserObject.notifications.clear(notificationId))
+      .catch(() => undefined);
+  }
 
   function createService(options) {
     const settings = options || {};
@@ -161,6 +206,7 @@
       keepAlive();
       return new Promise((resolve) => {
         let answered = false;
+        let listed = false;
         const answer = (value) => {
           if (!answered) {
             answered = true;
@@ -190,10 +236,17 @@
           makeFetcher: fetcherFor(target.pageUrl)
         }, {
           // The manager hears back as soon as the download is under way.
-          listed: () => answer({ ok: true, id })
+          listed: () => {
+            listed = true;
+            answer({ ok: true, id });
+          }
         }).then((outcome) => {
           running.delete(id);
           keepAlive();
+          // Until it is listed, the manager that asked shows the outcome itself.
+          if (listed && !outcome.stoppedByUser) {
+            announce(browserObject, outcome, name).catch(() => undefined);
+          }
           if (outcome.missing.length) {
             answer({ ok: false, access: outcome.missing });
           } else if (outcome.state === "complete") {
@@ -255,7 +308,14 @@
     return { cancel, handleMessage, probe, running, start };
   }
 
-  const api = Object.freeze({ BUSY_ERROR, MAX_RUNNING, MESSAGE, PRIVATE_ERROR, createService });
+  // The background page's own service, for a download the background starts
+  // itself (one the toolbar popup asked for before Firefox closed it).
+  let backgroundService = null;
+
+  const api = Object.freeze({
+    BUSY_ERROR, MAX_RUNNING, MESSAGE, NOTIFICATION_PREFIX, PRIVATE_ERROR, announce, createService, openNotification,
+    background: () => backgroundService
+  });
 
   root.AnyDownloadStreamService = api;
   if (typeof module === "object" && module.exports) {
@@ -268,6 +328,11 @@
   const runtime = root.browser && root.browser.runtime;
   if (inBackgroundPage && runtime && runtime.onMessage) {
     const service = createService();
+    backgroundService = service;
     runtime.onMessage.addListener((message, sender) => service.handleMessage(message, sender));
+    const notifications = root.browser.notifications;
+    if (notifications && notifications.onClicked) {
+      notifications.onClicked.addListener((notificationId) => openNotification(root.browser, notificationId));
+    }
   }
 })(typeof globalThis === "object" ? globalThis : this);

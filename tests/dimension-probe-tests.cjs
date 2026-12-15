@@ -17,7 +17,7 @@ const {
   reconcileScanSelection,
   renderFilenameBatch,
   sourceTabIdFromUrl
-} = require("../extension/popup/popup.js");
+} = require("../extension/popup/manager-helpers.js");
 
 assert.deepEqual(downloadBatchNotice({ queued: 3, failed: 0, total: 3 }), {
   type: "success",
@@ -185,6 +185,19 @@ assert.deepEqual(hostPermissionPatternsForImages([]), []);
     node.currentSrc = attributes.src;
     const changed = collectLiveGalleryFingerprint({ maxElements: 2500 });
     assert.notEqual(changed.fingerprint, first.fingerprint, "A virtualized image src change must be detected");
+    // Classes, sizes and the rest of an inline style change with animations.
+    attributes.class = "slide is-active";
+    attributes.width = "640";
+    attributes.style = "transform: translateX(-120px); opacity: .5; background-image: url('https://images.test/bg.jpg')";
+    const styled = collectLiveGalleryFingerprint({ maxElements: 2500 });
+    attributes.class = "slide";
+    attributes.width = "320";
+    attributes.style = "transform: translateX(0); opacity: 1; background-image: url('https://images.test/bg.jpg')";
+    assert.equal(collectLiveGalleryFingerprint({ maxElements: 2500 }).fingerprint, styled.fingerprint,
+      "An animation that names the same media keeps the fingerprint");
+    attributes.style = "transform: translateX(0); background-image: url('https://images.test/next.jpg')";
+    assert.notEqual(collectLiveGalleryFingerprint({ maxElements: 2500 }).fingerprint, styled.fingerprint,
+      "A new background image is a change");
   } finally {
     global.document = previousDocument;
   }
@@ -212,6 +225,7 @@ assert.deepEqual(hostPermissionPatternsForImages([]), []);
   try {
     const first = collectLiveGalleryFingerprint({ maxElements: 2500 });
     assert.ok(observer.options.attributeFilter.includes("sizes"), "Responsive source changes invalidate the cached fingerprint");
+    assert.equal(observer.options.attributeFilter.includes("class"), false, "Class changes do not invalidate it");
     const readsAfterFirst = queries;
     assert.equal(collectLiveGalleryFingerprint({ maxElements: 2500 }).fingerprint, first.fingerprint);
     assert.equal(queries, readsAfterFirst, "An unchanged page reuses its fingerprint without another DOM query");
@@ -638,6 +652,7 @@ async function flushMicrotasks() {
   }
 
   console.log("All dimension-probe scheduler checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

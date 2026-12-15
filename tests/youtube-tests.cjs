@@ -404,6 +404,7 @@ await withGlobals({
 }
 
 console.log("All YouTube collector checks passed.");
+require("./support/finished.cjs")();
 }
 
 run().catch((error) => {

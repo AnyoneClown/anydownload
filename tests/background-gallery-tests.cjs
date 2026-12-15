@@ -3,11 +3,8 @@
 // The background's saved-gallery storage: which records each request reads
 // and writes, eviction, index repair, and the move from the old single array.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const vm = require("node:vm");
-const Gallery = require("../extension/shared/gallery.js");
-const I18n = require("../extension/shared/i18n.js");
+const Gallery = require("./support/gallery-reference.cjs");
+const { loadBackground } = require("./support/load-background.cjs");
 
 const INDEX = Gallery.INDEX_KEY;
 const LEGACY = Gallery.LEGACY_STORAGE_KEY;
@@ -15,8 +12,6 @@ const keyFor = Gallery.storageKeyForSite;
 const SITE = "https://gallery.test";
 const OTHER = "https://other.test";
 const site = (number) => `https://site${number}.test`;
-const SCRIPTS = ["shared/core.js", "shared/download-ledger.js", "shared/gallery.js", "background.js"]
-  .map((file) => fs.readFileSync(path.resolve(__dirname, "../extension", file), "utf8"));
 const copy = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
 const bytesOf = (value) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 const photo = (siteKey, name, extra = {}) => ({
@@ -25,6 +20,12 @@ const photo = (siteKey, name, extra = {}) => ({
 const heavyRecords = (siteKey, kilobytes) => Array.from({ length: kilobytes }, (_, index) =>
   photo(siteKey, `heavy-${index}`, { alt: "a".repeat(450), filename: `${"f".repeat(250)}.jpg` }));
 
+// The download queue's and the trackers' own records, which the background
+// reads when it starts; they are not gallery data, so the call log leaves
+// them out.
+const QUEUE_KEYS = new Set(["downloadQueueState:v1", "downloadQueueHistory:v1", "downloadSession:v1",
+  "mediaTrackers:v1", "trackerReviewItems:v1"]);
+
 // A storage area that records every call. `listKeys: false` is Firefox
 // 140-142, which has no storage.getKeys().
 function storageArea(initial = {}, { listKeys = true } = {}) {
@@ -32,7 +33,9 @@ function storageArea(initial = {}, { listKeys = true } = {}) {
   const calls = [];
   const failures = [];
   const attempt = (operation, keys) => {
-    calls.push({ operation, keys });
+    if (!keys || !keys.every((key) => QUEUE_KEYS.has(key))) {
+      calls.push({ operation, keys });
+    }
     const position = failures.findIndex((failure) => failure.operation === operation && failure.matches(keys));
     if (position >= 0) {
       failures.splice(position, 1);
@@ -88,18 +91,21 @@ function background(local = storageArea(), session = storageArea()) {
     storage: { local: local.area, session: session.area },
     tabs: { async query() { return []; }, onRemoved: event(), onUpdated: event() }
   };
-  const context = vm.createContext({
-    browser, URL, TextEncoder, TextDecoder, Date, setTimeout, clearTimeout, AnyDownloadI18n: I18n,
-    console: { ...console, error: (...args) => errors.push(args) }
+  // Cloud sync reads its own state when it starts; these checks count the
+  // gallery's storage calls, so the background runs without it.
+  loadBackground({
+    browser,
+    globals: { console: { ...console, error: (...args) => errors.push(args) } },
+    overrides: { AnyDownloadCloudRuntime: null }
   });
-  for (const source of SCRIPTS) {
-    vm.runInContext(source, context);
-  }
   assert.equal(listeners.message.length, 1);
   return {
     local, session, errors,
     // The answer is copied out of the background's realm so deep comparisons work.
-    async send(message) { return copy(await listeners.message[0](copy({ type: "SITE_GALLERY", ...message }), {})); },
+    async send(message) {
+      return copy(await listeners.message[0](copy({ type: "SITE_GALLERY", ...message }),
+        { url: "moz-extension://anydownload/popup/popup.html" }));
+    },
     async save(siteKey, records, extra = {}) {
       return this.send({ action: "save", siteKey, epoch: 0, records, ...extra });
     },
@@ -172,6 +178,14 @@ async function checkReadsAndWrites() {
     assert.equal(local.data[OTHER], undefined);
     assert.equal(local.data[keyFor(OTHER)].records.length, 1, "Clearing one site leaves the others alone");
     assertIndexMatchesRecords(local, "after clear");
+
+    // The manager asks for a summary instead of the whole gallery back.
+    const summary = await app.save(SITE, [photo(SITE, "four")], { summary: true, epoch: 1 });
+    const written = local.data[keyFor(SITE)];
+    assert.deepEqual(summary, { ok: true, stale: false, trimmed: false, epoch: 1, updatedAt: written.updatedAt, count: 2 });
+    assertIndexMatchesRecords(local, "summary save");
+    const staleSummary = await app.save(SITE, [photo(SITE, "five")], { summary: true, epoch: 7 });
+    assert.deepEqual([staleSummary.stale, staleSummary.gallery.records.length], [true, 2], "A stale save still returns the gallery");
 
     // Requests are still validated first and never reach storage when invalid.
     local.forget();
@@ -534,6 +548,7 @@ async function checkInterruptedMigration() {
   await checkMigration();
   await checkInterruptedMigration();
   console.log("Background gallery storage checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

@@ -508,46 +508,48 @@
         }
       }
 
+      // As in the HTML parser, an invalid candidate is dropped on its own:
+      // a repeated descriptor, w with x, h without w, or an unknown one.
       const candidates = [];
-      let setType = "";
       for (const rawCandidate of rawCandidates) {
-        let type = "x";
-        let value = 1;
-        if (rawCandidate.descriptors.length > 1) {
-          continue;
-        }
-        if (rawCandidate.descriptors.length === 1) {
-          const descriptor = rawCandidate.descriptors[0];
+        let width = 0;
+        let density = 0;
+        let height = 0;
+        let valid = true;
+        for (const descriptor of rawCandidate.descriptors) {
           const widthMatch = descriptor.match(/^(\d+)w$/i);
           const densityMatch = descriptor.match(/^(?:(\d+(?:\.\d+)?)|(\.\d+))x$/i);
-          if (widthMatch && Number(widthMatch[1]) > 0) {
-            type = "w";
-            value = Number(widthMatch[1]);
-          } else if (densityMatch && Number(densityMatch[1] || densityMatch[2]) > 0) {
-            type = "x";
-            value = Number(densityMatch[1] || densityMatch[2]);
+          const heightMatch = descriptor.match(/^(\d+)h$/i);
+          if (widthMatch && !width && Number(widthMatch[1]) > 0) {
+            width = Number(widthMatch[1]);
+          } else if (densityMatch && !density && Number(densityMatch[1] || densityMatch[2]) > 0) {
+            density = Number(densityMatch[1] || densityMatch[2]);
+          } else if (heightMatch && !height && Number(heightMatch[1]) > 0) {
+            height = Number(heightMatch[1]);
           } else {
-            continue;
+            valid = false;
           }
         }
-        if (setType && setType !== type) {
-          return [];
+        if (!valid || (width && density) || (height && !width)) {
+          continue;
         }
-        setType = type;
         candidates.push({
           url: rawCandidate.url,
-          width: type === "w" ? value : 0,
-          density: type === "x" ? value : 0,
-          descriptorValue: value
+          width,
+          density: width ? 0 : density || 1,
+          descriptorValue: width || density || 1
         });
       }
       return candidates;
     }
 
+    // The largest candidate. A set that mixes widths and densities is ranked
+    // by its widths: a width says more about the file than a density does.
     function bestSrcsetCandidate(srcset) {
       const candidates = parseSrcset(srcset);
+      const widths = candidates.filter((candidate) => candidate.width > 0);
       let best = null;
-      for (const candidate of candidates) {
+      for (const candidate of widths.length ? widths : candidates) {
         if (!best || candidate.descriptorValue > best.descriptorValue) {
           best = candidate;
         }

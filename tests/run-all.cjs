@@ -8,7 +8,11 @@
 //   TEST_JOBS=1 node tests/run-all.cjs  one file at a time
 //
 // Files ending in -live-tests.cjs need real services and credentials, so they
-// only run when named explicitly.
+// only run when named explicitly. A file that runs longer than TEST_TIMEOUT_MS
+// (default three minutes) is stopped and fails, and one whose asynchronous
+// checks end early without an error fails too (tests/support/finished.cjs).
+// A passing file that skipped checks says so in a line starting "SKIPPED:",
+// which is repeated at the end of the report.
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -17,10 +21,14 @@ const path = require("node:path");
 const testsDirectory = __dirname;
 const root = path.resolve(testsDirectory, "..");
 const MAX_OUTPUT_CHARACTERS = 200000;
+const TIMEOUT_MS = Number.parseInt(process.env.TEST_TIMEOUT_MS || "", 10) > 0
+  ? Number.parseInt(process.env.TEST_TIMEOUT_MS, 10)
+  : 3 * 60 * 1000;
+const GUARD = path.join(testsDirectory, "support", "finish-guard.cjs");
 
 function discover(filters) {
   const files = fs.readdirSync(testsDirectory)
-    .filter((name) => name === "run-tests.cjs" || /-tests\.cjs$/.test(name))
+    .filter((name) => /-tests\.cjs$/.test(name))
     .sort((left, right) => left.localeCompare(right));
   if (filters.length) {
     return files.filter((name) => filters.some((filter) => name.includes(filter)));
@@ -46,20 +54,29 @@ function runFile(name) {
         output += chunk;
       }
     };
-    const child = spawn(process.execPath, [path.join(testsDirectory, name)], {
+    const child = spawn(process.execPath, ["--require", GUARD, path.join(testsDirectory, name)], {
       cwd: root,
       stdio: ["ignore", "pipe", "pipe"]
     });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, TIMEOUT_MS);
     child.stdout.setEncoding("utf8").on("data", append);
     child.stderr.setEncoding("utf8").on("data", append);
     child.on("error", (error) => {
+      clearTimeout(timer);
       resolve({ name, ok: false, output: `${output}\n${error.stack || error}`, ms: Date.now() - startedAt });
     });
     child.on("close", (code, signal) => {
+      clearTimeout(timer);
       resolve({
         name,
-        ok: code === 0,
-        output: signal ? `${output}\nTerminated by ${signal}.` : output,
+        ok: code === 0 && !timedOut,
+        output: timedOut
+          ? `${output}\nStopped after ${(TIMEOUT_MS / 1000).toFixed(0)} s: the file did not finish (TEST_TIMEOUT_MS).`
+          : signal ? `${output}\nTerminated by ${signal}.` : output,
         ms: Date.now() - startedAt
       });
     });
@@ -94,6 +111,13 @@ async function main() {
     console.error(`\n--- ${result.name} ---\n${result.output.trim()}`);
   }
   const seconds = ((Date.now() - startedAt) / 1000).toFixed(1);
+  const skipped = results.filter((result) => result.ok)
+    .sort((left, right) => left.name.localeCompare(right.name))
+    .flatMap((result) => result.output.split("\n").filter((line) => line.startsWith("SKIPPED:"))
+      .map((line) => `${result.name}: ${line}`));
+  if (skipped.length) {
+    console.warn(`\n${skipped.join("\n")}`);
+  }
   if (failed.length) {
     console.error(`\n${failed.length} of ${files.length} test files failed in ${seconds} s: ${failed.map((result) => result.name).join(", ")}`);
     process.exitCode = 1;

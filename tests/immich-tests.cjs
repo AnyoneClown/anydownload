@@ -23,6 +23,18 @@ async function main() {
   assert.equal(Immich.normalizeServerUrl("https://photos.tail123.ts.net/albums"), "https://photos.tail123.ts.net");
   assert.equal(Immich.permissionPattern(connection.serverUrl), "http://192.168.0.103/*");
   assert.equal(Immich.permissionPattern("https://[fd7a:115c:a1e0::1]:2283"), "https://[fd7a:115c:a1e0::1]/*");
+  // Plain http:// only reaches this computer or the local network.
+  for (const url of ["http://localhost:2283", "http://127.0.0.1:2283", "http://10.0.0.5", "http://172.20.1.2:2283",
+    "http://100.101.102.103:2283", "http://169.254.1.1", "http://[::1]:2283", "http://[fd7a:115c:a1e0::1]:2283",
+    "http://[fe80::1]", "http://nas:2283", "http://immich.local", "http://photos.lan/albums", "http://box.home.arpa",
+    "http://immich.localhost", "https://photos.example.com"]) {
+    assert.equal(Immich.normalizeServerUrl(url), new URL(url).origin, url);
+  }
+  for (const url of ["http://photos.example.com", "http://8.8.8.8:2283", "http://172.32.0.1", "http://192.169.0.1",
+    "http://[2001:db8::1]", "http://100.128.0.1", "http://local.example.com", "http://0x7f000001.example"]) {
+    assert.throws(() => Immich.normalizeServerUrl(url), { code: "insecure_server" }, url);
+  }
+  assert.equal(Immich.normalizeServerUrl("http://0x7f.1:2283"), "http://127.0.0.1:2283", "Firefox's own reading of the address decides");
   for (const url of ["ftp://photos", "http://user:password@photos", "http://photos/api", "https://photos/albums/123", "http://photos/?key=secret", "http://photos/#secret", "http://photos/?", "http://photos/#", "https://*.photos", "https://photos\\evil"]) {
     assert.throws(() => Immich.normalizeServerUrl(url), { code: "invalid_server" });
   }
@@ -168,6 +180,7 @@ async function main() {
   assert.equal((await Images.videoBlob(new Blob([mp4]), "clip.mp4")).type, "video/mp4");
   await assert.rejects(Images.fetchMediaBytes(sourceUrl, "video", controller.signal, permitted), { code: "cancelled" });
   console.log("Immich provider and bounded image-fetch tests passed.");
+  require("./support/finished.cjs")();
 }
 
 const realFetch = global.fetch;

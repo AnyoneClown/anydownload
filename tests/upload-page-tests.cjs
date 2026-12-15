@@ -118,12 +118,36 @@ function ukrainianDictionary() {
   return null;
 }
 
+// Token rotations and sync results rewrite cloudSync:v1; only another account
+// or withdrawn consent makes the page ask the background again.
+async function accountChangeChecks() {
+  const h = harness();
+  await h.start();
+  let reads = 0;
+  const status = h.client.status;
+  h.client.status = async () => { reads += 1; return status(); };
+  const project = "https://project.supabase.co";
+  const account = { consent: true, config: { url: project }, owner: { userId: OWNER, project },
+    session: { userId: OWNER, accessToken: "old" }, revision: 1 };
+  const emit = async (oldValue, newValue) => {
+    for (const listener of h.browser.storage.onChanged.listeners) listener({ "cloudSync:v1": { oldValue, newValue } }, "local");
+    for (let turn = 0; turn < 10; turn++) await new Promise(setImmediate);
+  };
+  await emit(account, { ...account, session: { ...account.session, accessToken: "new" }, revision: 2, base: { mediaLayout: "list" } });
+  assert.equal(reads, 0, "A token rotation or a finished sync does not query the account again");
+  await emit(account, { ...account, session: null });
+  assert.equal(reads, 1, "Signing out refreshes the page");
+  await emit(account, { ...account, consent: false });
+  assert.equal(reads, 2, "Withdrawn consent refreshes the page");
+}
+
 async function ukrainianChecks() {
   const dictionary = ukrainianDictionary();
   if (!dictionary) return;
   // The page script reads its translations when it loads, so load a second copy.
   const context = vm.createContext({
     AnyDownloadI18n: require("../extension/shared/i18n.js").create({ language: "uk", locales: { uk: dictionary } }),
+    AnyDownloadIntegrations: require("../extension/shared/integrations.js"),
     ImageDownloaderCore: require("../extension/shared/core.js"), ImageDownloaderUploads: Uploads,
     AbortController, AbortSignal, TextEncoder, URL, structuredClone
   });
@@ -404,6 +428,8 @@ async function ukrainianChecks() {
   assert.equal(h.local[Page.INDEX_KEY].jobs.length, 20);
   assert.throws(() => Page.validateRequest({ createdAt: Date.now(), incognito: true, items: sourceItems }), /invalid/);
   assert.throws(() => Page.validateRequest({ createdAt: 0, incognito: false, items: sourceItems }), /expired/);
+  await accountChangeChecks();
   await ukrainianChecks();
   console.log("Upload Progress tests passed: permissions, separate ledger, local files, album-only retry, interruption, cancellation, account isolation, bounded history.");
+  require("./support/finished.cjs")();
 })().catch(error => { console.error(error); process.exitCode = 1; });
