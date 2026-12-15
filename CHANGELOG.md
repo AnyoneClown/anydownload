@@ -4,6 +4,37 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.36.0] - 2026-12-15
+
+### Added
+
+- A streaming video downloaded in the background shows a notification when it is saved or fails; clicking it shows the file. The setting is now called “Notify when downloads finish” and covers these videos too.
+- When the last private window closes, AnyDownload deletes what private windows left behind: the download queue, the list of completed downloads, saved galleries, ignore rules, streaming jobs and caught streams.
+
+### Changed
+
+- Large galleries open, save and update faster, and Load entire page no longer slows down as it goes.
+- The Downloads page refreshes only what changed, shows an opened batch 200 files at a time, and searches once you pause typing. Selecting items in a tracker's review inbox no longer redraws the inbox.
+- Downloads keep starting while a Telegram or YouTube file's address is looked up, and pausing or cancelling other files no longer waits for it.
+- Bunkr albums keep their links while they are valid, so an open media manager no longer asks Bunkr for every file again on each refresh. A queued file whose two-hour link has expired fails at once and asks you to rescan the album.
+- Streaming videos with separate audio and video download both in parallel. A quality too large for the size limit or the free disk space is refused before downloading, and a stream that changes format partway (such as inserted ads) is refused instead of producing a broken file.
+- ZIP archives load three images at once.
+- Immich accepts plain http:// addresses only for servers on this computer or your local network; use https:// for anything else.
+- AnyDownload does less work each time Firefox wakes it in the background, cloud sync writes to storage far less often, and live updates ignore animations and style changes on the page.
+- Internal: the background and the media manager are split into smaller parts, tests load the real script order, tools are pinned with a lockfile and checked with TypeScript, and CI actions are pinned to commits.
+
+### Fixed
+
+- Allowing access from the toolbar popup no longer loses the download, ZIP or Immich upload you asked for.
+- A download from an earlier Firefox session can no longer take the events of a current one: private downloads no longer stall behind it, a private file's name is never written to normal storage, and Show on the Downloads page opens a file only while Firefox still lists that download.
+- Audio and video of streams with a separate audio track stay in sync across discontinuities.
+- Images whose srcset mixes width and density sizes are found at full size again.
+- Long filename templates keep the file number and stay within system name limits, and thousands of identical filenames are named in a fraction of a second instead of many seconds.
+- The media manager no longer says no media was found when it lists streamed videos.
+- Connecting a server that is already connected says so, and the 20-connection limit gets its own message.
+- A batch the download queue cannot store is reported as failed instead of leaving an unexplained error.
+- Instagram collections no longer leave a recognizable marker in the page while they run.
+
 ## [1.35.0] - 2026-12-13
 
 ### Added
