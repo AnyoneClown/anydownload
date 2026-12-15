@@ -15,20 +15,30 @@ concurrency:
 
 jobs:
   check:
-    name: Test and lint
+    name: Test, lint and type-check
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-          # The project has no dependencies to cache.
-          package-manager-cache: false
+          cache: npm
+
+      # tests/stream-pipeline-tests.cjs remuxes streams it generates with
+      # ffmpeg; with CI set it fails instead of skipping when ffmpeg is missing.
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg
+
+      # The exact tool versions of package-lock.json, without install scripts.
+      - name: Install tools
+        run: npm ci --ignore-scripts
 
       - name: Check that versions match
         shell: bash
@@ -46,3 +56,26 @@ jobs:
 
       - name: Lint extension
         run: npm run lint
+
+      - name: Type-check shared modules
+        run: npm run typecheck
+
+  functions:
+    name: Check Supabase functions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Deno
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.9.8
+
+      - name: Type-check functions
+        run: deno check supabase/functions/*/index.ts
+
+      - name: Lint functions
+        run: deno lint supabase/functions

@@ -1,5 +1,5 @@
 {
-  "name": "page-image-downloader-firefox",
+  "name": "anydownload",
   "version": "1.35.0",
   "private": true,
   "scripts": {
@@ -7,16 +7,23 @@
     "benchmark:firefox": "python3 scripts/benchmark-firefox.py",
     "test": "node tests/run-all.cjs",
     "lint": "npm run lint:ext && npm run lint:js",
-    "lint:ext": "npx --yes web-ext@10.8.0 lint --source-dir extension",
-    "lint:js": "npx --yes eslint@9.39.1 --config eslint.config.cjs extension tests scripts",
+    "lint:ext": "web-ext lint --source-dir extension",
+    "lint:js": "eslint --config eslint.config.cjs extension tests scripts site/static",
+    "typecheck": "tsc --noEmit --project tsconfig.json",
     "i18n": "node scripts/i18n-extract.cjs",
-    "check": "npm test && npm run lint",
+    "check": "npm test && npm run lint && npm run typecheck",
     "release:version": "node scripts/set-version.cjs",
     "engine:fetch": "node scripts/fetch-video-engine.cjs",
     "check:streams": "python3 scripts/stream-firefox-check.py",
     "screenshots": "python3 scripts/screenshots.py",
     "amo:listing": "node scripts/amo-listing.cjs",
     "site:build": "node scripts/build-site.cjs",
-    "site:deploy": "node scripts/build-site.cjs && npx --yes wrangler@4 deploy --config site/wrangler.jsonc"
+    "site:deploy": "node scripts/build-site.cjs && wrangler deploy --config site/wrangler.jsonc"
+  },
+  "devDependencies": {
+    "eslint": "9.39.5",
+    "typescript": "7.0.2",
+    "web-ext": "10.8.0",
+    "wrangler": "4.173.1"
   }
 }

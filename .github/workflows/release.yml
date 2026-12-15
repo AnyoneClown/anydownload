@@ -19,14 +19,15 @@ jobs:
 
     steps:
       - name: Check out tagged source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
-          # The project has no dependencies to cache, and a release job
-          # holding signing secrets should not restore a shared cache.
+          # A release job holding signing secrets does not restore a shared
+          # cache: the tools are downloaded again and checked against the
+          # integrity hashes of package-lock.json.
           package-manager-cache: false
 
       - name: Validate tag and package versions
@@ -64,6 +65,18 @@ jobs:
             exit 1
           fi
 
+      # The exact web-ext, ESLint and TypeScript versions of package-lock.json,
+      # without install scripts. Nothing below resolves a tool afresh (no
+      # npx --yes), and the AMO secrets reach only the steps that name them.
+      - name: Install tools
+        run: npm ci --ignore-scripts
+
+      # tests/stream-pipeline-tests.cjs needs ffmpeg when CI is set.
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ffmpeg
+
       # Unmodified Pyodide and yt-dlp releases, pinned and verified by
       # checksum in video-engine.lock.json. Without this step the package is
       # built without the optional video engine.
@@ -76,9 +89,12 @@ jobs:
       - name: Lint extension
         run: npm run lint
 
+      - name: Type-check shared modules
+        run: npm run typecheck
+
       - name: Build extension package
         run: |
-          npx --yes web-ext@10.8.0 build \
+          node_modules/.bin/web-ext build \
             --source-dir extension \
             --artifacts-dir release-artifacts
 
@@ -102,7 +118,7 @@ jobs:
           WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
           WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
-          npx --yes web-ext@10.8.0 sign \
+          node_modules/.bin/web-ext sign \
             --source-dir extension \
             --artifacts-dir amo-artifacts \
             --channel listed \
