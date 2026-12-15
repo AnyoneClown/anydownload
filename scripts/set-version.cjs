@@ -5,8 +5,8 @@
 //   node scripts/set-version.cjs 1.31.0
 //   node scripts/set-version.cjs 1.31.0 --date=2026-12-01
 //
-// It edits extension/manifest.json, package.json and CHANGELOG.md (the
-// Unreleased entries become the new version's section). Review the diff,
+// It edits extension/manifest.json, package.json, package-lock.json and
+// CHANGELOG.md (the Unreleased entries become the new version's section). Review the diff,
 // then commit and tag as described in AGENTS.md.
 const fs = require("node:fs");
 const path = require("node:path");
@@ -44,6 +44,29 @@ function replaceJsonVersion(relativePath, version) {
     fail(`${relativePath} could not be updated safely.`);
   }
   return { file, updated, current };
+}
+
+// package-lock.json names the version twice: at the top and for the root
+// package ("packages" -> "").
+function replaceLockVersion(version) {
+  const file = path.join(root, "package-lock.json");
+  const source = fs.readFileSync(file, "utf8");
+  const current = JSON.parse(source);
+  const pattern = /^(\s*"version"\s*:\s*")[^"]*(")/m;
+  const first = source.replace(pattern, `$1${version}$2`);
+  const rootStart = first.indexOf('"packages": {\n    "": {');
+  const rootEnd = rootStart < 0 ? -1 : first.indexOf("\n    }", rootStart);
+  if (rootEnd < 0) {
+    fail("package-lock.json has no root package entry.");
+  }
+  const updated = first.slice(0, rootStart) + first.slice(rootStart, rootEnd).replace(pattern, `$1${version}$2`) + first.slice(rootEnd);
+  const parsed = JSON.parse(updated);
+  if (parsed.version !== version || parsed.packages[""].version !== version ||
+    JSON.stringify({ ...parsed, version: current.version, packages: { ...parsed.packages, "": { ...parsed.packages[""], version: current.packages[""].version } } }) !==
+    JSON.stringify(current)) {
+    fail("package-lock.json could not be updated safely.");
+  }
+  return { file, updated, current: current.version };
 }
 
 function datedChangelog(version, date) {
@@ -85,17 +108,18 @@ function main() {
 
   const manifest = replaceJsonVersion("extension/manifest.json", version);
   const packageJson = replaceJsonVersion("package.json", version);
+  const packageLock = replaceLockVersion(version);
   if (compareVersions(version, manifest.current) <= 0) {
     fail(`The new version must be higher than ${manifest.current}.`);
   }
   const changelog = datedChangelog(version, date);
 
-  // Everything validated; write the three files together.
-  for (const change of [manifest, packageJson, changelog]) {
+  // Everything validated; write the files together.
+  for (const change of [manifest, packageJson, packageLock, changelog]) {
     fs.writeFileSync(change.file, change.updated);
   }
   console.log(`Version ${manifest.current} -> ${version} (${date}).`);
-  console.log("Updated extension/manifest.json, package.json and CHANGELOG.md.");
+  console.log("Updated extension/manifest.json, package.json, package-lock.json and CHANGELOG.md.");
   console.log(`Next: npm run check, commit, then: git tag -a v${version} -m "AnyDownload ${version}"`);
 }
 

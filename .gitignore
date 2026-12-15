@@ -12,3 +12,9 @@ extension/engine/runtime/
 # Website build output (scripts/build-site.cjs) and Wrangler state
 site/dist/
 .wrangler/
+
+# Supabase CLI link state (project ref, pooler address)
+supabase/.temp/
+
+# Local Claude Code configuration
+.claude/

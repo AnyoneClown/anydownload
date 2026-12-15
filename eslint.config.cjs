@@ -1,8 +1,8 @@
 "use strict";
 
-// Correctness rules only; formatting is left alone. ESLint runs through npx
-// (see "lint:js" in package.json), so this file cannot import shared configs
-// or the "globals" package and lists what it needs instead.
+// Correctness rules only; formatting is left alone. ESLint is the only lint
+// dependency (package.json pins it), so this file imports no shared configs or
+// the "globals" package and lists what it needs instead.
 const readonly = (names) => Object.fromEntries(names.map((name) => [name, "readonly"]));
 
 const sharedGlobals = readonly([
@@ -88,13 +88,30 @@ const rules = {
 };
 
 module.exports = [
-  { ignores: ["node_modules/**", "web-ext-artifacts/**", "release-artifacts/**", "amo-artifacts/**", "benchmarks/**"] },
+  {
+    // Third-party code: the vendored Mediabunny release (kept byte for byte) and
+    // the video engine's downloaded Pyodide and yt-dlp runtime.
+    ignores: ["node_modules/**", "web-ext-artifacts/**", "release-artifacts/**", "amo-artifacts/**", "benchmarks/**",
+      "extension/vendor/**", "extension/engine/runtime/**", "site/dist/**", ".wrangler/**"]
+  },
   {
     files: ["extension/**/*.js"],
     languageOptions: {
       ecmaVersion: 2024,
       sourceType: "script",
       globals: { ...sharedGlobals, ...pageGlobals }
+    },
+    linterOptions: { reportUnusedDisableDirectives: "error" },
+    rules
+  },
+  {
+    // The website's one script, a plain page script.
+    files: ["site/static/**/*.js"],
+    languageOptions: {
+      ecmaVersion: 2024,
+      sourceType: "script",
+      globals: { ...sharedGlobals, ...readonly(["document", "window", "navigator", "location", "IntersectionObserver",
+        "matchMedia", "requestAnimationFrame", "cancelAnimationFrame", "getComputedStyle", "Element", "HTMLElement", "Event"]) }
     },
     linterOptions: { reportUnusedDisableDirectives: "error" },
     rules
