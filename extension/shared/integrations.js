@@ -65,6 +65,7 @@
           missing: "This connection is no longer available. Refresh your connections.",
           invalid: "The connection details are invalid. Check the server URL and API key.",
           limit: "The account connection limit was reached. Disconnect an unused server first.",
+          duplicate: "This server is already connected. Change its saved connection instead.",
           stopped: STOPPED
         };
         throw new Error(messages[response?.code] || FAILED);

@@ -79,6 +79,14 @@
     return mediaType === "video" ? videoBlob(value, filename) : imageBlob(value);
   }
 
+  /**
+   * @param {string} value
+   * @param {string} mediaType
+   * @param {AbortSignal} signal
+   * @param {{ permissionContains?: (originPattern: string) => Promise<boolean>,
+   *   onProgress?: (bytes: number) => void }} [options]
+   * @param {boolean} [asBlob]
+   */
   async function fetchMedia(value, mediaType, signal,
     { permissionContains, onProgress = () => undefined } = {}, asBlob = false) {
     if (!["image", "video"].includes(mediaType)) throw failure("source_failed");

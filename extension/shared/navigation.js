@@ -8,7 +8,7 @@
   const workspace = globalThis.parent?.AnyDownloadWorkspace;
   const embedded = page.searchParams.get("embedded") === "1" && workspace;
   if (embedded) document.documentElement.classList.add("embedded-workspace");
-  for (const link of document.querySelectorAll("a[data-source-link]")) {
+  for (const link of /** @type {NodeListOf<HTMLAnchorElement>} */ (document.querySelectorAll("a[data-source-link]"))) {
     const url = new URL(link.href);
     if (url.protocol !== page.protocol || url.host !== page.host) continue;
     if (validSource) {

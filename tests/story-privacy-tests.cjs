@@ -224,13 +224,24 @@ async function exerciseRegistration() {
   const fresh = fakeBrowser();
   assert.deepEqual(await StoryPrivacy.apply(fresh.browser), { enabled: true, access: true, active: true });
   assert.deepEqual(fresh.scripts.get(StoryPrivacy.SCRIPT_ID), StoryPrivacy.scriptDefinition());
-  // Again (a restart or an update): the kept registration takes the current definition.
+  // Again (every wake of the background page): a current registration is
+  // left alone, as Firefox writes each update of it to disk.
   await StoryPrivacy.apply(fresh.browser);
-  assert.deepEqual(fresh.calls, { register: 1, update: 1, unregister: 0 });
+  assert.deepEqual(fresh.calls, { register: 1, update: 0, unregister: 0 });
+  // Firefox may report the file with the add-on's address and fewer fields.
+  const reported = fakeBrowser({ registered: [{ id: StoryPrivacy.SCRIPT_ID, matches: [StoryPrivacy.ORIGIN],
+    js: [`moz-extension://0000/${StoryPrivacy.SCRIPT_FILE}`], runAt: "document_start" }] });
+  await StoryPrivacy.apply(reported.browser);
+  assert.deepEqual(reported.calls, { register: 0, update: 0, unregister: 0 });
 
+  // A registration kept from an earlier version takes the current definition.
   const stale = fakeBrowser({ registered: [{ id: StoryPrivacy.SCRIPT_ID, js: ["old.js"], matches: [StoryPrivacy.ORIGIN] }] });
   await StoryPrivacy.apply(stale.browser);
   assert.deepEqual(stale.scripts.get(StoryPrivacy.SCRIPT_ID).js, [StoryPrivacy.SCRIPT_FILE]);
+  const isolated = fakeBrowser({ registered: [{ ...StoryPrivacy.scriptDefinition(), world: "ISOLATED" }] });
+  await StoryPrivacy.apply(isolated.browser);
+  assert.equal(isolated.calls.update, 1);
+  assert.equal(isolated.scripts.get(StoryPrivacy.SCRIPT_ID).world, "MAIN");
 
   const off = fakeBrowser({ local: { [StoryPrivacy.SETTING_KEY]: false }, registered: [StoryPrivacy.scriptDefinition()] });
   assert.deepEqual(await StoryPrivacy.apply(off.browser), { enabled: false, access: true, active: false });
@@ -307,6 +318,7 @@ Promise.resolve()
   .then(exerciseRegistration)
   .then(() => {
     console.log("All anonymous story viewing checks passed.");
+    require("./support/finished.cjs")();
   })
   .catch((error) => {
     console.error(error);

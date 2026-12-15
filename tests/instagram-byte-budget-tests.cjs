@@ -165,6 +165,7 @@ async function run() {
   }
 
   console.log("All Instagram aggregate response byte-budget checks passed.");
+  require("./support/finished.cjs")();
 }
 
 run().catch(error => {

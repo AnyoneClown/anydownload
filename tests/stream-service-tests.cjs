@@ -122,7 +122,7 @@ for (const name of ["one", "two", "three", "four"]) {
 function fakeFirefox(options) {
   const settings = options || {};
   const granted = new Set(settings.granted || ["https://cdn.example/*", "https://films.example/*"]);
-  const calls = { fetched: [], reports: [], platformInfo: 0, locks: [], hanging: [] };
+  const calls = { fetched: [], reports: [], platformInfo: 0, locks: [], hanging: [], notifications: [] };
   let nextId = 0;
   const environment = {
     browser: {
@@ -137,7 +137,8 @@ function fakeFirefox(options) {
         contains: async ({ origins }) => origins.every((origin) => granted.has(origin))
       },
       storage: { local: { get: async () => ({}) } },
-      downloads: {}
+      downloads: {},
+      notifications: { create: async (id, details) => { calls.notifications.push({ id, ...details }); } }
     },
     window: {
       // Segments are requested but never answered: the download stays
@@ -191,7 +192,68 @@ const settle = async (check) => {
   assert.fail("The service did not get there in time");
 };
 
+// --- Notifications ---------------------------------------------------------------------
+
+async function notificationChecks() {
+  const shown = [];
+  const cleared = [];
+  const fake = (stored, downloads = { show: async (id) => { shown.push(id); } }) => ({
+    runtime: { getURL: (value) => `${EXTENSION}${value}` },
+    storage: { local: { get: async (key) => (stored === undefined ? {} : { [key]: stored }) } },
+    downloads,
+    notifications: {
+      created: [],
+      async create(id, details) { this.created.push({ id, ...details }); },
+      async clear(id) { cleared.push(id); }
+    }
+  });
+  const done = { id: "job-00000007", state: "complete", downloadId: 42, filename: "A film.mp4", message: "", missing: [] };
+  const browser = fake(undefined);
+  await Service.announce(browser, done, "A film");
+  assert.deepEqual(browser.notifications.created.map(({ id, title, message }) => ({ id, title, message })),
+    [{ id: "anydownload-stream:42:job-00000007", title: "Video downloaded", message: "A film" }]);
+  await Service.openNotification(browser, "anydownload-stream:42:job-00000007");
+  assert.deepEqual(shown, [42], "A click shows the saved file");
+  assert.deepEqual(cleared, ["anydownload-stream:42:job-00000007"]);
+  assert.equal(Service.openNotification(browser, "anydownload-downloads:normal:job-1"), undefined, "Other notifications are left to their listeners");
+  assert.equal(Service.openNotification(browser, "anydownload-stream:not-a-number:x"), undefined);
+
+  const android = fake({ notifyOnComplete: true }, {});
+  await Service.announce(android, done, "");
+  assert.equal(android.notifications.created[0].id, "anydownload-downloads:normal:stream-job-00000007",
+    "Without downloads.show, a click opens Downloads");
+  assert.equal(android.notifications.created[0].message, "A film.mp4");
+  for (const [stored, outcome] of [[{ notifyOnComplete: false }, done], [undefined, { ...done, state: "cancelled" }]]) {
+    const quiet = fake(stored);
+    await Service.announce(quiet, outcome, "A film");
+    assert.deepEqual(quiet.notifications.created, [], "The Downloads notification setting applies; cancelled downloads are not announced");
+  }
+}
+
 (async () => {
+  // A quality that cannot fit is refused before anything is downloaded.
+  const GIB = 1024 * 1024 * 1024;
+  const disk = (free) => ({ storage: { estimate: async () => ({ quota: 100 * GIB, usage: 100 * GIB - free }) } });
+  const tooLarge = async (promise) => {
+    try {
+      await promise;
+    } catch (error) {
+      assert.equal(error.code, "too-large");
+      return error.message;
+    }
+    throw new Error("Expected the quality to be refused");
+  };
+  assert.match(await tooLarge(Runner.checkEstimatedSize(disk(50 * GIB), { estimate: { bytes: 600 * 1024 * 1024, exact: true } },
+    Streams.LIMITS.MAX_MEMORY_OUTPUT_BYTES, false)), /about 600 MiB, more than the 512 MiB limit/);
+  // A peak-bitrate estimate can be twice the real size.
+  await Runner.checkEstimatedSize(disk(50 * GIB), { estimate: { bytes: 900 * 1024 * 1024, exact: false } },
+    Streams.LIMITS.MAX_MEMORY_OUTPUT_BYTES, false);
+  assert.match(await tooLarge(Runner.checkEstimatedSize(disk(GIB), { estimate: { bytes: 3 * GIB, exact: true } },
+    Streams.LIMITS.MAX_OUTPUT_BYTES, true)), /free disk space.*only 1(\.0)? GiB is available/);
+  await Runner.checkEstimatedSize(disk(GIB), { estimate: { bytes: 3 * GIB, exact: true } }, Streams.LIMITS.MAX_OUTPUT_BYTES, false);
+  await Runner.checkEstimatedSize(disk(GIB), { estimate: null }, Streams.LIMITS.MAX_OUTPUT_BYTES, true);
+  await Runner.checkEstimatedSize({}, { estimate: { bytes: GIB, exact: true } }, Streams.LIMITS.MAX_OUTPUT_BYTES, true);
+
   // --- Who may ask ------------------------------------------------------------------
 
   const firefox = fakeFirefox();
@@ -310,6 +372,14 @@ const settle = async (check) => {
   assert.equal(failure.state, "failed");
   assert.equal(failure.error, "cdn.example answered HTTP 403 for a part of the stream.", "The record keeps the English text; pages translate it");
   assert.equal(failure.tabId, null);
+  await settle(() => refusing.calls.notifications.length === 1);
+  assert.deepEqual(refusing.calls.notifications[0], {
+    id: `anydownload-downloads:normal:stream-${refused.id}`, type: "basic",
+    iconUrl: `${EXTENSION}icons/image-downloader-illustrated-v2-96.png`, title: "Video download failed",
+    message: "Streaming video\ncdn.example answered HTTP 403 for a part of the stream."
+  }, "A failed background download says so; a click opens Downloads");
+  assert.deepEqual(firefox.calls.notifications, [], "Downloads the user cancelled, or that never began, are not announced");
+  await notificationChecks();
 
   // --- Not more than a few at once ------------------------------------------------------
 
@@ -330,6 +400,7 @@ const settle = async (check) => {
   await settle(() => busy.service.running.size === 0);
 
   console.log("All streaming service checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   // Requests the fake server never answers would keep the process alive.

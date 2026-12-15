@@ -1,9 +1,9 @@
 "use strict";
 
 const assert = require("assert").strict;
-const fs = require("fs");
 const vm = require("vm");
-const Gallery = require("../extension/shared/gallery.js");
+const Gallery = require("./support/gallery-reference.cjs");
+const { loadManager } = require("./support/load-manager.cjs");
 const Core = require("../extension/shared/core.js");
 const siteKey = "https://gallery.test";
 const photo = (name, selected = true) => ({
@@ -113,12 +113,18 @@ function popupHarness(stored = { local: [], session: [] }, options = {}) {
   let scanStarted = null;
   let statusWait = null;
   let statusStarted = null;
+  // Gallery requests held until the test releases them, by action.
+  const galleryWaits = new Map();
   let updatedListener = null;
   let clearError = false;
   let scanError = false;
   const scriptCalls = [];
   let resultExtras = {};
   let collectorError = null;
+  // How many media each status lookup asked about, and an optional answer.
+  const statusRequests = [];
+  let statusAnswer = null;
+  const statusTimers = [];
   // Reads of a running collector's progress slot, and the reply they get.
   const progressCalls = [];
   let progressReply = null;
@@ -147,6 +153,9 @@ function popupHarness(stored = { local: [], session: [] }, options = {}) {
       }
       if (delay === 1000) {
         progressTimers.push(callback);
+      }
+      if (delay === 600) {
+        statusTimers.push(callback);
       }
       return id;
     },
@@ -185,6 +194,12 @@ function popupHarness(stored = { local: [], session: [] }, options = {}) {
         async sendMessage(message) {
           messages.push(message);
           if (message.type === "SITE_GALLERY") {
+            if (galleryWaits.has(message.action)) {
+              const wait = galleryWaits.get(message.action);
+              galleryWaits.delete(message.action);
+              wait.started();
+              await wait.promise;
+            }
             if (message.action === "clear" && clearError) return { ok: false, error: "Clear failed" };
             const area = message.incognito ? "session" : "local";
             if (message.action === "get") {
@@ -192,17 +207,28 @@ function popupHarness(stored = { local: [], session: [] }, options = {}) {
             }
             const result = Gallery.updateSites(stored[area], message);
             stored[area] = result.sites;
+            // As the background answers: a summary when the manager asks for one.
+            if (message.action === "save" && message.summary === true && !result.stale) {
+              return { ok: true, stale: false, trimmed: result.gallery.trimmed, epoch: result.gallery.epoch,
+                updatedAt: result.gallery.updatedAt, count: result.gallery.records.length };
+            }
             return { ok: true, gallery: result.gallery, stale: result.stale };
           }
           if (message.type === "GET_MEDIA_DOWNLOAD_STATUS") {
-            assert.ok(message.items.length <= Core.MAX_BATCH_SIZE, "Status requests must be batched");
+            const asked = message.fingerprints || message.items;
+            assert.ok(message.fingerprints ? asked.length <= Gallery.MAX_ITEMS : asked.length <= Core.MAX_BATCH_SIZE,
+              "Status requests must be bounded");
+            if (message.fingerprints) {
+              assert.ok(message.fingerprints.every((fingerprint) => /^[a-f0-9]{16}$/.test(fingerprint)));
+            }
+            statusRequests.push(asked.length);
             if (statusWait) {
               const wait = statusWait;
               statusWait = null;
               statusStarted();
               await wait;
             }
-            return { ok: true, statuses: message.items.map(() => ({ status: "new" })) };
+            return { ok: true, statuses: asked.map((_, index) => ({ status: statusAnswer ? statusAnswer(index) : "new" })) };
           }
           return { ok: true, tracker: null };
         }
@@ -248,26 +274,25 @@ function popupHarness(stored = { local: [], session: [] }, options = {}) {
       }
     }
   };
-  vm.createContext(context);
-  for (const file of ["core", "filters", "templates", "tracker", "download-ledger", "gallery", "variants", "instagram"]) {
-    vm.runInContext(fs.readFileSync(`${__dirname}/../extension/shared/${file}.js`, "utf8"), context);
-  }
-  context.ImageDownloaderCollector = function collectImagesFromPage(options, parsed) {
-    assert.ok(parsed);
-    return { pageUrl: options.pageUrl, pageTitle: "page two",
-      images: profilePages?.get(options.pageUrl)?.images || [photo("three")], warnings: [] };
+  // The real manager page; its DOMContentLoaded never fires here, so the
+  // checks start what they need. The page collector is a fixture, and the
+  // streaming cards stay out of these collection checks.
+  loadManager({
+    context,
+    overrides: {
+      ImageDownloaderCollector: function collectImagesFromPage(options, parsed) {
+        assert.ok(parsed);
+        return { pageUrl: options.pageUrl, pageTitle: "page two",
+          images: profilePages?.get(options.pageUrl)?.images || [photo("three")], warnings: [] };
+      },
+      AnyDownloadStreamLauncher: undefined, AnyDownloadStreamCards: undefined
+    }
+  });
+  const manager = context.AnyDownloadManager;
+  const popup = {
+    ...manager,
+    prepare() { manager.cacheElements(); manager.applySmartFiltersToControls(context.ImageDownloaderFilters.DEFAULT_FILTERS); }
   };
-  const source = fs.readFileSync(`${__dirname}/../extension/popup/popup.js`, "utf8");
-  vm.runInContext(source.replace('  document.addEventListener("DOMContentLoaded",', `
-    globalThis.testPopup = {
-      state, elements, scanPage, saveCurrentGallery, clearSiteGallery, undoClearSiteGallery, collectGallery,
-      stopGalleryCollection, resetSidebarPageState, beginSidebarTransition, handleGalleryStorageChanges,
-      renderedDownloadItems, wireSourceTabLifecycle, mergeScanResults, wireEvents, renderImages, makeImageRow, filteredImages,
-      initialize, applyDimensionResult,
-      prepare() { cacheElements(); applySmartFiltersToControls(Filters.DEFAULT_FILTERS); }
-    };
-    document.addEventListener("DOMContentLoaded",`), context);
-  const popup = context.testPopup;
   popup.prepare();
   popup.wireSourceTabLifecycle();
   elements.get("folder-input").value = "Website media";
@@ -275,7 +300,14 @@ function popupHarness(stored = { local: [], session: [] }, options = {}) {
   elements.get("backgrounds-input").checked = true;
   return {
     popup, tab, stored, elements, fetchedPages, scriptCalls, messages,
+    // The Gallery module the popup uses, for counting its calls.
+    gallery: context.AnyDownloadGallery,
     setResultExtras(extras) { resultExtras = extras || {}; },
+    statusRequests,
+    answerStatuses(answer) { statusAnswer = answer; },
+    // Fires the grouped status lookups the popup scheduled so far.
+    runStatusTimers() { for (const callback of statusTimers.splice(0)) callback(); },
+    get statusTimerCount() { return statusTimers.length; },
     failCollector(error) { collectorError = error; },
     progressCalls,
     setProgress(reply) { progressReply = reply; },
@@ -297,6 +329,9 @@ function popupHarness(stored = { local: [], session: [] }, options = {}) {
     delayStatuses(promise) {
       statusWait = promise;
       return new Promise(resolve => { statusStarted = resolve; });
+    },
+    delayGallery(action, promise) {
+      return new Promise(resolve => { galleryWaits.set(action, { promise, started: resolve }); });
     },
     navigate(url) { tab.url = url; updatedListener(tab.id, { url, status: "loading" }, tab); },
     get scrolls() { return scrolls; }
@@ -673,6 +708,8 @@ async function checkSelectionDuringScan() {
   popup.renderImages();
   const refreshedTwo = { ...photo("two"), url: `${photo("two").url}?token=refreshed` };
   harness.setImages([refreshed, refreshedTwo]);
+  // A failed download is asked about again after the scan.
+  for (const image of popup.state.images) image.downloadStatus = "failed";
   started = harness.delayStatuses(new Promise(resolve => { release = resolve; }));
   scanning = popup.scanPage({ preserveSelection: true, live: true });
   await started;
@@ -705,8 +742,9 @@ async function checkProgressiveScan() {
   const scanning = popup.scanPage();
   await started;
   const collector = harness.scriptCalls.find((call) => call.name === "collectFromPage");
-  assert.match(collector.args[0].progressKey, /^anydownloadProgress[A-Za-z0-9]{16,64}$/,
+  assert.match(collector.args[0].progressKey, /^[a-z][a-z0-9]{35}$/,
     "A network run publishes its progress under a random key");
+  assert.doesNotMatch(collector.args[0].progressKey, /anydownload|progress/i, "The key has no fixed part a page could look for");
   assert.equal(elements.get("stop-gallery-button").hidden, false, "A long run can be stopped");
   assert.equal(popup.state.images.length, 0);
 
@@ -912,7 +950,10 @@ async function checkFapelloPagination() {
     harness.tab.incognito = startingPage === 70;
     harness.setProfilePages(pages, pageUrl(startingPage));
     await harness.popup.scanPage();
+    const gallerySaves = () => harness.messages.filter((message) => message.type === "SITE_GALLERY" && message.action === "save").length;
+    const savesBefore = gallerySaves();
     await harness.popup.collectGallery();
+    assert.ok(gallerySaves() - savesBefore < 10, "Fetched pages are saved every few seconds, not one by one");
     assert.equal(harness.fetchedPages.length, 85);
     assert.equal(new Set(harness.fetchedPages).size, 85, "Each additional profile page is fetched only once");
     assert.equal(harness.fetchedPages.includes(pageUrl(startingPage)), false);
@@ -1156,9 +1197,11 @@ async function checkSizeVariants() {
       "A picture the user deselected stays deselected when its larger file arrives");
     assert.equal(growing.popup.state.selected.has(thumb.url), false);
 
-    // Storage still holds the smaller record: saves only add records. Its
-    // echo must not bring it back or redraw the collection.
-    assert.ok(Gallery.getSite(growing.stored.local, siteKey).records.some((record) => record.url === thumb.url));
+    // The next save removes the smaller record from storage, and its echo
+    // must not bring it back or redraw the collection.
+    await growing.popup.saveCurrentGallery();
+    assert.deepEqual(Gallery.getSite(growing.stored.local, siteKey).records.map((record) => record.url).sort(),
+      [other.url, full.url].sort(), "The replaced smaller file leaves the saved gallery");
     const imagesBefore = growing.popup.state.images;
     echo(growing);
     assert.equal(growing.popup.state.images, imagesBefore, "A storage echo leaves the collapsed collection untouched");
@@ -1183,6 +1226,9 @@ async function checkSizeVariants() {
   assert.deepEqual(listed(upgraded), [full.url, other.url, photo("two").url]);
   assert.equal(upgraded.popup.state.selected.has(full.url), false, "The kept file keeps its own saved selection");
   assert.equal(upgraded.popup.state.selected.has(thumb.url), false, "A dropped size cannot stay selected for download");
+  await upgraded.popup.saveCurrentGallery();
+  assert.equal(Gallery.getSite(upgraded.stored.local, siteKey).records.some((record) => record.url === thumb.url), false,
+    "Saving an older gallery drops the sizes it no longer lists");
 
   // The saved gallery is shown collapsed even when the page cannot be scanned.
   const offline = popupHarness({ local: legacy.sites, session: [] });
@@ -1331,6 +1377,177 @@ async function checkLoadEntirePage() {
   assert.match(creator.elements.get("load-entire-page-button").title, /tracker/);
 }
 
+// Live updates of a Bunkr album reuse its signed files instead of looking up
+// and signing every file again, until the links come close to expiring.
+async function checkBunkrLiveReuse() {
+  const harness = popupHarness();
+  const { popup, tab, scriptCalls, elements } = harness;
+  tab.url = "https://bunkr.cr/a/Album123";
+  const signedFor = (name, expiresInMs) => ({
+    url: `https://mlk-b.cdn.cr/storage/media/${name}.jpg?token=79271aa0626f7230c02f&ex=${Math.floor((Date.now() + expiresInMs) / 1000)}`,
+    previewUrl: `https://static.scdn.st/thumbs/${name}.png`, pageUrl: tab.url, filename: `${name}.jpg`,
+    mediaType: "image", sourceProvider: "bunkr", identityKey: `bunkr:${name}`,
+    sourcePostUrl: `https://bunkr.cr/f/${name}`, width: 0, height: 0
+  });
+  harness.setImages([signedFor("first", 2 * 3600000), signedFor("second", 2 * 3600000)]);
+  const collectorRuns = () => scriptCalls.filter((call) => call.name === "collectFromPage").length;
+  const live = { preserveSelection: true, quiet: true, pinnedSource: true, live: true };
+  assert.equal(await popup.scanPage(), true);
+  assert.equal(collectorRuns(), 1);
+  assert.equal(popup.state.images.length, 2);
+  popup.state.selected.add(popup.state.images[1].url);
+  assert.equal(await popup.scanPage(live), true);
+  assert.equal(collectorRuns(), 1, "A live rescan reuses the album's signed files");
+  assert.equal(popup.state.images.length, 2);
+  assert.deepEqual(Array.from(popup.state.selected), [popup.state.images[1].url], "Selection survives the reuse");
+  // A different album on the same mirror is collected.
+  tab.url = "https://bunkr.cr/a/Other456";
+  assert.equal(await popup.scanPage(live), true);
+  assert.equal(collectorRuns(), 2, "Another album is resolved");
+  // An explicit scan always resolves the files again.
+  harness.setImages([signedFor("first", 5 * 60000), signedFor("second", 2 * 3600000)]);
+  assert.equal(await popup.scanPage(), true);
+  assert.equal(collectorRuns(), 3, "Refresh always signs again");
+  // Links that expire within ten minutes are signed again.
+  assert.equal(await popup.scanPage(live), true);
+  assert.equal(collectorRuns(), 4, "Links close to expiry are never reused");
+  harness.setImages([signedFor("first", 2 * 3600000), signedFor("second", 2 * 3600000)]);
+  assert.equal(await popup.scanPage(live), true);
+  assert.equal(collectorRuns(), 5);
+  assert.match(popup.state.images[0].url, new RegExp(`ex=${Math.floor((Date.now() + 2 * 3600000) / 1000)}`.slice(0, -2)),
+    "Newly signed links replace the expiring ones");
+  assert.equal(await popup.scanPage(live), true);
+  assert.equal(collectorRuns(), 5, "Freshly signed links are reused again");
+  // Bunkr pages are collected by their own collector, never by Load entire page.
+  popup.renderImages();
+  assert.equal(elements.get("load-entire-page-button").disabled, true);
+  assert.match(elements.get("load-entire-page-button").title, /its own Bunkr collector/);
+  await popup.collectGallery();
+  assert.equal(harness.scrolls, 0, "Load entire page does not start on a Bunkr page");
+}
+
+// A collection is asked about in one message; afterwards only media whose
+// answer can still change is asked about again.
+async function checkStatusLookups() {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 1));
+  const harness = popupHarness();
+  const { popup, statusRequests } = harness;
+  const many = Array.from({ length: 2000 }, (_, index) => photo(`many-${index}`));
+  harness.setImages(many);
+  assert.equal(await popup.scanPage(), true);
+  assert.deepEqual(statusRequests, [2000], "One lookup for the whole collection");
+  harness.setImages([...many, photo("added")]);
+  assert.equal(await popup.scanPage({ preserveSelection: true, quiet: true, pinnedSource: true, live: true }), true);
+  assert.deepEqual(statusRequests.slice(1), [1], "A live scan asks only about new media");
+  // Queue writes are grouped; one lookup follows, asking only about queued media.
+  popup.state.images[0].downloadStatus = "queued";
+  popup.state.images[1].downloadStatus = "failed";
+  for (let index = 0; index < 5; index += 1) {
+    popup.handleDownloadStatusStorageChanges({ "downloadQueueState:v1": {} }, "local");
+  }
+  assert.equal(harness.statusTimerCount, 1, "Several queue writes schedule one lookup");
+  harness.answerStatuses((index) => index === 0 ? "downloaded" : "new");
+  harness.runStatusTimers();
+  await settle();
+  assert.deepEqual(statusRequests.slice(2), [2], "Only queued and failed media are asked about again");
+  assert.equal(popup.state.images[0].downloadStatus, "downloaded");
+  // A ledger write (another window, cloud sync) can mark anything as downloaded.
+  popup.handleDownloadStatusStorageChanges({ "downloadLedger:v1": {} }, "local");
+  harness.runStatusTimers();
+  await settle();
+  assert.deepEqual(statusRequests.slice(3), [2001]);
+  // An explicit scan asks about everything again.
+  assert.equal(await popup.scanPage(), true);
+  assert.deepEqual(statusRequests.slice(4), [2001]);
+}
+
+// A save normalizes and serializes only media that changed, and the storage
+// change of the page's own save is not compared record by record.
+async function checkGallerySaveCost() {
+  const harness = popupHarness();
+  const { popup, gallery } = harness;
+  harness.setImages(Array.from({ length: 300 }, (_, index) => photo(`cost-${index}`)));
+  assert.equal(await popup.scanPage(), true);
+  await popup.saveCurrentGallery();
+  let normalized = 0;
+  const normalizeRecord = gallery.normalizeRecord;
+  gallery.normalizeRecord = (...args) => {
+    normalized += 1;
+    return normalizeRecord(...args);
+  };
+  const saves = () => harness.messages.filter((message) => message.type === "SITE_GALLERY" && message.action === "save");
+  const savesBefore = saves().length;
+  await popup.saveCurrentGallery();
+  assert.equal(normalized, 0, "Unchanged media is not normalized again");
+  assert.equal(saves().length, savesBefore, "Nothing changed, nothing is sent");
+  popup.state.selected.add(popup.state.images[5].url);
+  popup.applyDimensionResult(popup.state.images[7].url, { width: 640, height: 480 });
+  await popup.saveCurrentGallery();
+  assert.equal(normalized, 2, "Only the selected and the measured media are normalized");
+  assert.equal(saves().at(-1).records.length, 2);
+  assert.equal(saves().at(-1).summary, true, "The manager asks for a summary reply");
+
+  // The page's own write comes back as a storage change; it is recognized
+  // without comparing records.
+  normalized = 0;
+  const imagesBefore = popup.state.images;
+  popup.handleGalleryStorageChanges(galleryChange(harness.stored.local), "local");
+  assert.equal(normalized, 0, "The page's own save is not compared again");
+  assert.equal(popup.state.images, imagesBefore);
+  // A write by another window is compared and shown.
+  const other = Gallery.updateSites(harness.stored.local, { siteKey, epoch: 0, records: [photo("from-another-window")] }, Date.now() + 5);
+  harness.stored.local = other.sites;
+  popup.handleGalleryStorageChanges(galleryChange(harness.stored.local), "local");
+  assert.ok(popup.state.images.some((image) => image.url === photo("from-another-window").url));
+  gallery.normalizeRecord = normalizeRecord;
+}
+
+// Opening the manager: the page collector runs while the saved gallery is
+// read, results show before their download status arrives, and the scan
+// does not wait for the gallery write.
+async function checkOpenPath() {
+  const harness = popupHarness();
+  const { popup, elements, scriptCalls } = harness;
+  harness.setImages([photo("open-1"), photo("open-2")]);
+  let releaseGet;
+  const getStarted = harness.delayGallery("get", new Promise((resolve) => { releaseGet = resolve; }));
+  const scanning = popup.scanPage();
+  await getStarted;
+  await new Promise((resolve) => setTimeout(resolve, 1));
+  assert.ok(scriptCalls.some((call) => call.name === "collectImagesFromPage"),
+    "The page collector starts before the saved gallery arrives");
+  let releaseStatuses;
+  const statusesStarted = harness.delayStatuses(new Promise((resolve) => { releaseStatuses = resolve; }));
+  releaseGet();
+  await statusesStarted;
+  assert.equal(elements.get("image-list").children.length, 2, "Results show while their status is looked up");
+  let releaseSave;
+  harness.delayGallery("save", new Promise((resolve) => { releaseSave = resolve; }));
+  releaseStatuses();
+  assert.equal(await scanning, true, "The scan finishes without waiting for the gallery write");
+  assert.equal(Gallery.getSite(harness.stored.local, siteKey).records.length, 0, "The write is still running");
+  releaseSave();
+  await popup.saveCurrentGallery();
+  assert.equal(Gallery.getSite(harness.stored.local, siteKey).records.length, 2);
+}
+
+// A live rescan that finds the same media keeps the same media objects, so
+// their cards, saved form and download status stay cached.
+async function checkRescanKeepsMediaObjects() {
+  const harness = popupHarness();
+  const { popup } = harness;
+  harness.setImages([photo("same-1"), photo("same-2")]);
+  assert.equal(await popup.scanPage(), true);
+  assert.equal(await popup.scanPage({ preserveSelection: true, quiet: true, live: true }), true);
+  const before = popup.state.images.slice();
+  harness.setImages([photo("same-1"), { ...photo("same-2"), width: 4000, height: 3000 }, photo("same-3")]);
+  assert.equal(await popup.scanPage({ preserveSelection: true, quiet: true, live: true }), true);
+  assert.equal(popup.state.images[0], before[0], "Unchanged media keeps its object");
+  assert.notEqual(popup.state.images[1], before[1], "Changed media gets a new object");
+  assert.equal(popup.state.images[1].width, 4000);
+  assert.equal(popup.state.images.length, 3);
+}
+
 async function checkFetch() {
   const context = {
     location: { href: `${siteKey}/one` }, URL, AbortController, TextDecoder, setTimeout, clearTimeout,
@@ -1440,6 +1657,11 @@ function checkScrolling() {
   await checkFirstScanDefaults();
   await checkSizeVariants();
   await checkLoadEntirePage();
+  await checkBunkrLiveReuse();
+  await checkStatusLookups();
+  await checkGallerySaveCost();
+  await checkOpenPath();
+  await checkRescanKeepsMediaObjects();
   await checkFetch();
   checkScrolling();
   const stoppable = popupHarness();
@@ -1452,6 +1674,7 @@ function checkScrolling() {
   assert.match(stoppable.elements.get("notice-text").textContent, /Scan stopped/);
   assert.ok(stoppable.scrolls < 10, "Stop must end automatic scrolling promptly");
   console.log("All saved-gallery and collection checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

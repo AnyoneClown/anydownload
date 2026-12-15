@@ -9,6 +9,10 @@
   const POLL_ACTIVE_MS = 1000;
   const POLL_IDLE_MS = 4000;
   const INITIAL_TASK_LIMIT = 12;
+  // An opened batch shows its files a page at a time.
+  const EXPANDED_TASK_PAGE = 200;
+  // Typing in the search box redraws the list once the typing pauses.
+  const SEARCH_DELAY_MS = 200;
   // A finished batch with more files than this shows one summary line until
   // it is opened; small batches keep their files and Show buttons in view.
   const COLLAPSE_COMPLETE_ABOVE = 3;
@@ -21,8 +25,16 @@
     "notify-checkbox"
   ]);
   const elements = {};
-  const expandedJobs = new Set();
+  // Opened batches and how many of their files they show.
+  const expandedJobs = new Map();
+  // The cards on the page by key, with what each was drawn from, and their
+  // order; only a card whose content changed is drawn again.
+  let renderedCards = new Map();
+  let renderedOrder = null;
+  let searchTimer = null;
   let snapshot = null;
+  // The queue revision `snapshot` belongs to, from the background page.
+  let snapshotRevision = "";
   let streamJobs = [];
   let renderedSnapshotSignature = "";
   let pollTimer = null;
@@ -220,7 +232,8 @@
 
   function snapshotSignature(value) {
     try {
-      const queue = JSON.stringify(value);
+      // A revision from the background stands for the whole queue snapshot.
+      const queue = snapshotRevision ? `r:${snapshotRevision}` : JSON.stringify(value);
       return streamJobs.length ? `${queue}\n${JSON.stringify(streamJobs)}` : queue;
     } catch (_error) {
       return null;
@@ -353,10 +366,9 @@
       action(t("Cancel"), "cancel", "danger-button", t("Cancel {name}", { name }), () => cancelStreamJob(job));
     }
     if (job.state === "complete" && job.downloadId != null && browser.downloads && typeof browser.downloads.show === "function") {
-      action(t("Show"), "show", "quiet-button", t("Show {name}", { name }), () => performDownloadsAction(
-        "show",
-        [job.downloadId],
-        t("Firefox cannot reveal this downloaded file.")
+      action(t("Show"), "show", "quiet-button", t("Show {name}", { name }), () => showDownloadedFile(
+        job.downloadId,
+        job.filename
       ));
     }
     header.append(copy, pill, actions);
@@ -436,6 +448,43 @@
     }
   }
 
+  // A file name without its folder, extension and Firefox's " (1)" suffix.
+  function fileNameStem(value) {
+    return String(value || "").split(/[\\/]/).pop()
+      .toLowerCase()
+      .replace(/\.[a-z0-9]{1,8}$/, "")
+      .replace(/\s*\(\d{1,6}\)$/, "")
+      .trim();
+  }
+
+  // Firefox numbers downloads from 1 again after a restart, so a kept id can
+  // name another file now. It is revealed only while Firefox still lists the
+  // same finished file under it.
+  async function showDownloadedFile(downloadId, filename) {
+    const downloadsApi = browser.downloads;
+    if (downloadsApi && typeof downloadsApi.search === "function") {
+      setError("");
+      try {
+        const matches = await downloadsApi.search({ id: downloadId });
+        const item = matches && matches[0];
+        const expected = fileNameStem(filename);
+        const actual = fileNameStem(item && item.filename);
+        const shorter = expected.length < actual.length ? expected : actual;
+        const longer = shorter === expected ? actual : expected;
+        const sameFile = !expected || !actual || expected === actual ||
+          (shorter.length >= 16 && longer.startsWith(shorter));
+        if (!item || item.state !== "complete" || item.exists === false || !sameFile) {
+          setError(t("This file is no longer in Firefox’s download list."));
+          return;
+        }
+      } catch (error) {
+        setError(error && error.message ? error.message : String(error));
+        return;
+      }
+    }
+    await performDownloadsAction("show", [downloadId], t("Firefox cannot reveal this downloaded file."));
+  }
+
   function statusLabel(value) {
     switch (value) {
       case "queued": return t("Queued");
@@ -492,11 +541,7 @@
       show.textContent = t("Show");
       show.setAttribute("aria-label", t("Show {name}", { name }));
       show.dataset.focusKey = `task:${task.id}:show`;
-      show.addEventListener("click", () => performDownloadsAction(
-        "show",
-        [task.downloadId],
-        t("Firefox cannot reveal this downloaded file.")
-      ));
+      show.addEventListener("click", () => showDownloadedFile(task.downloadId, task.filename));
       fragment.append(show);
     }
     return fragment;
@@ -705,6 +750,7 @@
       return card;
     }
     const expanded = expandedJobs.has(job.id);
+    const expandedLimit = expandedJobs.get(job.id) || EXPANDED_TASK_PAGE;
     // Every file of the batch arrived: one line says so until it is opened.
     const collapsed = job.status === "complete" && tasks.length === allTasks.length &&
       tasks.length > COLLAPSE_COMPLETE_ABOVE;
@@ -718,7 +764,7 @@
       note.textContent = `${shown} · ${t("Batch actions affect all files.")}`;
       card.append(note);
     }
-    const visible = expanded ? tasks : collapsed ? [] : tasks.slice(0, INITIAL_TASK_LIMIT);
+    const visible = expanded ? tasks.slice(0, expandedLimit) : collapsed ? [] : tasks.slice(0, INITIAL_TASK_LIMIT);
     if (visible.length) {
       const list = document.createElement("ol");
       list.className = "task-list";
@@ -731,22 +777,79 @@
       more.className = "show-more-button";
       more.dataset.focusKey = `job:${job.id}:expand`;
       more.setAttribute("aria-expanded", String(expanded));
+      // Opening shows the first page of files.
+      const opening = Math.min(tasks.length, EXPANDED_TASK_PAGE);
       more.textContent = expanded
         ? collapsed ? t("Hide files") : t("Show fewer files")
         : collapsed
-          ? tn(tasks.length, "Show {count} file", "Show {count} files")
-          : tn(tasks.length - INITIAL_TASK_LIMIT, "Show {count} more files", "Show {count} more files");
+          ? tn(opening, "Show {count} file", "Show {count} files")
+          : tn(opening - INITIAL_TASK_LIMIT, "Show {count} more files", "Show {count} more files");
       more.addEventListener("click", () => {
         if (expanded) {
           expandedJobs.delete(job.id);
         } else {
-          expandedJobs.add(job.id);
+          expandedJobs.set(job.id, EXPANDED_TASK_PAGE);
         }
         render();
       });
       card.append(more);
     }
+    if (expanded && tasks.length > expandedLimit) {
+      const next = document.createElement("button");
+      next.type = "button";
+      next.className = "show-more-button";
+      next.dataset.focusKey = `job:${job.id}:next`;
+      next.textContent = tn(Math.min(EXPANDED_TASK_PAGE, tasks.length - expandedLimit),
+        "Show {count} more files", "Show {count} more files");
+      next.addEventListener("click", () => {
+        expandedJobs.set(job.id, expandedLimit + EXPANDED_TASK_PAGE);
+        render();
+      });
+      card.append(next);
+    }
     return card;
+  }
+
+  // What a batch card is drawn from. The background page gives every batch
+  // a revision that changes with its content; a snapshot without one is
+  // compared in full.
+  function jobCardSignature(job, tasks, filter, query) {
+    const content = job.revision ? `r:${job.revision}` : JSON.stringify(job);
+    // A retry countdown follows the clock: the seconds each row shows.
+    const countdown = tasks.map((task) => Math.ceil(retryWaitMs(task) / 1000)).filter(Boolean).join(",");
+    return [content, tasks.length, expandedJobs.get(job.id) || 0, filter, query, autoRetryLimit(), countdown].join("\n");
+  }
+
+  // Puts the cards on the page, drawing only those whose signature changed.
+  function showCards(cards) {
+    const list = elements["job-list"];
+    const nextCards = new Map();
+    const order = [];
+    const replaced = [];
+    for (const card of cards) {
+      const previous = renderedCards.get(card.key);
+      if (previous && previous.signature === card.signature) {
+        nextCards.set(card.key, previous);
+      } else {
+        const element = card.render();
+        nextCards.set(card.key, { signature: card.signature, element });
+        if (previous) {
+          replaced.push([previous.element, element]);
+        }
+      }
+      order.push(card.key);
+    }
+    const sameOrder = renderedOrder && renderedOrder.length === order.length &&
+      order.every((key, index) => renderedOrder[index] === key);
+    if (sameOrder) {
+      for (const [before, after] of replaced) {
+        before.replaceWith(after);
+      }
+    } else {
+      list.replaceChildren(...order.map((key) => nextCards.get(key).element));
+    }
+    renderedCards = nextCards;
+    renderedOrder = order;
   }
 
   function fallbackFocusTarget() {
@@ -866,6 +969,8 @@
     jobs.sort((left, right) => Number(Number(right.job.counts && right.job.counts.pending) > 0) -
       Number(Number(left.job.counts && left.job.counts.pending) > 0));
     const cards = jobs.map(({ job, tasks }) => ({
+      key: `job:${job.id}`,
+      signature: jobCardSignature(job, tasks, filter, query),
       pending: Number(job.counts && job.counts.pending) > 0,
       time: Number(job.finishedAt || job.createdAt) || 0,
       render: () => renderJob(job, tasks)
@@ -877,7 +982,15 @@
     // Running videos lead the list. A finished one goes above the first
     // finished batch that is older, which leaves the batches in their order.
     for (const job of streams.slice().reverse()) {
-      const card = { pending: StreamJobs.isActive(job), time: job.finishedAt || job.createdAt, render: () => renderStreamJob(job) };
+      const pending = StreamJobs.isActive(job);
+      const card = {
+        key: `stream:${job.id}`,
+        // A running video's progress follows the clock.
+        signature: pending ? `${Date.now()}` : JSON.stringify(job),
+        pending,
+        time: job.finishedAt || job.createdAt,
+        render: () => renderStreamJob(job)
+      };
       if (card.pending) {
         cards.unshift(card);
         continue;
@@ -885,7 +998,7 @@
       const index = cards.findIndex((other) => !other.pending && other.time <= card.time);
       cards.splice(index < 0 ? cards.length : index, 0, card);
     }
-    elements["job-list"].replaceChildren(...cards.map((card) => card.render()));
+    showCards(cards);
     const fallback = fallbackFocusTarget();
     if (focusedScope) {
       const controls = Array.from(elements["job-list"].querySelectorAll("[data-focus-key], [data-focus-scope]"));
@@ -929,6 +1042,40 @@
     pollTimer = setTimeout(refresh, active ? POLL_ACTIVE_MS : POLL_IDLE_MS);
   }
 
+  // Asks for the queue. The background answers `unchanged` while the queue
+  // is the revision this page shows, and leaves out the batches the page
+  // already has (`same`), which are taken from the current snapshot.
+  async function requestDashboard(reuse) {
+    const held = new Map();
+    for (const job of reuse && snapshot && Array.isArray(snapshot.jobs) ? snapshot.jobs : []) {
+      if (job && !job.historyOnly && typeof job.revision === "string" && job.revision) {
+        held.set(job.revision, job);
+      }
+    }
+    const response = await browser.runtime.sendMessage({
+      type: "GET_DOWNLOAD_DASHBOARD",
+      incognito: privateContext,
+      ...(reuse && snapshot && snapshotRevision ? { revision: snapshotRevision } : {}),
+      ...(held.size ? { knownJobs: Array.from(held.keys()) } : {})
+    });
+    const jobs = response && response.ok && response.snapshot && Array.isArray(response.snapshot.jobs)
+      ? response.snapshot.jobs : null;
+    if (!jobs || !jobs.some((job) => job && job.same === true)) {
+      return response;
+    }
+    if (jobs.some((job) => job && job.same === true && !held.has(job.revision))) {
+      if (!reuse) {
+        throw new Error(t("The download queue did not respond."));
+      }
+      // Nothing to take a batch from: ask for all of it.
+      return requestDashboard(false);
+    }
+    return {
+      ...response,
+      snapshot: { ...response.snapshot, jobs: jobs.map((job) => job && job.same === true ? held.get(job.revision) : job) }
+    };
+  }
+
   // Only a manual refresh shows its busy state; background polls would
   // otherwise blink the button every second while downloads run.
   async function refresh(options) {
@@ -943,17 +1090,19 @@
     }
     try {
       const [response, nextStreamJobs] = await Promise.all([
-        browser.runtime.sendMessage({
-          type: "GET_DOWNLOAD_DASHBOARD",
-          incognito: privateContext
-        }),
+        requestDashboard(true),
         loadStreamJobs()
       ]);
-      if (!response || !response.ok || !response.snapshot) {
+      const unchanged = Boolean(response && response.ok && response.unchanged === true && snapshot &&
+        snapshotRevision && response.revision === snapshotRevision);
+      if (!response || !response.ok || !response.snapshot && !unchanged) {
         throw new Error(response && response.error || t("The download queue did not respond."));
       }
       streamJobs = nextStreamJobs;
-      const nextSnapshot = response.snapshot;
+      const nextSnapshot = unchanged ? snapshot : response.snapshot;
+      snapshotRevision = typeof response.revision === "string" ? response.revision : "";
+      // Streaming videos are part of the signature; with a revision it no
+      // longer reads the whole queue.
       const nextSignature = snapshotSignature(nextSnapshot);
       snapshot = nextSnapshot;
       setError("");
@@ -996,7 +1145,10 @@
       if (!response || !response.ok) {
         throw new Error(response && response.error || t("Firefox could not update the queue."));
       }
-      snapshot = response.snapshot || snapshot;
+      if (response.snapshot) {
+        snapshot = response.snapshot;
+        snapshotRevision = typeof response.revision === "string" ? response.revision : "";
+      }
       renderedSnapshotSignature = snapshotSignature(snapshot) || "";
       render();
       await refresh();
@@ -1124,6 +1276,10 @@
       t("Firefox cannot open the Downloads folder.")
     ));
     elements["reset-filters-button"].addEventListener("click", () => {
+      if (searchTimer !== null) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
       elements["search-input"].value = "";
       elements["status-filter"].value = "all";
       render();
@@ -1132,7 +1288,23 @@
       target.focus({ preventScroll: true });
     });
     elements["status-filter"].addEventListener("change", render);
-    elements["search-input"].addEventListener("input", render);
+    elements["search-input"].addEventListener("input", () => {
+      if (searchTimer !== null) {
+        clearTimeout(searchTimer);
+      }
+      searchTimer = setTimeout(() => {
+        searchTimer = null;
+        render();
+      }, SEARCH_DELAY_MS);
+    });
+    // Enter or leaving the box shows the result at once.
+    elements["search-input"].addEventListener("change", () => {
+      if (searchTimer !== null) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+        render();
+      }
+    });
     elements["pause-all-button"].addEventListener("click", () => performAction("pause", "all", ""));
     elements["resume-all-button"].addEventListener("click", () => performAction("resume", "all", ""));
     elements["cancel-pending-button"].addEventListener("click", () => performAction("cancel", "all", ""));

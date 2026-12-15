@@ -27,6 +27,7 @@
   const PRIME_ALARM = "anydownload-stream-catcher";
   const PRIME_DELAY_MS = 40 * 1000;
   const SYNC_MESSAGE = "STREAM_CATCHER_SYNC";
+  const FLUSH_MESSAGE = "STREAM_CATCHER_FLUSH";
   const URL_FILTERS = Object.freeze(["*://*/*.m3u8*", "*://*/*.mpd*"]);
   const REQUEST_TYPES = Object.freeze(["xmlhttprequest", "media", "other"]);
   const PERMISSIONS = Object.freeze({
@@ -38,6 +39,12 @@
   const MAX_URL_LENGTH = 4096;
   // Clocks of the page and of the network stack are rounded differently.
   const SAME_DOCUMENT_SLACK_MS = 1000;
+  // A live playlist is requested again every few seconds. Such a refresh only
+  // moves a known manifest's time (or its signed address), so the background
+  // writes it at most this often instead of rewriting the session store, and
+  // telling every open page, on each request. A reader asks for what is not
+  // written yet before it reads.
+  const REFRESH_WRITE_MS = 30 * 1000;
 
   function permissionRequest() {
     return { permissions: Array.from(PERMISSIONS.permissions), origins: Array.from(PERMISSIONS.origins) };
@@ -139,16 +146,23 @@
 
   // Adds one observed response to the store. Returns true when it changed.
   function record(store, details, now) {
+    return Boolean(recordChange(store, details, now));
+  }
+
+  // Like record(), but says what changed: "added" for a new manifest (or a
+  // changed kind or window), "refreshed" when only the time or the signed
+  // address of a known one moved, "" for nothing.
+  function recordChange(store, details, now) {
     if (!details || typeof details !== "object" || !Number.isInteger(details.tabId) || details.tabId < 0) {
-      return false;
+      return "";
     }
     // The Streaming video page reads playlists itself; those are not finds.
     if (fromExtensionPage(details)) {
-      return false;
+      return "";
     }
     const status = Number(details.statusCode);
     if (Number.isFinite(status) && status !== 0 && (status < 200 || status > 299)) {
-      return false;
+      return "";
     }
     let url;
     try {
@@ -156,22 +170,31 @@
       parsed.hash = "";
       url = parsed.href;
     } catch (_error) {
-      return false;
+      return "";
     }
     if (url.length > MAX_URL_LENGTH) {
-      return false;
+      return "";
     }
     const kind = Streams.manifestKind(url, headerValue(details.responseHeaders, "content-type"));
     if (!kind) {
-      return false;
+      return "";
     }
     const stamp = Number(details.timeStamp);
     const at = Number.isFinite(stamp) && stamp > 0 ? stamp : Number.isFinite(now) ? now : Date.now();
     const tabId = String(details.tabId);
     const tab = store.tabs[tabId] || { incognito: details.incognito === true, updatedAt: 0, entries: [] };
-    tab.incognito = details.incognito === true;
     const key = entryKey(url);
     const existing = tab.entries.find((entry) => entryKey(entry.url) === key);
+    if (existing && existing.kind === kind && tab.incognito === (details.incognito === true)) {
+      if (existing.url === url && at <= existing.at) {
+        return "";
+      }
+      existing.url = url;
+      existing.at = Math.max(existing.at, at);
+      tab.updatedAt = Math.max(tab.updatedAt, at);
+      return "refreshed";
+    }
+    tab.incognito = details.incognito === true;
     if (existing) {
       existing.url = url;
       existing.kind = kind;
@@ -192,7 +215,7 @@
     tab.updatedAt = Math.max(tab.updatedAt, at);
     store.tabs[tabId] = tab;
     pruneTabs(store);
-    return true;
+    return "added";
   }
 
   // The manifests caught for one tab, in the order they were first requested
@@ -225,9 +248,28 @@
     }
   }
 
+  // The catcher attached to this page, when this page is the background.
+  let attachedHere = null;
+
   async function caughtForTab(browserObject, tabId, options) {
     if (!Number.isInteger(tabId) || tabId < 0 || !browserObject || !browserObject.storage || !browserObject.storage.session) {
       return [];
+    }
+    const store = await readStore(browserObject);
+    if (!store.tabs[String(tabId)]) {
+      return [];
+    }
+    // The background may hold refreshes it has not written yet.
+    if (attachedHere && attachedHere.session === browserObject.storage.session) {
+      await attachedHere.flush();
+    } else if (browserObject.runtime && typeof browserObject.runtime.sendMessage === "function") {
+      try {
+        await browserObject.runtime.sendMessage({ type: FLUSH_MESSAGE });
+      } catch (_error) {
+        return candidatesFor(store, tabId, options);
+      }
+    } else {
+      return candidatesFor(store, tabId, options);
     }
     return candidatesFor(await readStore(browserObject), tabId, options);
   }
@@ -253,15 +295,60 @@
     let writes = Promise.resolve();
     let listening = false;
     let addedLate = false;
+    let unwritten = false;
+    let writtenAt = 0;
+    let writeTimer = null;
+
+    function write() {
+      unwritten = false;
+      writtenAt = Date.now();
+      if (writeTimer !== null) {
+        clearTimeout(writeTimer);
+        writeTimer = null;
+      }
+      return browserObject.storage.session.set({ [STORAGE_KEY]: store });
+    }
 
     function onResponse(details) {
       writes = writes.then(async () => {
         if (!store) {
           store = await readStore(browserObject);
         }
-        if (record(store, details, Date.now())) {
-          await browserObject.storage.session.set({ [STORAGE_KEY]: store });
+        const change = recordChange(store, details, Date.now());
+        if (!change) {
+          return;
         }
+        if (change === "refreshed" && Date.now() - writtenAt < REFRESH_WRITE_MS) {
+          unwritten = true;
+          if (writeTimer === null) {
+            writeTimer = setTimeout(() => {
+              writeTimer = null;
+              flush();
+            }, REFRESH_WRITE_MS);
+          }
+          return;
+        }
+        await write();
+      }).catch(() => undefined);
+      return writes;
+    }
+
+    function flush() {
+      writes = writes.then(() => (unwritten && store ? write() : undefined)).catch(() => undefined);
+      return writes;
+    }
+
+    // The last private window closed: its tabs' streams go.
+    function forgetPrivateTabs() {
+      writes = writes.then(async () => {
+        if (!store) {
+          store = await readStore(browserObject);
+        }
+        const before = Object.keys(store.tabs).length;
+        for (const [tabId, tab] of Object.entries(store.tabs)) {
+          if (tab.incognito) delete store.tabs[tabId];
+        }
+        if (Object.keys(store.tabs).length !== before) await write();
       }).catch(() => undefined);
       return writes;
     }
@@ -296,6 +383,11 @@
 
     function forget() {
       store = emptyStore();
+      unwritten = false;
+      if (writeTimer !== null) {
+        clearTimeout(writeTimer);
+        writeTimer = null;
+      }
       writes = writes.then(() => browserObject.storage.session.remove(STORAGE_KEY)).catch(() => undefined);
       return writes;
     }
@@ -330,14 +422,20 @@
     const runtime = browserObject.runtime;
     if (runtime && runtime.onMessage && typeof runtime.onMessage.addListener === "function") {
       runtime.onMessage.addListener((message) => {
+        if (message && message.type === FLUSH_MESSAGE) {
+          return flush().then(() => ({ ok: true }));
+        }
         if (!message || message.type !== SYNC_MESSAGE) {
           return undefined;
         }
         return Promise.resolve({ ok: true, listening: sync() });
       });
     }
+    attachedHere = { session: browserObject.storage && browserObject.storage.session, flush, forgetPrivateTabs };
     return {
       onResponse,
+      flush,
+      forgetPrivateTabs,
       sync,
       get listening() {
         return listening;
@@ -346,11 +444,19 @@
     };
   }
 
+  // Streams caught in private tabs, forgotten in the background page that
+  // caught them; elsewhere there is nothing to forget.
+  function forgetPrivateTabs() {
+    return attachedHere ? attachedHere.forgetPrivateTabs() : Promise.resolve();
+  }
+
   const api = Object.freeze({
+    FLUSH_MESSAGE,
     MAX_PER_TAB,
     MAX_TABS,
     MAX_URL_LENGTH,
     PRIME_ALARM,
+    REFRESH_WRITE_MS,
     REQUEST_TYPES,
     STORAGE_KEY,
     SYNC_MESSAGE,
@@ -359,10 +465,12 @@
     candidatesFor,
     caughtForTab,
     entryKey,
+    forgetPrivateTabs,
     isEnabled,
     normalizeStore,
     permissionRequest,
-    record
+    record,
+    recordChange
   });
 
   root.AnyDownloadStreamCatcher = api;

@@ -170,7 +170,18 @@ async function loadDashboard({ incognito = false, failures = new Set(), changeTr
     { id: "review-three", trackerId: "tracker-active", filename: "three.jpg", url: "https://example.test/three.jpg", mediaType: "image" }
   ]);
   let storageListener;
+  // Timers run only when a check asks for them.
+  const timers = new Map();
+  let timerId = 0;
   tracking.initialize({
+    setTimeout(callback, delay) {
+      timerId += 1;
+      timers.set(timerId, { callback, delay });
+      return timerId;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
     document,
     location: { href: `moz-extension://test/tracking/tracking.html?sourceTabId=${encodeURIComponent(sourceTabId)}` },
     frameElement: workspace ? {} : null,
@@ -220,7 +231,15 @@ async function loadDashboard({ incognito = false, failures = new Set(), changeTr
   const initialized = document.listeners.DOMContentLoaded();
   if (!deferContext) await initialized;
   await new Promise(setImmediate);
-  return { document, elements, messages, openedTabs, openedWindows, storageListener,
+  return { document, elements, messages, openedTabs, openedWindows, storageListener, timers,
+    async runTimers(delay) {
+      for (const [id, timer] of Array.from(timers)) {
+        if (timer.delay === delay) {
+          timers.delete(id);
+          await timer.callback();
+        }
+      }
+    },
     async finishLoading() { deferLoad = false; loadResolver(); await new Promise(setImmediate); },
     async finishContext() { contextResolver({ incognito }); await initialized; await new Promise(setImmediate); },
     recoverLoading() { loadError = false; },
@@ -239,17 +258,27 @@ async function testDashboardActions() {
   assert.equal(get("review-list").children.length, 3);
   assert.ok(descendants(get("review-list")).some((node) => node.textContent === "Destination: Downloads/Tracked/example"));
   assert.equal(get("review-review-one-download").textContent, "Download");
+  const items = get("review-list").children.slice();
   get("review-review-two-select").checked = true;
   get("review-review-two-select").focus();
   await get("review-review-two-select").dispatch("change");
   assert.equal(page.document.activeElement, get("review-review-two-select"), "Selection rerenders retain the focused checkbox");
+  assert.ok(get("review-list").children.every((item, index) => item === items[index]),
+    "Selecting an item keeps the inbox and its previews");
+  assert.match(get("review-status").textContent, /^1 selected\.$/);
+  assert.equal(get("download-selected-button").hidden, false);
   get("review-tracker-filter").value = "tracker-active";
   await get("review-tracker-filter").dispatch("change");
   assert.equal(get("review-list").children.length, 2);
   assert.match(get("review-status").textContent, /1 selected \(1 hidden/);
+  const filteredItems = get("review-list").children.slice();
   get("review-select-all").checked = true;
   await get("review-select-all").dispatch("change");
   assert.match(get("review-status").textContent, /3 selected/);
+  assert.ok(get("review-list").children.every((item, index) => item === filteredItems[index]),
+    "Select all keeps the inbox");
+  assert.equal(get("review-review-one-select").checked, true);
+  assert.equal(get("review-review-three-select").checked, true);
   await get("download-selected-button").dispatch("click");
   assert.deepEqual(page.messages.filter((message) => message.type === "TRACKER_REVIEW_ACTION").map((message) => message.id), ["review-one", "review-two", "review-three"]);
   assert.equal(get("review-list").children.length, 1, "A failed bulk item stays in review");
@@ -406,6 +435,8 @@ async function testUsefulTrackerStateActions() {
   const filtered = await loadDashboard({ initialReviews: [] });
   filtered.elements.get("search-input").value = "no-matching-page";
   await filtered.elements.get("search-input").dispatch("input");
+  assert.equal(filtered.elements.get("tracker-list").hidden, false, "Each key press does not redraw the list");
+  await filtered.runTimers(200);
   assert.equal(filtered.elements.get("empty-state").getAttribute("data-state"), "filtered");
   assert.equal(filtered.elements.get("reset-filters-button").hidden, false);
   assert.equal(filtered.elements.get("empty-setup").hidden, true);
@@ -546,7 +577,7 @@ async function testUkrainianText() {
 testDashboardActions().then(testStorageRefreshDuringBulkReview).then(testCompactManagerDataAndDetails)
   .then(testEmptyAndLoadFailureStates).then(testUsefulTrackerStateActions).then(testBulkActionFocus)
   .then(testUkrainianText)
-  .then(() => console.log("Tracking dashboard model and UI tests passed.")).catch((error) => {
+  .then(() => console.log("Tracking dashboard model and UI tests passed.")).then(require("./support/finished.cjs")).catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

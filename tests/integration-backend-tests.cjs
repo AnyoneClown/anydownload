@@ -76,9 +76,18 @@ async function run() {
     assert.ok(!(await response.text()).includes("do-not-leak-secret"));
     assert.equal(response.headers.get("Cache-Control"), "no-store");
   }
+  // The connection limit and an already connected server are conflicts; only a known code is passed on.
+  for (const [code, expected] of [["limit", "limit"], ["duplicate", "duplicate"], ["do-not-leak-secret", "limit"], [undefined, "limit"]]) {
+    const response = await scope.handler(request(), env, async url => url.endsWith("/user") ? json({ id: USER }) : json({ error: "do-not-leak-secret", code }, 409));
+    assert.equal(response.status, 409);
+    const answer = await response.json();
+    assert.equal(answer.code, expected);
+    assert.ok(!JSON.stringify(answer).includes("do-not-leak-secret"));
+  }
   const failed = await scope.handler(request(), env, async () => { throw new Error("secret-in-network-error"); });
   assert.equal(failed.status, 500);
   assert.ok(!(await failed.text()).includes("secret-in-network-error"));
   console.log("Integration backend checks passed (mocked Auth/Data API; no live Vault or Immich calls).");
+  require("./support/finished.cjs")();
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

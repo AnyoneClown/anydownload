@@ -417,6 +417,7 @@ function fakeFetcher(files) {
   }), [], "Private windows have no scratch storage to clean");
 
   console.log("All Streaming video page, launcher, detector and cleanup checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

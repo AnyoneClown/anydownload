@@ -856,6 +856,14 @@ html.responsive-surface .app-shell {
   cursor: default;
 }
 
+/* A tile out of view skips layout and painting until it comes near. Tiles
+   clip their content anyway; list rows let theirs overflow, so the list
+   view keeps drawing every row. */
+.image-list[data-view="grid"] .image-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 132px;
+}
+
 .thumbnail-frame {
   position: absolute;
   inset: 0;

@@ -74,7 +74,7 @@ async function main() {
       },
       storage: { local: storage(data), session: storage(temporary), onChanged: event() },
       permissions: { contains: async () => true, getAll: async () => ({ data_collection: Runtime.DATA_TYPES }), onRemoved: event() },
-      alarms: { create() {}, async clear() { return true; }, onAlarm: event() },
+      alarms: { create() {}, async clear() { return true; }, async get() { return undefined; }, onAlarm: event() },
       tabs: { onUpdated: event(), onRemoved: event() }
     };
     const runtime = Runtime.start(browser, { fetch: fetcher });
@@ -137,6 +137,7 @@ async function main() {
   assert.deepEqual((await api(`${rowPath(0)}&select=revision,payload`, tokens[0]))[0], row, "Rejected writes must leave the original row intact.");
   console.log("Live cloud sync passed: upload/pull, offline merge, deletions, privacy, RLS, CAS, payload validation, and RPC.");
   console.log("Delete both disposable auth users to remove the test rows.");
+  require("./support/finished.cjs")();
 }
 
 main().catch((error) => { console.error(error.message); process.exitCode = 1; });

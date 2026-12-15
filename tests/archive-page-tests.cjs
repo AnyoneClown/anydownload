@@ -491,7 +491,8 @@ async function exerciseRetentionTimeout() {
   assert.equal(listeners.size, 0, "A timed-out download wait must remove its listener");
 }
 
-async function runCancelledArchive({ items, maximumPartBytes }) {
+// Cancels once a fetch has started and `savedParts` archive parts were saved.
+async function runCancelledArchive({ items, maximumPartBytes, savedParts = 0 }) {
   const documentObject = new FakeDocument(ARCHIVE_ELEMENT_IDS);
   cancellationJobSequence += 1;
   const jobId = `cancel-job-${cancellationJobSequence}`;
@@ -503,6 +504,11 @@ async function runCancelledArchive({ items, maximumPartBytes }) {
     items
   };
   let downloadCount = 0;
+  let resolvePartsSaved;
+  const partsSaved = new Promise((resolve) => {
+    resolvePartsSaved = resolve;
+  });
+  if (!savedParts) resolvePartsSaved();
   let resolveFetchStarted;
   const fetchStarted = new Promise((resolve) => {
     resolveFetchStarted = resolve;
@@ -524,6 +530,7 @@ async function runCancelledArchive({ items, maximumPartBytes }) {
       async cancel() {},
       async download() {
         downloadCount += 1;
+        if (downloadCount >= savedParts) resolvePartsSaved();
         return downloadCount;
       },
       onChanged: {
@@ -559,6 +566,9 @@ async function runCancelledArchive({ items, maximumPartBytes }) {
       maximumPartBytes
     });
     await fetchStarted;
+    // Images load ahead of the archive, so a saved part is waited for.
+    await partsSaved;
+    await new Promise((resolve) => setImmediate(resolve));
     await documentObject.getElementById("cancel-button").dispatch("click");
     await pagePromise;
   } finally {
@@ -603,7 +613,8 @@ async function exerciseCancellationCopyTracksSavedParts() {
       { url: "data:image/png;base64,AA==" },
       { url: "https://images.example/pending-after-first-save.png" }
     ],
-    maximumPartBytes: oneEntryLimit
+    maximumPartBytes: oneEntryLimit,
+    savedParts: 1
   });
   assert.equal(afterFirstSave.downloadCount, 1);
   assert.equal(
@@ -766,6 +777,66 @@ async function exerciseFailedImageRetry() {
   }
 }
 
+// Three images load at once; the archive keeps their order.
+async function exerciseParallelFetches() {
+  const documentObject = new FakeDocument(ARCHIVE_ELEMENT_IDS);
+  const request = {
+    createdAt: Date.now(), folder: "parallel", incognito: false,
+    items: Array.from({ length: 7 }, (_, index) => ({ url: `https://images.example/${index}.png`, filename: `${index}.png` }))
+  };
+  const downloads = [];
+  const browserObject = {
+    storage: { session: { async get(key) { return { [key]: request }; }, async remove() {} } },
+    downloads: {
+      async download(details) { downloads.push(details); return downloads.length; },
+      onChanged: { addListener() {}, removeListener() {} },
+      async search({ id }) { return [{ id, state: "complete" }]; }
+    }
+  };
+  const originalFetch = global.fetch;
+  let inFlight = 0;
+  let peak = 0;
+  const started = [];
+  global.fetch = async (url) => {
+    started.push(url);
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    const index = Number(/(\d+)\.png$/.exec(url)[1]);
+    // Later images answer sooner, so the order must come from the archive.
+    await new Promise((resolve) => setTimeout(resolve, 2 + (7 - index) * 2));
+    inFlight -= 1;
+    if (index === 3) {
+      throw new Error("Simulated failure");
+    }
+    return {
+      ok: true, headers: { get(name) { return name === "content-type" ? "image/png" : "1"; } },
+      async arrayBuffer() { return new Uint8Array([index]).buffer; }
+    };
+  };
+  const originalBlob = global.Blob;
+  const parts = [];
+  global.Blob = class extends originalBlob {
+    constructor(chunks, options) { super(chunks, options); parts.push(chunks.slice()); }
+  };
+  try {
+    await ArchivePage.initializeArchivePage({
+      browser: browserObject, document: documentObject,
+      location: { search: "?job=parallel-job-123" }, window: { addEventListener() {} }
+    });
+  } finally {
+    global.fetch = originalFetch;
+    global.Blob = originalBlob;
+  }
+  assert.equal(peak, 3, "Three images load at once");
+  assert.equal(started.length, 7);
+  assert.equal(documentObject.getElementById("fetched-count").textContent, "6");
+  assert.equal(documentObject.getElementById("failure-count").textContent, "1");
+  const zipText = Buffer.concat(parts.flat().map((chunk) => Buffer.from(chunk.buffer || chunk))).toString("latin1");
+  const names = Array.from(zipText.matchAll(/PK\x03\x04[\s\S]{26}([0-9]\.png|anydownload-errors\.txt)/g), (match) => match[1]);
+  assert.deepEqual(names, ["0.png", "1.png", "2.png", "4.png", "5.png", "6.png", "anydownload-errors.txt"],
+    "Entries keep the selection order");
+}
+
 async function exercisePausedDownloadKeepsWaiting() {
   // Firefox reports a paused download as "interrupted" with paused: true.
   const listeners = new Set();
@@ -898,9 +969,11 @@ Promise.resolve()
   .then(exerciseCancellationCopyTracksSavedParts)
   .then(exerciseFiveHundredItemPage)
   .then(exerciseFailedImageRetry)
+  .then(exerciseParallelFetches)
   .then(exerciseUkrainianPage)
   .then(() => {
     console.log("All Archive Progress page checks passed.");
+    require("./support/finished.cjs")();
   })
   .catch((error) => {
     console.error(error);

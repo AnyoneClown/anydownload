@@ -35,8 +35,13 @@ const first = Ledger.recordCompletions(Ledger.emptyState(), [{
   mediaType: "image"
 }], { now: 100 });
 assert.equal(first.entries.length, 1);
+function findEntry(state, page, value) {
+  const siteKey = Ledger.siteKeyForUrl(page);
+  return Ledger.hydrate(state).entries.find((entry) =>
+    entry.siteKey === siteKey && entry.fingerprint === Ledger.normalizeFingerprint(value)) || null;
+}
 assert.deepEqual(
-  Ledger.findEntry(first, "https://example.test/another-page", fingerprint),
+  findEntry(first, "https://example.test/another-page", fingerprint),
   {
     siteKey: "https://example.test",
     fingerprint,
@@ -46,7 +51,7 @@ assert.deepEqual(
   }
 );
 assert.equal(
-  Ledger.findEntry(first, "https://different.test", fingerprint),
+  findEntry(first, "https://different.test", fingerprint),
   null,
   "Completed identities must stay scoped to their source website"
 );

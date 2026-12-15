@@ -1,27 +1,15 @@
 "use strict";
 
 const assert = require("assert").strict;
-const fs = require("fs");
-const path = require("path");
-const vm = require("vm");
 const { randomFillSync, randomUUID } = require("crypto");
+const { loadBackground } = require("./support/load-background.cjs");
 const Templates = require("../extension/shared/templates.js");
 const DownloadQueue = require("../extension/shared/download-queue.js");
 const I18n = require("../extension/shared/i18n.js");
 
 const QUEUE_STORAGE_KEY = "downloadQueueState:v1";
+const QUEUE_HISTORY_KEY = "downloadQueueHistory:v1";
 const DOWNLOAD_SETTINGS_KEY = "downloadSettings:v1";
-const SCRIPT_PATHS = [
-  "../extension/shared/core.js",
-  "../extension/shared/image-fetch.js",
-  "../extension/shared/telegram.js",
-  "../extension/shared/youtube.js",
-  "../extension/shared/templates.js",
-  "../extension/shared/download-ledger.js",
-  "../extension/shared/gallery.js",
-  "../extension/shared/download-queue.js",
-  "../extension/background.js"
-];
 
 function copy(value) {
   if (value === undefined) {
@@ -33,6 +21,8 @@ function copy(value) {
 function storageArea(initial = {}, options = {}) {
   const data = copy(initial);
   const setFailures = Array.isArray(options.setFailures) ? options.setFailures : [];
+  // storage.onChanged listeners, called after each write like Firefox does.
+  const listeners = options.listeners || [];
   let setCallCount = 0;
   return {
     async get(keys) {
@@ -58,7 +48,12 @@ function storageArea(initial = {}, options = {}) {
       return result;
     },
     async set(values) {
-      setCallCount += 1;
+      // The random name of the browser session (see DOWNLOAD_SESSION_KEY in
+      // background.js) is not browsing data; only other writes are counted.
+      const keys = Object.keys(values || {});
+      if (!(keys.length === 1 && keys[0] === "downloadSession:v1")) {
+        setCallCount += 1;
+      }
       const failureIndex = setFailures.findIndex((failure) =>
         typeof failure.predicate !== "function" || failure.predicate(copy(values))
       );
@@ -66,8 +61,13 @@ function storageArea(initial = {}, options = {}) {
         const [failure] = setFailures.splice(failureIndex, 1);
         throw new Error(failure.message || "Synthetic storage failure");
       }
+      const changes = {};
       for (const [key, value] of Object.entries(values || {})) {
+        changes[key] = { oldValue: copy(data[key]), newValue: copy(value) };
         data[key] = copy(value);
+      }
+      for (const listener of listeners) {
+        listener(copy(changes), options.areaName);
       }
     },
     async remove(keys) {
@@ -82,6 +82,19 @@ function storageArea(initial = {}, options = {}) {
       return setCallCount;
     }
   };
+}
+
+// The queue as stored: running work in QUEUE_STORAGE_KEY, finished jobs in
+// QUEUE_HISTORY_KEY, merged in creation order like the background reads it.
+function storedQueue(dump) {
+  const running = dump[QUEUE_STORAGE_KEY];
+  const finished = dump[QUEUE_HISTORY_KEY];
+  if (!running && !finished) {
+    return undefined;
+  }
+  const jobs = [...(finished ? finished.jobs : []), ...(running ? running.jobs : [])]
+    .sort((left, right) => left.createdAt - right.createdAt);
+  return { ...(running || {}), jobs };
 }
 
 function activeAndPaused(snapshot) {
@@ -101,8 +114,9 @@ async function waitFor(predicate, message, timeoutMs = 1500) {
 
 function createHarness(options = {}) {
   const localSetFailures = [];
-  const local = storageArea(options.local, { setFailures: localSetFailures });
-  const session = storageArea(options.session);
+  const storageListeners = [];
+  const local = storageArea(options.local, { setFailures: localSetFailures, listeners: storageListeners, areaName: "local" });
+  const session = storageArea(options.session, { listeners: storageListeners, areaName: "session" });
   const messageListeners = [];
   const downloadChangeListeners = [];
   const startupListeners = [];
@@ -158,6 +172,7 @@ function createHarness(options = {}) {
         }
         downloads.set(id, {
           id,
+          incognito: Boolean(details.incognito),
           url: details.url,
           filename: `/Users/tester/Downloads/${details.filename}`,
           state: "in_progress",
@@ -248,7 +263,15 @@ function createHarness(options = {}) {
         }
       }
     },
-    storage: { local, session },
+    storage: {
+      local,
+      session,
+      onChanged: {
+        addListener(listener) {
+          storageListeners.push(listener);
+        }
+      }
+    },
     alarms: {
       create(name, details) {
         alarms.set(name, { name, ...copy(details) });
@@ -379,18 +402,10 @@ function createHarness(options = {}) {
     }
   }
 
-  const context = {
+  const globals = {
     AbortController: AbortControllerFixture,
-    AnyDownloadI18n: I18n,
     Blob: options.nativeBlob ? Blob : BlobFixture,
-    TextDecoder,
-    TextEncoder,
     URL: TestURL,
-    Uint8Array,
-    atob(value) {
-      return Buffer.from(value, "base64").toString("binary");
-    },
-    browser,
     clearTimeout: trackedClearTimeout,
     console,
     Date: ShiftedDate,
@@ -405,34 +420,33 @@ function createHarness(options = {}) {
       : async () => {
           throw new Error("Unexpected fetch");
         },
-    setTimeout: trackedSetTimeout,
-    ...(options.contextExtras || {})
+    setTimeout: trackedSetTimeout
   };
-  vm.createContext(context);
-  const scriptPaths = SCRIPT_PATHS.slice(0, -1)
-    .concat(options.extraScripts || [], SCRIPT_PATHS.slice(-1));
-  for (const relativePath of scriptPaths) {
-    vm.runInContext(
-      fs.readFileSync(path.resolve(__dirname, relativePath), "utf8"),
-      context,
-      { filename: path.basename(relativePath) }
-    );
-    if (relativePath.endsWith("/download-queue.js")) {
-      const model = context.ImageDownloaderDownloadQueue;
-      context.ImageDownloaderDownloadQueue = {
-        ...model,
-        hydrate(...args) {
-          queueHydrationCalls += 1;
-          return model.hydrate(...args);
-        }
-      };
+  loadBackground({
+    browser,
+    globals,
+    // Cloud sync answers messages of its own; these checks need the queue's
+    // listener only. `contextExtras` replace modules (a Ukrainian dictionary)
+    // or add page globals (DOMParser) before background.js starts.
+    overrides: { AnyDownloadCloudRuntime: null, ...(options.contextExtras || {}) },
+    afterScript(file, context) {
+      if (file === "shared/download-queue.js") {
+        const model = context.ImageDownloaderDownloadQueue;
+        context.ImageDownloaderDownloadQueue = {
+          ...model,
+          hydrate(...args) {
+            queueHydrationCalls += 1;
+            return model.hydrate(...args);
+          }
+        };
+      }
     }
-  }
+  });
 
   async function send(message) {
     assert.equal(messageListeners.length, 1, "Background must install one message listener");
     // Copy the answer out of the background's realm so deep comparisons work.
-    return copy(await messageListeners[0](copy(message), {}));
+    return copy(await messageListeners[0](copy(message), { url: "moz-extension://anydownload/popup/popup.html" }));
   }
 
   async function emitDownloadChange(id, delta) {
@@ -779,10 +793,11 @@ async function testYouTubeProviderReferencesStayDurableAndRefreshOnRetry() {
   });
   assert.equal(accepted.ok, true);
   assert.equal(accepted.queued, 1);
+  await waitFor(() => harness.downloadCalls.length === 1, "The resolved YouTube file starts");
   assert.equal(fetchCalls.length, 1, "A claimed YouTube task must resolve one fresh direct URL");
   assert.equal(harness.downloadCalls[0].url, resolvedUrls[0]);
 
-  let stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+  let stored = storedQueue(harness.local.dump());
   const durableUrl = new URL(stored.jobs[0].tasks[0].url);
   assert.equal(durableUrl.origin, "https://www.youtube.com");
   assert.equal(durableUrl.pathname, "/watch");
@@ -804,7 +819,7 @@ async function testYouTubeProviderReferencesStayDurableAndRefreshOnRetry() {
     error: "NETWORK_FAILED"
   });
   await waitFor(() => {
-    const state = harness.local.dump()[QUEUE_STORAGE_KEY];
+    const state = storedQueue(harness.local.dump());
     return state && state.jobs[0].tasks[0].status === "interrupted";
   }, "The interrupted YouTube download must become retryable");
 
@@ -818,10 +833,11 @@ async function testYouTubeProviderReferencesStayDurableAndRefreshOnRetry() {
     incognito: false
   });
   assert.equal(retried.ok, true);
+  await waitFor(() => harness.downloadCalls.length === 2, "The retried YouTube file starts");
   assert.equal(fetchCalls.length, 2, "Retry must re-resolve instead of reusing an expiring media URL");
   assert.equal(harness.downloadCalls.length, 2);
   assert.equal(harness.downloadCalls[1].url, resolvedUrls[1]);
-  stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+  stored = storedQueue(harness.local.dump());
   assert.equal(stored.jobs[0].tasks[0].url, durableUrl.href);
   assert.doesNotMatch(JSON.stringify(stored), /googlevideo\.com|fresh-first|fresh-retry/);
 }
@@ -937,11 +953,14 @@ async function testStorageFailuresDoNotCorruptSchedulerState() {
       job.tasks.some((task) => task.status === "queued" && task.downloadId === null)
     );
   }, "Synthetic queue acceptance failure");
-  await assert.rejects(rejectedAcceptance.send({
+  const rejectedBatch = await rejectedAcceptance.send({
     type: "DOWNLOAD_BATCH",
     folder: "AnyDownload/rejected-acceptance",
     items: [{ url: "https://storage.example/rejected.jpg", filename: "rejected.jpg" }]
-  }), /queue acceptance failure/);
+  });
+  assert.equal(rejectedBatch.ok, false, "A queue that fails while storing a batch answers instead of rejecting");
+  assert.match(rejectedBatch.error, /queue acceptance failure/);
+  assert.deepEqual([rejectedBatch.queued, rejectedBatch.failed], [0, 0]);
   let dashboard = await rejectedAcceptance.send({
     type: "GET_DOWNLOAD_DASHBOARD",
     incognito: false
@@ -949,29 +968,32 @@ async function testStorageFailuresDoNotCorruptSchedulerState() {
   assert.equal(rejectedAcceptance.downloadCalls.length, 0);
   assert.equal(dashboard.snapshot.summary.total, 0, "A rejected batch must not remain cached for later startup");
 
+  // A claim is not written before Firefox accepts the download: a stored
+  // "starting" task without a download reads as queued anyway, so the pump
+  // writes once, after binding what it started.
   const beforeStart = createHarness();
   await beforeStart.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false });
-  beforeStart.failNextLocalSet((values) => {
-    const state = values[QUEUE_STORAGE_KEY];
-    return state && state.jobs.some((job) =>
-      job.tasks.some((task) => task.status === "starting" && task.downloadId === null)
-    );
-  }, "Synthetic pre-start persistence failure");
+  const writesBeforeStart = [];
+  const originalSet = beforeStart.local.set.bind(beforeStart.local);
+  beforeStart.local.set = async (values) => {
+    writesBeforeStart.push(copy(values));
+    return originalSet(values);
+  };
   const acceptedBeforeStart = await beforeStart.send({
     type: "DOWNLOAD_BATCH",
     folder: "AnyDownload/pre-start-storage-failure",
     items: [{ url: "https://storage.example/pre-start.jpg", filename: "pre-start.jpg" }]
   });
   assert.equal(acceptedBeforeStart.ok, true);
-  assert.equal(acceptedBeforeStart.queued, 1);
-  assert.match(acceptedBeforeStart.warning, /pre-start persistence failure/);
-  assert.equal(beforeStart.downloadCalls.length, 0, "No native download may start before the claim is durable");
-
+  assert.equal(beforeStart.downloadCalls.length, 1);
+  assert.equal(writesBeforeStart.some((values) => (values[QUEUE_STORAGE_KEY] || { jobs: [] }).jobs
+    .some((job) => job.tasks.some((task) => task.status === "starting"))), false,
+  "No write records an unstarted claim");
+  assert.equal(writesBeforeStart.length, 2, "Acceptance and the pump write once each");
   dashboard = await beforeStart.send({
     type: "GET_DOWNLOAD_DASHBOARD",
     incognito: false
   });
-  assert.equal(beforeStart.downloadCalls.length, 1, "A later operation must retry the rolled-back queued task");
   assert.equal(dashboard.snapshot.summary.active, 1);
   assert.equal(dashboard.snapshot.jobs[0].tasks[0].status, "in_progress");
 
@@ -996,7 +1018,7 @@ async function testStorageFailuresDoNotCorruptSchedulerState() {
   assert.equal(acceptedAfterStart.ok, true, "A durably queued batch must remain accepted after a bind write fails");
   assert.equal(acceptedAfterStart.queued, 4);
   assert.match(acceptedAfterStart.warning, /post-bind persistence failure/);
-  assert.equal(afterStart.downloadCalls.length, 1, "An accepted native download must not be started twice");
+  assert.equal(afterStart.downloadCalls.length, 3, "The pump writes once, after starting what it claimed");
   assert.equal(afterStart.createdObjectUrls.length, 1);
   assert.equal(
     afterStart.revokedObjectUrls.includes(afterStart.createdObjectUrls[0]),
@@ -1005,7 +1027,7 @@ async function testStorageFailuresDoNotCorruptSchedulerState() {
   );
 
   dashboard = await afterStart.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false });
-  assert.equal(afterStart.downloadCalls.length, 3, "Recovered work must fill only the remaining queue slots");
+  assert.equal(afterStart.downloadCalls.length, 3, "An accepted native download must not be started twice");
   assert.equal(dashboard.snapshot.summary.active, 3);
   assert.equal(dashboard.snapshot.summary.queued, 1);
   assert.equal(dashboard.snapshot.summary.failed, 0);
@@ -1013,7 +1035,7 @@ async function testStorageFailuresDoNotCorruptSchedulerState() {
     dashboard.snapshot.jobs[0].tasks.every((task) => task.status !== "starting"),
     "Unstarted claims must return to queued state when post-bind persistence fails"
   );
-  const stored = afterStart.local.dump()[QUEUE_STORAGE_KEY];
+  const stored = storedQueue(afterStart.local.dump());
   const embeddedTask = stored.jobs[0].tasks.find((task) => task.filename === "embedded.png");
   assert.equal(embeddedTask.status, "in_progress");
   assert.equal(embeddedTask.downloadId, afterStart.downloadCalls[0].id);
@@ -1047,7 +1069,7 @@ async function testMissedDownloadEventsPersistDuringDashboardReconciliation() {
   dashboard = await harness.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false });
   assert.equal(dashboard.snapshot.summary.paused, 1);
   assert.equal(dashboard.snapshot.jobs[0].tasks[0].bytesReceived, 512);
-  let stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+  let stored = storedQueue(harness.local.dump());
   assert.equal(stored.jobs[0].tasks[0].status, "paused");
   assert.equal(stored.jobs[0].tasks[0].bytesReceived, 512);
   assert.equal(stored.jobs[0].tasks[0].totalBytes, 1024);
@@ -1062,7 +1084,7 @@ async function testMissedDownloadEventsPersistDuringDashboardReconciliation() {
   assert.equal(dashboard.snapshot.summary.complete, 1);
   assert.equal(dashboard.snapshot.stats.lifetime.completed, 1);
   assert.equal(dashboard.snapshot.stats.lifetime.bytes, 1024);
-  stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+  stored = storedQueue(harness.local.dump());
   assert.equal(stored.jobs[0].tasks[0].status, "complete");
   assert.equal(stored.jobs[0].tasks[0].completedAt, endTime);
   assert.equal(stored.stats.lifetime.completed, 1);
@@ -1137,7 +1159,7 @@ async function testPauseResumeCancelRetryHistoryAndClear() {
   });
   await waitFor(
     () => {
-      const stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+      const stored = storedQueue(harness.local.dump());
       return stored && stored.stats.lifetime.completed === 1;
     },
     "Retry completion must be reflected in persisted statistics"
@@ -1148,7 +1170,7 @@ async function testPauseResumeCancelRetryHistoryAndClear() {
   assert.equal(dashboard.snapshot.stats.lifetime.completed, 1);
   assert.equal(dashboard.snapshot.stats.lifetime.cancelled, 1);
   assert.equal(dashboard.snapshot.stats.lifetime.bytes, 4096);
-  const persistedBeforeClear = harness.local.dump()[QUEUE_STORAGE_KEY];
+  const persistedBeforeClear = storedQueue(harness.local.dump());
   assert.equal(persistedBeforeClear.history.length, 1, "A finished job must be retained in history");
 
   action = await harness.send({
@@ -1351,11 +1373,11 @@ async function testTerminalMetadataReconciliation() {
   harness.searchFailures.add(downloadId);
   await harness.emitDownloadChange(downloadId, { state: "complete" });
   await waitFor(() => {
-    const stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+    const stored = storedQueue(harness.local.dump());
     return stored && stored.jobs[0].tasks[0].needsReconciliation === true;
   }, "A terminal fallback must be persisted for later metadata reconciliation");
 
-  let stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+  let stored = storedQueue(harness.local.dump());
   assert.equal(stored.stats.lifetime.completed, 1);
   assert.equal(stored.stats.lifetime.bytesDownloaded, 0);
   const nativeItem = harness.downloads.get(downloadId);
@@ -1372,7 +1394,7 @@ async function testTerminalMetadataReconciliation() {
   assert.equal(reconciled.snapshot.stats.lifetime.bytes, 8192);
   assert.equal(reconciled.snapshot.stats.today.bytes, 8192);
   assert.equal(reconciled.snapshot.jobs[0].tasks[0].filename, "final-photo.jpg");
-  stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+  stored = storedQueue(harness.local.dump());
   assert.equal(stored.jobs[0].tasks[0].needsReconciliation, false);
   assert.equal(stored.history[0].bytesDownloaded, 8192);
   assert.doesNotMatch(JSON.stringify(stored), /\/Users\/tester/);
@@ -1414,7 +1436,7 @@ async function testStartFailuresDoNotStrandQueuedItems() {
   assert.equal(dashboard.snapshot.summary.failed, 20);
   assert.equal(dashboard.snapshot.summary.active, 0);
   assert.equal(dashboard.snapshot.summary.queued, 0);
-  const persistedTasks = fullyFailing.local.dump()[QUEUE_STORAGE_KEY].jobs[0].tasks;
+  const persistedTasks = storedQueue(fullyFailing.local.dump()).jobs[0].tasks;
   assert.ok(persistedTasks.every((task) => task.status === "interrupted"));
 }
 
@@ -1450,7 +1472,7 @@ async function testFinishedDetailsMakeRoomWithoutLosingHistory() {
   });
   assert.equal(response.ok, true);
   assert.equal(response.queued, 1);
-  const stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+  const stored = storedQueue(harness.local.dump());
   assert.equal(stored.jobs.length, DownloadQueue.MAX_STORED_JOBS);
   assert.ok(!stored.jobs.some((job) => job.id === oldestJobId));
   assert.ok(stored.jobs.some((job) => job.label === "New batch"));
@@ -1498,15 +1520,15 @@ async function testLargeBatchPrunesFinishedDetailsInOnePass() {
   });
   assert.equal(response.ok, true);
   assert.equal(response.queued, 1500);
-  const stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+  const stored = storedQueue(harness.local.dump());
   assert.equal(stored.jobs.length, 71);
   assert.equal(stored.jobs.flatMap((job) => job.tasks).length, DownloadQueue.MAX_STORED_TASKS);
   assert.ok(!stored.jobs.some((job) => job.id === "job-finished-29"));
   assert.ok(stored.jobs.some((job) => job.id === "job-finished-30"));
   assert.ok(stored.history.some((item) => item.jobId === "job-finished-0"),
     "Evicted details must retain compact history");
-  assert.equal(harness.queueHydrationCalls, 3,
-    "Load both storage contexts and validate the retained queue once, regardless of jobs evicted");
+  assert.equal(harness.queueHydrationCalls, 2,
+    "Load the stored queue (the empty private one is not loaded) and validate the retained queue once, regardless of jobs evicted");
 }
 
 async function testBulkControlsAtQueueLimit() {
@@ -1662,7 +1684,7 @@ async function testProgressEventsAvoidDurableWriteAmplification() {
     "A byte-only progress event must not rewrite the full durable queue"
   );
   assert.equal(
-    harness.local.dump()[QUEUE_STORAGE_KEY].jobs[0].tasks[0].bytesReceived,
+    storedQueue(harness.local.dump()).jobs[0].tasks[0].bytesReceived,
     0,
     "Transient progress can remain in memory until reconciliation"
   );
@@ -1687,6 +1709,31 @@ async function testProgressEventsAvoidDurableWriteAmplification() {
   );
   assert.equal(dashboard.snapshot.jobs[0].tasks[0].bytesReceived, 2048, "Live byte counters still reach the dashboard");
 
+  // The Downloads page sends the revision it shows; an unchanged queue
+  // answers without a snapshot, a changed one with a new revision.
+  assert.equal(typeof dashboard.revision, "string");
+  assert.equal(typeof dashboard.snapshot.jobs[0].revision, "string");
+  const unchanged = await harness.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false, revision: dashboard.revision });
+  assert.deepEqual(unchanged, { ok: true, unchanged: true, revision: dashboard.revision });
+  const stale = await harness.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false, revision: "an-older-one" });
+  assert.equal(stale.revision, dashboard.revision);
+  assert.equal(stale.snapshot.jobs[0].revision, dashboard.snapshot.jobs[0].revision,
+    "A job copied without a visible change keeps its revision");
+  harness.downloads.get(1).bytesReceived = 3072;
+  const progressed = await harness.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false, revision: dashboard.revision });
+  assert.notEqual(progressed.revision, dashboard.revision);
+  assert.equal(progressed.snapshot.jobs[0].tasks[0].bytesReceived, 3072);
+  assert.notEqual(progressed.snapshot.jobs[0].revision, dashboard.snapshot.jobs[0].revision);
+  // A batch the page names comes as a reference until it changes.
+  const referenced = await harness.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false,
+    knownJobs: [progressed.snapshot.jobs[0].revision] });
+  assert.deepEqual(referenced.snapshot.jobs[0],
+    { id: progressed.snapshot.jobs[0].id, revision: progressed.snapshot.jobs[0].revision, same: true });
+  harness.downloads.get(1).bytesReceived = 3500;
+  const moved = await harness.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false,
+    knownJobs: [progressed.snapshot.jobs[0].revision] });
+  assert.equal(moved.snapshot.jobs[0].tasks[0].bytesReceived, 3500);
+
   await harness.emitDownloadChange(1, {
     state: "complete",
     bytesReceived: 4096,
@@ -1697,9 +1744,168 @@ async function testProgressEventsAvoidDurableWriteAmplification() {
     "A terminal event must still persist queue and ledger state immediately"
   );
   assert.equal(
-    harness.local.dump()[QUEUE_STORAGE_KEY].jobs[0].tasks[0].bytesReceived,
+    storedQueue(harness.local.dump()).jobs[0].tasks[0].bytesReceived,
     4096
   );
+}
+
+// A completed file rewrites only the running work, once; finished batches
+// and the ledger are written when a batch ends.
+async function testCompletedFilesWriteOnce() {
+  const harness = createHarness();
+  // Older finished work that a completed file must not rewrite.
+  await harness.send(batchMessage(40, "older"));
+  for (let id = 1; id <= 40; id += 1) {
+    await harness.emitDownloadChange(id, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  }
+  await waitFor(() => harness.downloadCalls.length === 40, "The older batch finishes");
+  const writes = [];
+  const originalSet = harness.local.set.bind(harness.local);
+  harness.local.set = async (values) => {
+    writes.push(Object.keys(values).sort());
+    return originalSet(values);
+  };
+  const count = 30;
+  await harness.send(batchMessage(count, "measured"));
+  const firstId = 41;
+  writes.length = 0;
+  for (let id = firstId; id < firstId + count; id += 1) {
+    await harness.emitDownloadChange(id, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  }
+  await waitFor(() => storedQueue(harness.local.dump()).jobs.every((job) => job.status === "complete"),
+    "The measured batch finishes");
+  const queueWrites = writes.filter((keys) => keys.includes(QUEUE_STORAGE_KEY)).length;
+  const historyWrites = writes.filter((keys) => keys.includes(QUEUE_HISTORY_KEY)).length;
+  const ledgerWrites = writes.filter((keys) => keys.includes("downloadLedger:v1")).length;
+  assert.ok(queueWrites <= count + 1, `One queue write per completed file (${queueWrites} for ${count})`);
+  assert.equal(historyWrites, 1, "Finished batches are written when one ends, not per file");
+  assert.equal(ledgerWrites, 1, "The ledger is written when the batch ends, not per file");
+  const stored = harness.local.dump();
+  assert.equal(stored[QUEUE_STORAGE_KEY].jobs.length, 0, "Only running work stays in the queue record");
+  assert.equal(stored[QUEUE_HISTORY_KEY].jobs.length, 2);
+  assert.equal(await mediaStatus(harness, "measured", 3), "downloaded");
+
+  // Files of a long batch reach the ledger in groups while it runs.
+  const running = createHarness();
+  await running.send(batchMessage(4, "running"));
+  await running.emitDownloadChange(1, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  assert.equal(running.local.dump()["downloadLedger:v1"], undefined, "One file of a running batch waits");
+  assert.equal(await mediaStatus(running, "running", 1), "downloaded", "The queue still marks it as downloaded");
+  await running.fireTimers(15000);
+  await waitFor(() => running.local.dump()["downloadLedger:v1"], "The ledger is written after a short delay");
+  assert.equal(running.local.dump()["downloadLedger:v1"].entries.length, 1);
+
+  // Clearing finished files writes the ledger first.
+  const clearing = createHarness();
+  await clearing.send(batchMessage(4, "clearing"));
+  await clearing.emitDownloadChange(1, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  await queueAction(clearing, "clear_completed", "all", "");
+  assert.equal(clearing.local.dump()["downloadLedger:v1"].entries.length, 1);
+}
+
+// Up to 1.35 the queue was one record; it loads as before and the next write
+// moves finished jobs to their own record. A ledger written by another
+// context (cloud sync) is read again.
+// A wake of the background page with nothing running reads only the small
+// record of running work; a record from 1.35 is split at its first load.
+async function testWakeWithoutRunningWork() {
+  const first = createHarness();
+  await first.send(batchMessage(3, "finished"));
+  for (let id = 1; id <= 3; id += 1) {
+    await first.emitDownloadChange(id, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  }
+  await waitFor(() => first.local.dump()[QUEUE_STORAGE_KEY].jobs.length === 0, "The batch is filed as finished");
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const woken = createHarness({ local: first.local.dump(), downloads: Array.from(first.downloads.values()) });
+  await settle();
+  assert.equal(woken.queueHydrationCalls, 0, "Finished jobs are not read and parsed on a wake");
+  const dashboard = await woken.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false });
+  assert.equal(dashboard.snapshot.jobs[0].counts.complete, 3, "The Downloads page still lists them");
+
+  const legacy = first.local.dump();
+  legacy[QUEUE_STORAGE_KEY] = storedQueue(legacy);
+  delete legacy[QUEUE_HISTORY_KEY];
+  const upgraded = createHarness({ local: legacy, downloads: Array.from(first.downloads.values()) });
+  await settle();
+  assert.equal(upgraded.queueHydrationCalls, 1);
+  const split = upgraded.local.dump();
+  assert.equal(split[QUEUE_STORAGE_KEY].jobs.length, 0, "An old single record is split at once");
+  assert.equal(split[QUEUE_HISTORY_KEY].jobs.length, 1);
+  const later = createHarness({ local: split, downloads: Array.from(first.downloads.values()) });
+  await settle();
+  assert.equal(later.queueHydrationCalls, 0);
+}
+
+// A Bunkr address signed more than about two hours ago cannot be signed
+// again here: the file fails at once with what to do.
+async function testExpiredBunkrLinksFailClearly() {
+  const harness = createHarness();
+  const seconds = Math.floor(Date.now() / 1000);
+  const link = (name, ex) => `https://brick.scdn.st/${name}.jpg?token=abcdEFGH1234_-&ex=${ex}`;
+  const queued = await harness.send({
+    type: "DOWNLOAD_BATCH", folder: "AnyDownload/bunkr", pageTitle: "Album", pageUrl: "https://bunkr.cr/a/AbCd1234",
+    items: [
+      { url: link("expired", seconds - 60), filename: "expired.jpg" },
+      { url: link("valid", seconds + 3600), filename: "valid.jpg" }
+    ]
+  });
+  assert.equal(queued.ok, true);
+  await waitFor(() => harness.downloadCalls.length === 1, "The valid file starts");
+  assert.match(harness.downloadCalls[0].url, /valid\.jpg/);
+  const dashboard = await harness.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false });
+  const expired = dashboard.snapshot.jobs[0].tasks.find((task) => task.filename.endsWith("expired.jpg"));
+  assert.equal(expired.status, "interrupted");
+  assert.equal(expired.error, "The Bunkr link expired. Rescan the album, then download the files again.");
+  assert.equal(expired.retryAt, 0, "An expired link is not retried automatically");
+
+  // The same parameters on another site mean nothing.
+  const other = createHarness();
+  await other.send({
+    type: "DOWNLOAD_BATCH", folder: "AnyDownload/other", pageUrl: "https://gallery.example/a/1",
+    items: [{ url: link("other", seconds - 60), filename: "other.jpg" }]
+  });
+  await waitFor(() => other.downloadCalls.length === 1, "Another site's file starts");
+}
+
+async function testQueueRecordMigrationAndLedgerCache() {
+  const first = createHarness();
+  await first.send(batchMessage(2, "legacy"));
+  await first.emitDownloadChange(1, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  await first.emitDownloadChange(2, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  await first.send(batchMessage(4, "active"));
+  const legacy = first.local.dump();
+  legacy[QUEUE_STORAGE_KEY] = storedQueue(legacy);
+  delete legacy[QUEUE_HISTORY_KEY];
+  const legacyJobs = legacy[QUEUE_STORAGE_KEY].jobs.map((job) => job.id);
+  const upgraded = createHarness({ local: legacy, downloads: Array.from(first.downloads.values()) });
+  const before = await upgraded.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false });
+  assert.deepEqual(before.snapshot.jobs.map((job) => job.id).sort(), legacyJobs.slice().sort());
+  await upgraded.emitDownloadChange(3, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  const stored = upgraded.local.dump();
+  assert.deepEqual(stored[QUEUE_HISTORY_KEY].jobs.map((job) => job.id), [legacyJobs[0]]);
+  assert.deepEqual(stored[QUEUE_STORAGE_KEY].jobs.map((job) => job.id), [legacyJobs[1]]);
+  assert.deepEqual(storedQueue(stored).jobs.map((job) => job.id), legacyJobs, "Creation order is kept");
+  const after = await upgraded.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false });
+  assert.deepEqual(after.snapshot.jobs.map((job) => job.id), before.snapshot.jobs.map((job) => job.id));
+
+  // The ledger is cached between lookups, and a write by another context
+  // replaces the cached copy.
+  assert.equal(await mediaStatus(upgraded, "other", 1), "new");
+  const reads = [];
+  const originalGet = upgraded.local.get.bind(upgraded.local);
+  upgraded.local.get = async (keys) => {
+    reads.push(keys);
+    return originalGet(keys);
+  };
+  assert.equal(await mediaStatus(upgraded, "other", 1), "new");
+  assert.equal(reads.filter((keys) => String(keys).includes("downloadLedger")).length, 0, "A cached ledger is not read again");
+  const DownloadLedger = require("../extension/shared/download-ledger.js");
+  await upgraded.local.set({ "downloadLedger:v1": DownloadLedger.recordCompletions(DownloadLedger.emptyState(), [{
+    siteKey: "https://other.example",
+    fingerprint: DownloadLedger.mediaFingerprint({ url: "https://cdn.other.example/1.jpg" }),
+    filename: "other-1.jpg"
+  }]) });
+  assert.equal(await mediaStatus(upgraded, "other", 1), "downloaded", "A foreign ledger write is seen");
 }
 
 async function testCompletedDownloadLedgerAndStatusLookup() {
@@ -1784,7 +1990,8 @@ async function testTelegramSourceTransfer() {
   const result = await harness.send({ type: "DOWNLOAD_BATCH", pageUrl: page,
     folder: "Telegram", items: [{ url: source, filename: "photo.jpg", mediaType: "image" }] });
   assert.equal(result.ok, true);
-  assert.equal(harness.downloadCalls.length, 1);
+  // The transfer runs outside the queue lock; the download follows it.
+  await waitFor(() => harness.downloadCalls.length === 1, "The transferred file starts");
   assert.equal(harness.downloadCalls[0].url, harness.createdObjectUrls[0]);
   assert.notEqual(harness.downloadCalls[0].url, source, "Firefox must receive an extension-owned blob");
   assert.equal(harness.revokedObjectUrls.length, 0, "Retain bytes until native completion");
@@ -1793,10 +2000,58 @@ async function testTelegramSourceTransfer() {
   assert.deepEqual(harness.revokedObjectUrls, harness.createdObjectUrls);
 }
 
+// A slow Telegram transfer runs outside the queue lock: other queue work
+// answers meanwhile, and a file paused, resumed and claimed again during the
+// transfer starts once.
+async function testSlowTransferDoesNotHoldTheQueue() {
+  const harness = createHarness({ nativeBlob: true });
+  const page = "https://web.telegram.org/k/#-123";
+  const source = (index) => `blob:https://web.telegram.org/01234567-abcd-1234-abcd-01234567890${index}`;
+  harness.browser.tabs.query = async () => [{ id: 77, url: page, incognito: false }];
+  harness.browser.tabs.get = async (id) => ({ id, url: page, incognito: false });
+  const bytes = Buffer.from([0xff, 0xd8, 0xff, 1, 2, 3]);
+  const transfers = [];
+  harness.browser.scripting.executeScript = (options) => new Promise((resolve) => {
+    transfers.push({ url: options.args[0], release: () => resolve([{ result: {
+      data: bytes.toString("base64"), total: bytes.length, type: "image/jpeg"
+    } }]) });
+  });
+  const accepted = await harness.send({ type: "DOWNLOAD_BATCH", pageUrl: page, folder: "Telegram",
+    items: [{ url: source(1), filename: "one.jpg", mediaType: "image" }] });
+  assert.equal(accepted.ok, true, "Adding files does not wait for a transfer");
+  await waitFor(() => transfers.length === 1, "The transfer starts");
+  const dashboard = await dashboardOf(harness);
+  assert.equal(dashboard.summary.active, 1, "The file being transferred keeps its slot");
+  const taskId = dashboard.jobs[0].tasks[0].id;
+  assert.equal((await queueAction(harness, "pause", "task", taskId)).ok, true,
+    "Pausing answers while the transfer runs");
+  assert.equal((await queueAction(harness, "resume", "task", taskId)).ok, true);
+  await waitFor(() => transfers.length === 2, "The file claimed again transfers again");
+  transfers[0].release();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.downloadCalls.length, 0, "An outdated claim does not start the file");
+  transfers[1].release();
+  await waitFor(() => harness.downloadCalls.length === 1, "The current claim starts the file");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.downloadCalls.length, 1, "The file starts once");
+
+  // A file cancelled during its transfer does not start.
+  const second = await harness.send({ type: "DOWNLOAD_BATCH", pageUrl: page, folder: "Telegram",
+    items: [{ url: source(2), filename: "two.jpg", mediaType: "image" }] });
+  assert.equal(second.ok, true);
+  await waitFor(() => transfers.length === 3, "The second transfer starts");
+  const secondTask = (await dashboardOf(harness)).jobs.find((job) => job.tasks[0].filename === "two.jpg").tasks[0];
+  await queueAction(harness, "cancel", "task", secondTask.id);
+  transfers[2].release();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(harness.downloadCalls.length, 1, "A cancelled file does not start");
+  assert.equal(harness.revokedObjectUrls.length, harness.createdObjectUrls.length - 1,
+    "Bytes of transfers that were not used are released");
+}
+
 async function testTrackerRunKeepsConcurrentPauseAndDeletion() {
   let onFetch = null;
   const harness = createHarness({
-    extraScripts: ["../extension/shared/filters.js", "../extension/shared/tracker.js"],
     fetch: async (url) => {
       if (onFetch) {
         await onFetch();
@@ -1889,6 +2144,63 @@ async function testStaleDownloadIdsFromEarlierSessionsAreNotTrusted() {
   assert.equal(dashboard.snapshot.summary.complete, 1);
 }
 
+// Firefox numbers downloads from 1 again after a restart. A finished normal
+// task that still holds id 1 must not take the events of a new private
+// download with that id.
+async function testStaleNormalIdsDoNotSwallowPrivateDownloads() {
+  const first = createHarness();
+  await first.send({ type: "DOWNLOAD_BATCH", folder: "AnyDownload/old", items: [
+    { url: "https://old.example/a.jpg", filename: "a.jpg" },
+    { url: "https://old.example/b.jpg", filename: "b.jpg" }
+  ] });
+  for (const call of first.downloadCalls) {
+    await first.emitDownloadChange(call.id, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  }
+  const before = await first.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false });
+  assert.deepEqual(before.snapshot.jobs[0].tasks.map((task) => [task.status, task.downloadId]),
+    [["complete", 1], ["complete", 2]]);
+
+  const second = createHarness({ local: first.local.dump() });
+  await second.send({ type: "DOWNLOAD_BATCH", incognito: true, folder: "AnyDownload/private", items:
+    [1, 2, 3, 4].map((index) => ({ url: `https://priv.example/secret-${index}.jpg`, filename: `secret-${index}.jpg` })) });
+  assert.deepEqual(second.downloadCalls.map((call) => [call.id, call.incognito]), [[1, true], [2, true], [3, true]]);
+  await second.emitDownloadChange(1, { state: "complete", bytesReceived: 9, totalBytes: 9 });
+  await waitFor(() => second.downloadCalls.length === 4, "The private queue must start its next file");
+  const privateQueue = await second.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: true });
+  assert.equal(privateQueue.snapshot.summary.complete, 1, "The private download completes its own task");
+  const stored = storedQueue(second.local.dump());
+  assert.doesNotMatch(JSON.stringify(second.local.dump()), /secret/, "No private file name reaches storage.local");
+  assert.deepEqual(stored.jobs[0].tasks.map((task) => [task.status, task.filename]),
+    [["complete", "a.jpg"], ["complete", "b.jpg"]]);
+  const normal = await second.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false });
+  assert.deepEqual(normal.snapshot.jobs[0].tasks.map((task) => task.downloadId), [null, null],
+    "Ids of an earlier browser session are not offered for Show");
+  assert.deepEqual(privateQueue.snapshot.jobs[0].tasks.map((task) => task.downloadId).slice(0, 3), [1, 2, 3]);
+
+  // The same browser session after the background restarted: the session
+  // name is kept, so a running download keeps receiving its events.
+  const resumed = createHarness({
+    local: second.local.dump(),
+    session: second.session.dump(),
+    downloads: Array.from(second.downloads.values())
+  });
+  await resumed.emitDownloadChange(2, { state: "complete", bytesReceived: 9, totalBytes: 9 });
+  const afterRestart = await resumed.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: true });
+  assert.equal(afterRestart.snapshot.summary.complete, 2);
+  assert.equal(afterRestart.snapshot.jobs[0].tasks[1].downloadId, 2);
+
+  // A download that Firefox lists without the routing hint still finds its
+  // own queue, and never a finished task of the other one.
+  const unknownRoute = createHarness({ local: first.local.dump() });
+  await unknownRoute.send({ type: "DOWNLOAD_BATCH", incognito: true, folder: "AnyDownload/private", items: [
+    { url: "https://priv.example/hidden.jpg", filename: "hidden.jpg" }] });
+  delete unknownRoute.downloads.get(1).incognito;
+  const fresh = createHarness({ local: unknownRoute.local.dump(), session: unknownRoute.session.dump(),
+    downloads: Array.from(unknownRoute.downloads.values()) });
+  await fresh.emitDownloadChange(1, { state: "complete", bytesReceived: 3, totalBytes: 3 });
+  assert.doesNotMatch(JSON.stringify(fresh.local.dump()), /hidden/);
+}
+
 async function testPausedObjectUrlDownloadsKeepTheirSource() {
   const harness = createHarness();
   await harness.send({
@@ -1929,7 +2241,6 @@ async function testTrackerFollowsSameSiteRedirectsOnly() {
   let finalUrl = "";
   const html = "<title>Redirected gallery</title>";
   const harness = createHarness({
-    extraScripts: ["../extension/shared/filters.js", "../extension/shared/tracker.js"],
     contextExtras: {
       DOMParser: class {
         parseFromString() {
@@ -2085,7 +2396,7 @@ async function testTransientFailuresRetryAutomatically() {
   assert.equal(await mediaStatus(harness, "retry", 1), "queued",
     "The manager must not show the media as failed while a retry is pending");
 
-  const stored = harness.local.dump()[QUEUE_STORAGE_KEY];
+  const stored = storedQueue(harness.local.dump());
   assert.equal(stored.jobs[0].tasks[0].retryAt, waiting.retryAt, "The retry time is durable state");
   assert.equal(stored.jobs[0].tasks[0].autoRetries, 1);
   assert.equal(stored.history.length, 0);
@@ -2336,8 +2647,8 @@ async function testCancellingAWaitingRetryCancelsIt() {
   await interrupt(privateWindow, 1, "NETWORK_FAILED");
   assert.ok(privateWindow.alarms.has(PRIVATE_RETRY_ALARM));
   assert.equal(privateWindow.alarms.has(RETRY_ALARM), false);
-  assert.equal(privateWindow.session.dump()[QUEUE_STORAGE_KEY].jobs[0].tasks[0].autoRetries, 1);
-  assert.equal(privateWindow.local.dump()[QUEUE_STORAGE_KEY], undefined);
+  assert.equal(storedQueue(privateWindow.session.dump()).jobs[0].tasks[0].autoRetries, 1);
+  assert.equal(storedQueue(privateWindow.local.dump()), undefined);
   privateWindow.advanceTime(6000);
   await privateWindow.fireAlarm(PRIVATE_RETRY_ALARM);
   assert.equal(privateWindow.downloadCalls.length, 2);
@@ -2534,7 +2845,7 @@ async function testCompletionNotifications() {
     "A notification carries counts only: no page title, URL or file name"
   );
   const stored = harness.local.dump();
-  assert.equal(stored[QUEUE_STORAGE_KEY].jobs[0].completionNotified, true,
+  assert.equal(storedQueue(stored).jobs[0].completionNotified, true,
     "That the batch was announced is durable state");
 
   // Later polls, status lookups and events never repeat it.
@@ -2562,7 +2873,7 @@ async function testCompletionNotifications() {
   assert.equal(harness.createdTabs.length, 1);
 
   // Retrying the failed file reopens the batch; its end is announced again.
-  await queueAction(harness, "retry", "job", stored[QUEUE_STORAGE_KEY].jobs[0].id);
+  await queueAction(harness, "retry", "job", storedQueue(stored).jobs[0].id);
   assert.equal(harness.downloadCalls.length, 4);
   await harness.emitDownloadChange(4, { state: "complete", bytesReceived: 10, totalBytes: 10 });
   await waitFor(() => harness.notifications.length === 2, "A retried batch is announced when it finishes again");
@@ -2584,7 +2895,10 @@ async function testCompletionNotifications() {
   assert.deepEqual(wokenAgain.notifications, []);
 
   // A batch stored as finished by a version without notifications is old news.
+  // Versions up to 1.35 kept every job in one record.
   const legacy = woken.local.dump();
+  legacy[QUEUE_STORAGE_KEY] = storedQueue(legacy);
+  delete legacy[QUEUE_HISTORY_KEY];
   delete legacy[QUEUE_STORAGE_KEY].jobs[0].completionNotified;
   const upgraded = createHarness({ local: legacy, downloads: finishedDownloads });
   await dashboardOf(upgraded);
@@ -2618,7 +2932,7 @@ async function testCompletionNotifications() {
   await silenced.emitDownloadChange(2, { state: "complete" });
   await dashboardOf(silenced);
   assert.deepEqual(silenced.notifications, []);
-  assert.equal(silenced.local.dump()[QUEUE_STORAGE_KEY].jobs[0].completionNotified, true);
+  assert.equal(storedQueue(silenced.local.dump()).jobs[0].completionNotified, true);
   await setDownloadSettings(silenced, { notifyOnComplete: true });
   await dashboardOf(silenced);
   assert.deepEqual(silenced.notifications, [], "Enabling notifications must not announce old batches");
@@ -2657,8 +2971,8 @@ async function testCompletionNotifications() {
   await waitFor(() => privateWindow.notifications.length === 1, "A private batch is announced with counts only");
   assert.match(privateWindow.notifications[0].id, /^anydownload-downloads:private:[A-Za-z0-9._-]+$/);
   assert.doesNotMatch(JSON.stringify(privateWindow.notifications), /Secret|private-notice|\.jpg|https?:/);
-  assert.equal(privateWindow.session.dump()[QUEUE_STORAGE_KEY].jobs[0].completionNotified, true);
-  assert.equal(privateWindow.local.dump()[QUEUE_STORAGE_KEY], undefined,
+  assert.equal(storedQueue(privateWindow.session.dump()).jobs[0].completionNotified, true);
+  assert.equal(storedQueue(privateWindow.local.dump()), undefined,
     "Announcing a private batch must not write normal storage");
   await privateWindow.clickNotification(privateWindow.notifications[0].id);
   assert.deepEqual(privateWindow.createdTabs, [{
@@ -2713,7 +3027,7 @@ async function testCompletionNotifications() {
   await android.emitDownloadChange(2, { state: "complete" });
   const androidSnapshot = await dashboardOf(android);
   assert.equal(androidSnapshot.summary.complete, 2);
-  assert.equal(android.local.dump()[QUEUE_STORAGE_KEY].jobs[0].completionNotified, true);
+  assert.equal(storedQueue(android.local.dump()).jobs[0].completionNotified, true);
 }
 
 async function testClearHistoryAction() {
@@ -2759,9 +3073,9 @@ async function testClearHistoryAction() {
   assert.deepEqual(cleared.snapshot.jobs[0].tasks, activeBefore.tasks,
     "Active, paused, queued and retry-pending files are untouched");
   assert.equal(JSON.stringify(cleared.snapshot.stats), statsBefore, "Statistics are kept");
-  const storedQueue = harness.local.dump()[QUEUE_STORAGE_KEY];
-  assert.deepEqual(storedQueue.history, []);
-  assert.equal(storedQueue.jobs.length, 1);
+  const queueAfterClear = storedQueue(harness.local.dump());
+  assert.deepEqual(queueAfterClear.history, []);
+  assert.equal(queueAfterClear.jobs.length, 1);
   assert.equal(JSON.stringify(harness.local.dump()["downloadLedger:v1"]), ledgerBefore,
     "The completed-download ledger is not touched");
   assert.equal(await mediaStatus(harness, "done", 1), "downloaded",
@@ -2775,11 +3089,11 @@ async function testClearHistoryAction() {
   // Each context clears only its own history.
   let privateSnapshot = await dashboardOf(harness, true);
   assert.deepEqual(privateSnapshot.jobs.map((job) => job.label), ["Secret private-done album"]);
-  assert.equal(harness.session.dump()[QUEUE_STORAGE_KEY].history.length, 1);
+  assert.equal(storedQueue(harness.session.dump()).history.length, 1);
   const privateCleared = await queueAction(harness, "clear_history", "all", "", true);
   assert.equal(privateCleared.ok, true);
   assert.deepEqual(privateCleared.snapshot.jobs, []);
-  assert.deepEqual(harness.session.dump()[QUEUE_STORAGE_KEY].history, []);
+  assert.deepEqual(storedQueue(harness.session.dump()).history, []);
   snapshot = await dashboardOf(harness);
   assert.deepEqual(snapshot.jobs.map((job) => job.label), ["Secret active album"]);
   privateSnapshot = await dashboardOf(harness, true);
@@ -2810,9 +3124,15 @@ async function testClearHistoryAction() {
 (async () => {
   await testTrackerFollowsSameSiteRedirectsOnly();
   await testStaleDownloadIdsFromEarlierSessionsAreNotTrusted();
+  await testStaleNormalIdsDoNotSwallowPrivateDownloads();
+  await testCompletedFilesWriteOnce();
+  await testQueueRecordMigrationAndLedgerCache();
   await testPausedObjectUrlDownloadsKeepTheirSource();
   await testTrackerRunKeepsConcurrentPauseAndDeletion();
   await testTelegramSourceTransfer();
+  await testSlowTransferDoesNotHoldTheQueue();
+  await testWakeWithoutRunningWork();
+  await testExpiredBunkrLinksFailClearly();
   const galleries = createHarness();
   const galleryMessage = { type: "SITE_GALLERY", siteKey: "https://gallery.test", epoch: 0 };
   await Promise.all(["first", "second"].map((name) => galleries.send({
@@ -2860,6 +3180,7 @@ async function testClearHistoryAction() {
   await testCompletionNotifications();
   await testClearHistoryAction();
   console.log("All background queue integration checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

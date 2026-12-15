@@ -376,6 +376,7 @@ Promise.resolve()
   .then(exerciseShortcuts)
   .then(() => {
     console.log("All Settings page checks passed.");
+    require("./support/finished.cjs")();
   })
   .catch((error) => {
     console.error(error);

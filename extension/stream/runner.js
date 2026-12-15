@@ -323,6 +323,41 @@
     };
   }
 
+  // Refuses, before anything is downloaded, a quality that cannot fit:
+  // larger than the output limit (`limit`), or, with a temporary file
+  // (`scratch`), than the free space the browser reports. An estimate from
+  // the average bitrate is close; one from the peak bitrate can be about
+  // twice the real size, so only half of it is held against the limits.
+  async function checkEstimatedSize(navigatorObject, option, limit, scratch) {
+    const estimate = option && option.estimate;
+    if (!estimate || !(estimate.bytes > 0)) {
+      return;
+    }
+    const bytes = estimate.exact ? estimate.bytes : estimate.bytes / 2;
+    if (bytes > limit) {
+      fail("too-large", t("This video is about {size}, more than the {limit} limit.", {
+        size: Streams.formatBytes(bytes), limit: Streams.formatBytes(limit)
+      }));
+    }
+    if (!scratch || !navigatorObject || !navigatorObject.storage || typeof navigatorObject.storage.estimate !== "function") {
+      return;
+    }
+    let free = Infinity;
+    try {
+      const storage = await navigatorObject.storage.estimate();
+      if (Number.isFinite(storage && storage.quota) && Number.isFinite(storage && storage.usage)) {
+        free = Math.max(0, storage.quota - storage.usage);
+      }
+    } catch (_error) {
+      // Without an answer the write itself reports a full disk.
+    }
+    if (bytes > free) {
+      fail("too-large", t("This video needs about {size} of free disk space for its temporary file, but only {free} is available.", {
+        size: Streams.formatBytes(bytes), free: Streams.formatBytes(free)
+      }));
+    }
+  }
+
   // Waits until Firefox has finished (or given up on) a download.
   function waitForDownload(downloadsApi, downloadId, signal) {
     return new Promise((resolve) => {
@@ -521,6 +556,8 @@
         // No scratch storage (private windows): build the file in memory.
         work.sink = Pipeline.createMemorySink(LIMITS.MAX_MEMORY_OUTPUT_BYTES);
       }
+      await checkEstimatedSize(navigatorObject, option,
+        fragmented ? LIMITS.MAX_MEMORY_OUTPUT_BYTES : LIMITS.MAX_OUTPUT_BYTES, !fragmented);
       // From here on the job is listed on the Downloads page. The lock tells
       // that page somebody is still working on it.
       if (StreamJobs && navigatorObject && navigatorObject.locks && typeof navigatorObject.locks.request === "function") {
@@ -634,6 +671,7 @@
   }
 
   const api = Object.freeze({
+    checkEstimatedSize,
     createJobReporter,
     createScratchSink,
     describeError,

@@ -135,5 +135,6 @@ async function checkCallback() {
   assert.equal(response.headers.get("Content-Type"), "text/plain; charset=utf-8");
   assert.doesNotMatch(await response.text(), /secret/);
   console.log("Cloud sync model and callback tests passed.");
+  require("./support/finished.cjs")();
 }
 checkCallback().catch((error) => { console.error(error); process.exitCode = 1; });

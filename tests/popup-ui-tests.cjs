@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { loadManager, rerunManager } = require("./support/load-manager.cjs");
 const Core = require("../extension/shared/core.js");
 const Filters = require("../extension/shared/filters.js");
 const Templates = require("../extension/shared/templates.js");
@@ -14,7 +15,6 @@ const MeasuredTemplates = {
   render(...args) { templateCalls.render += 1; return Templates.render(...args); }
 };
 const Immich = require("../extension/shared/immich.js");
-const Integrations = require("../extension/shared/integrations.js");
 const integrationOwner = "11111111-1111-4111-8111-111111111111";
 const integrationConnection = {
   id: "22222222-2222-4222-8222-222222222222", provider: "immich",
@@ -121,6 +121,9 @@ const previewSession = {};
 const openedTabs = [];
 const settingsMessages = [];
 const downloadMessages = [];
+// What was handed to the background before a permission prompt, and the prompts.
+const followUps = [];
+let followUpStarted = false;
 const Telegram = require("../extension/shared/telegram.js");
 const telegramTransfers = [];
 const revokedPreviews = [];
@@ -132,22 +135,10 @@ const telegramApi = { ...Telegram, transfer: async (_browser, task, incognito, _
   if (signal.aborted) throw new Error("cancelled");
   return new Blob(["fixture"], { type: "video/mp4" });
 } };
-const context = vm.createContext({
-  URL: PreviewURL, URLSearchParams, console, AbortController,
-  AnyDownloadTelegram: telegramApi, ImageDownloaderImageFetch: { mediaBlob() {} },
+const globals = {
+  URL: PreviewURL, URLSearchParams, console, AbortController, TextEncoder, TextDecoder, Blob,
   crypto: require("node:crypto").webcrypto,
   location: { href: "moz-extension://test/popup/popup.html?sourceTabId=7" },
-  ImageDownloaderCore: Core,
-  ImageDownloaderFilters: Filters,
-  ImageDownloaderTemplates: MeasuredTemplates,
-  ImageDownloaderImmich: PickerImmich,
-  AnyDownloadIntegrations: Integrations,
-  AnyDownloadTracker: require("../extension/shared/tracker.js"),
-  AnyDownloadGallery: require("../extension/shared/gallery.js"),
-  AnyDownloadVariants: require("../extension/shared/variants.js"),
-  AnyDownloadI18n: require("../extension/shared/i18n.js"),
-  ImageDownloaderInstagram: require("../extension/shared/instagram.js"),
-  AnyDownloadStoryPrivacy: require("../extension/shared/story-privacy.js"),
   setTimeout: () => 1, clearTimeout() {}, addEventListener() {},
   browser: {
     storage: {
@@ -167,12 +158,16 @@ const context = vm.createContext({
           if (message.action === "credential") return { ok: true, ownerId: integrationOwner,
             connection: integrationConnection, apiKey: "test-key" };
         }
+        if (message.type === "PERMISSION_FOLLOW_UP") {
+          followUps.push(message);
+          return { ok: true, started: message.action === "claim" && followUpStarted };
+        }
         if (message.type === "DOWNLOAD_BATCH") {
           downloadMessages.push(message);
           return { ok: true, queued: message.items.length, failed: 0, total: message.items.length };
         }
         if (message.type === "GET_MEDIA_DOWNLOAD_STATUS") return {
-          ok: true, statuses: message.items.map(() => ({ status: "new" }))
+          ok: true, statuses: message.fingerprints.map(() => ({ status: "new" }))
         };
         if (message.type === "GET_DOWNLOAD_DASHBOARD") return { ok: true, snapshot: { summary: {} } };
         settingsMessages.push(message);
@@ -183,7 +178,8 @@ const context = vm.createContext({
       }
     },
     tabs: { create: async properties => openedTabs.push(properties), getCurrent: async () => ({ incognito: false }) },
-    permissions: { request: async () => true, contains: async () => true, onRemoved: browserEvent() }
+    permissions: { request: async details => { followUps.push({ action: "request", details }); return true; },
+      contains: async () => true, onRemoved: browserEvent() }
   },
   document: {
     documentElement: new Element(),
@@ -198,21 +194,19 @@ const context = vm.createContext({
     querySelector: () => null,
     addEventListener(name, callback) { this.listeners[name] = callback; }
   }
+};
+// The real manager, whose DOMContentLoaded never fires here: no page scan
+// starts, and the checks call its functions directly.
+const context = loadManager({
+  globals,
+  overrides: {
+    AnyDownloadTelegram: telegramApi, ImageDownloaderImageFetch: { mediaBlob() {} },
+    ImageDownloaderTemplates: MeasuredTemplates, ImageDownloaderImmich: PickerImmich,
+    // The stream checks install their own launcher and cards when they need them.
+    AnyDownloadStreamLauncher: undefined, AnyDownloadStreamCards: undefined
+  }
 });
-let source = fs.readFileSync(path.join(__dirname, "../extension/popup/popup.js"), "utf8");
-// Exercise the real UI functions without starting Firefox's page scanner.
-const entry = '  document.addEventListener("DOMContentLoaded", () => {';
-assert.ok(source.includes(entry));
-source = source.replace(entry, `  globalThis.ui = { cacheElements, wireEvents, applyMediaView, applySmartFiltersToControls,
-    updateSummary, renderImages, makeImageRow, requireValidFilenameTemplate, requestDownloads, finishArchiveDownload,
-    markFilenamePreviewsDirty, applyDimensionResult, refreshDownloadStatuses,
-    filteredImages, selectedDownloadableImages, resetMediaFilters, openGalleryPreview, openImagePreview,
-    moveGalleryPreview, initializeTrackerEditor, initializeTrackerCreator, saveTracker, focusIgnoredToggle, persistSettings, ignoreStorageArea,
-    handleSettingsStorageChanges, showWorkspace, setIncognitoContext, beginSidebarTransition, loadIgnoredKeys, state, elements,
-    selectImage, updateTrackerUi, trackerFiltersFromControls, refreshStreamStrip, clearStreamStrip };
-${entry}`);
-vm.runInContext(source, context);
-const ui = context.ui;
+const ui = context.AnyDownloadManager;
 ui.cacheElements();
 assert.equal(ui.state.incognito, true, "Settings writes start disabled until the source context is known");
 ui.state.incognito = false;
@@ -655,8 +649,21 @@ for (const embedded of [false, true]) {
     ui.state.pageUrl = "https://films.example/watch/3";
     await ui.refreshStreamStrip();
     assert.equal(strip.hidden, false);
+    // With only streamed videos found, the empty collection points at their cards.
+    const collection = { images: ui.state.images, busy: ui.state.busy };
+    const emptyText = () => get("image-list").children[0].children.map((node) => node.textContent).join(" | ");
+    ui.state.images = [];
+    ui.state.busy = false;
+    ui.renderImages();
+    assert.equal(emptyText(), "No other media found yet | The videos above are played as a stream: download them from their cards.");
+    get("media-type-image-button").listeners.click();
+    assert.match(emptyText(), /^No media found yet \| /, "The Images tab hides the cards, so it does not mention them");
+    get("media-type-any-button").listeners.click();
     ui.clearStreamStrip();
     assert.equal(strip.hidden, true, "Leaving the tab clears what was found there");
+    ui.renderImages();
+    assert.match(emptyText(), /^No media found yet \| Scroll or expand/);
+    Object.assign(ui.state, collection);
 
     delete context.AnyDownloadStreamLauncher;
     ui.state.pageUrl = previous.pageUrl;
@@ -961,23 +968,43 @@ for (const embedded of [false, true]) {
   get("filename-template-input").value = "{filename}";
   ui.renderImages();
   assert.equal(ui.state.filenamePreviewByUrl.get(ui.state.images[350].url), "photo.jpg");
-  assert.equal(ui.state.filenamePreviewByUrl.get(ui.state.images[4000].url), "photo-2.jpg",
+  assert.equal(ui.friendlyFilename(ui.state.images[4000]), "photo-2.jpg",
     "Selected off-page names retain full discovery order and collision handling");
   get("filename-template-input").value = "{width}-{filename}";
   ui.renderImages();
   ui.applyDimensionResult(measured.url, { width: 1000, height: 600 });
   assert.equal(ui.state.filenamePreviewByUrl.get(measured.url), "1000-photo.jpg");
-  assert.equal(ui.state.filenamePreviewByUrl.get(ui.state.images[4000].url), "1000-photo-2.jpg",
+  assert.equal(ui.friendlyFilename(ui.state.images[4000]), "1000-photo-2.jpg",
     "Changing a selected item's dimensions also updates off-page filename collisions");
+
+  // With many items selected, a redraw makes the names of the rows it
+  // shows, in selection order, and not the names of every selected item.
+  ui.state.images.slice(0, 800).forEach((image) => ui.state.selected.add(image.url));
+  get("filename-template-input").value = "{filename}";
+  templateCalls.render = 0;
+  ui.renderImages();
+  assert.equal(ui.state.galleryPage, 1);
+  assert.equal(templateCalls.render, 700, "The second page's rows are named, after the first page's");
+  assert.equal(ui.friendlyFilename(ui.state.images[799]), "photo-800.jpg", "A later name still follows every earlier one");
+  assert.equal(templateCalls.render, 800);
+  assert.equal(ui.friendlyFilename(ui.state.images[1]), "photo-2.jpg");
+  ui.state.selected.clear();
+  ui.state.selected.add(ui.state.images[4000].url);
+  ui.state.selected.add(ui.state.images[350].url);
   const unchangedPage = get("image-list").children[0];
   await ui.refreshDownloadStatuses();
   assert.equal(get("image-list").children[0], unchangedPage,
     "Unchanged download status does not recreate cards, observers, or thumbnail requests");
   const statusSender = context.browser.runtime.sendMessage;
   context.browser.runtime.sendMessage = async message => message.type === "GET_MEDIA_DOWNLOAD_STATUS"
-    ? { ok: true, statuses: message.items.map(item => ({ status: item.url === measured.url ? "queued" : "new" })) }
+    ? { ok: true, statuses: message.fingerprints.map(fingerprint => ({
+      status: fingerprint === context.AnyDownloadLedger.mediaFingerprint({ url: measured.url, identityKey: "" }) ? "queued" : "new"
+    })) }
     : statusSender(message);
+  // Media answered as new is asked about again only by a full lookup.
   await ui.refreshDownloadStatuses();
+  assert.equal(unchangedPage.anydownloadParts.statusBadge.textContent, "New");
+  await ui.refreshDownloadStatuses({ all: true });
   assert.equal(get("image-list").children[0], unchangedPage, "Changed status updates the card in place");
   assert.equal(unchangedPage.anydownloadParts.statusBadge.textContent, "Queued", "Changed status still refreshes visible cards");
   assert.match(unchangedPage.anydownloadParts.statusBadge.className, /\bqueued\b/);
@@ -1000,6 +1027,33 @@ for (const embedded of [false, true]) {
   const archive = Object.entries(previewSession).find(([key]) => key.startsWith("archiveJobRequest:"))?.[1];
   assert.ok(archive, "Filtered selections must still create an archive");
   assert.deepEqual(Array.from(archive.items, item => item.url), [first.url, second.url]);
+  // Firefox closes the toolbar popup while it asks for access, so the archive
+  // is handed to the background before the prompt and taken back after it.
+  {
+    const [hold, request, claim] = followUps.splice(0);
+    assert.deepEqual([hold.action, request.action, claim.action], ["hold", "request", "claim"]);
+    assert.equal(claim.id, hold.id);
+    assert.deepEqual(Array.from(hold.origins), Array.from(request.details.origins));
+    assert.equal(hold.task.kind, "archive");
+    assert.equal(hold.task.folder, "Website media");
+    assert.deepEqual(Array.from(hold.task.items, item => item.url), [first.url, second.url]);
+    // The background already opened Archive Progress: the page opens no second one.
+    for (const key of Object.keys(previewSession)) delete previewSession[key];
+    followUpStarted = true;
+    await get("archive-footer-button").listeners.click();
+    followUpStarted = false;
+    assert.equal(Object.keys(previewSession).some(key => key.startsWith("archiveJobRequest:")), false);
+    assert.match(get("notice-text").textContent, /^Opened Archive Progress for 2 selected images/);
+    followUps.length = 0;
+    // A private window keeps its archive to itself.
+    ui.state.incognito = true;
+    await get("archive-footer-button").listeners.click();
+    ui.state.incognito = false;
+    assert.deepEqual(followUps.map(entry => entry.action), ["request"]);
+    assert.equal(Object.values(previewSession).find(value => value && value.items)?.incognito, true);
+    for (const key of Object.keys(previewSession)) delete previewSession[key];
+    followUps.length = 0;
+  }
   await ui.requestDownloads(ui.selectedDownloadableImages());
   assert.deepEqual(Array.from(downloadMessages.at(-1).items, item => item.url), [first.url, second.url],
     "Downloads must enqueue selected files hidden by any view filter");
@@ -1012,7 +1066,7 @@ for (const embedded of [false, true]) {
   context.browser.runtime.sendMessage = async message => {
     if (message.type === "GET_MEDIA_DOWNLOAD_STATUS") {
       statusRequests.push(message);
-      assert.ok(message.items.length <= Core.MAX_BATCH_SIZE);
+      assert.ok(message.fingerprints.length <= 5000, "A status lookup names at most a collection's worth of media");
     }
     if (message.type === "DOWNLOAD_BATCH") {
       requestedBatches += 1;
@@ -1038,7 +1092,7 @@ for (const embedded of [false, true]) {
   assert.equal(new Set(largeBatches.flatMap(message => Array.from(message.items, item => item.filename))).size, 2738,
     "Filename indices and duplicate resolution continue across batch boundaries");
   assert.equal(ui.state.selected.size, 0);
-  assert.deepEqual(statusRequests.map(message => message.items.length), [1500, 1238]);
+  assert.deepEqual(statusRequests.map(message => message.fingerprints.length), [2738]);
   assert.match(get("notice-text").textContent, /Added 2,738 downloads/);
 
   requestedBatches = 0;
@@ -1499,7 +1553,7 @@ for (const embedded of [false, true]) {
   };
   const editor = vm.createContext({ ...context, browser: editorBrowser,
     location: { href: `moz-extension://test/popup/popup.html?editTrackerId=${tracker.id}` } });
-  vm.runInContext(source, editor);
+  editor.ui = rerunManager(editor);
   editor.ui.cacheElements();
   await assert.rejects(editor.ui.initializeTrackerEditor(), /private windows/);
   assert.equal(trackerMessages.length, 0, "Private edit links must not load normal trackers");
@@ -1564,7 +1618,7 @@ for (const embedded of [false, true]) {
   };
   const creator = vm.createContext({ ...context, browser: creatorBrowser,
     location: { href: "moz-extension://test/popup/popup.html?createTracker=1&sourceTabId=9" } });
-  vm.runInContext(source, creator);
+  creator.ui = rerunManager(creator);
   creator.ui.cacheElements();
   creator.ui.wireEvents();
   creator.ui.applySmartFiltersToControls(Filters.DEFAULT_FILTERS);
@@ -1725,7 +1779,7 @@ for (const embedded of [false, true]) {
       document: { ...context.document, documentElement: new Element(), body: new Element("body"), listeners: {},
         getElementById: id => ukNodes.get(id) }
     });
-    vm.runInContext(source, uk);
+    uk.ui = rerunManager(uk);
     uk.ui.cacheElements();
     uk.ui.state.incognito = false;
     uk.ui.applySmartFiltersToControls(Filters.DEFAULT_FILTERS);
@@ -1778,5 +1832,46 @@ for (const embedded of [false, true]) {
     assert.equal(ukGet("filename-template-help").textContent, "Введіть шаблон імені файлу.");
     assert.match(ukGet("filename-template-preview").textContent, /^Приклад: /);
   }
+  {
+    // The manager keeps one thumbnail and one size observer for the page's
+    // lifetime; a redraw only changes what they watch.
+    const observers = [];
+    class FakeIntersectionObserver {
+      constructor(callback) {
+        this.callback = callback;
+        this.targets = new Set();
+        this.disconnects = 0;
+        observers.push(this);
+      }
+      observe(target) { this.targets.add(target); }
+      unobserve(target) { this.targets.delete(target); }
+      disconnect() { this.disconnects += 1; this.targets.clear(); }
+    }
+    const watched = vm.createContext({ ...context, IntersectionObserver: FakeIntersectionObserver });
+    watched.ui = rerunManager(watched);
+    watched.ui.cacheElements();
+    watched.ui.elements["filter-input"].value = "";
+    watched.ui.resetMediaFilters();
+    watched.ui.state.images = Array.from({ length: 3 }, (_, index) => ({
+      url: `https://photos.example/observed-${index}.jpg`, previewUrl: `https://photos.example/observed-${index}-small.jpg`,
+      filename: `observed-${index}.jpg`
+    }));
+    watched.ui.renderImages();
+    assert.equal(observers.length, 2);
+    const [thumbnails] = observers;
+    const firstTargets = Array.from(thumbnails.targets);
+    assert.equal(firstTargets.length, 3);
+    watched.ui.state.images = watched.ui.state.images.slice(0, 2);
+    watched.ui.renderImages();
+    watched.ui.renderImages();
+    assert.equal(observers.length, 2, "Redraws keep the same observers");
+    assert.ok(thumbnails.disconnects >= 2);
+    assert.equal(thumbnails.targets.size, 2, "Only the shown rows are watched");
+    // An answer about a row from an earlier redraw only stops watching it.
+    thumbnails.observe(firstTargets[2]);
+    thumbnails.callback([{ target: firstTargets[2], isIntersecting: true }]);
+    assert.equal(thumbnails.targets.has(firstTargets[2]), false);
+  }
   console.log("Popup UI tests passed: selection, media tabs, filter chips, per-file actions, live updates, preview focus, privacy, and navigation.");
+  require("./support/finished.cjs")();
 })().catch(error => { console.error(error); process.exitCode = 1; });

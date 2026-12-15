@@ -10,6 +10,14 @@
   "use strict";
 
   const STATE_KEY = "cloudSync:v1";
+  // The last sync time and error live apart from the tokens and the merge base
+  // (which can be megabytes), so an idle poll rewrites only a few bytes.
+  const STATUS_KEY = "cloudSyncStatus:v1";
+  // The merge base, the snapshot both sides last agreed on, is the largest
+  // part of the state and changes only with a sync. It has its own record, so
+  // token refreshes and settings do not rewrite it and pages that watch the
+  // account are not woken by it. Versions up to 1.35 kept it in the state.
+  const BASE_KEY = "cloudSyncBase:v1";
   const LOGIN_KEY = "cloudLogin:v1";
   const ALARM = "anydownload-cloud-sync";
   const CHANGE_ALARM = `${ALARM}-changes`;
@@ -38,8 +46,39 @@
     // first exchange after a background restart always compares local data.
     let localDirty = true;
 
-    const load = async () => (await browser.storage.local.get(STATE_KEY))[STATE_KEY] || {};
-    const save = (state) => browser.storage.local.set({ [STATE_KEY]: state });
+    // The base as last read or written, so a save leaves an unchanged base alone.
+    const UNKNOWN = Symbol("unknown base");
+    let storedBase = UNKNOWN;
+    const load = async () => {
+      const stored = await browser.storage.local.get([STATE_KEY, BASE_KEY]);
+      const { base: legacyBase, ...state } = stored[STATE_KEY] || {};
+      const separate = Object.hasOwn(stored, BASE_KEY);
+      // A base still inside the state is moved out by the next save.
+      const base = separate ? stored[BASE_KEY] : legacyBase;
+      storedBase = separate ? base || null : UNKNOWN;
+      return base ? { ...state, base } : state;
+    };
+    // Versions before 1.36 kept lastSync and error in the state itself.
+    const withoutStatus = ({ lastSync: _lastSync, error: _error, ...state }) => state;
+    // The records a state is stored in.
+    const stateValues = (value, always) => {
+      const { base, ...state } = withoutStatus(value);
+      const values = { [STATE_KEY]: state };
+      if (always || (base || null) !== storedBase) values[BASE_KEY] = base || null;
+      return values;
+    };
+    const save = async (state) => {
+      const values = stateValues(state, false);
+      await browser.storage.local.set(values);
+      if (Object.hasOwn(values, BASE_KEY)) storedBase = values[BASE_KEY];
+    };
+    const statusOf = (value) => ({
+      lastSync: Number.isSafeInteger(value?.lastSync) && value.lastSync > 0 ? value.lastSync : 0,
+      error: typeof value?.error === "string" ? value.error.slice(0, 1000) : ""
+    });
+    const loadStatus = async () => statusOf((await browser.storage.local.get(STATUS_KEY))[STATUS_KEY]);
+    const synced = () => ({ [STATUS_KEY]: { lastSync: Date.now(), error: "" } });
+    const note = async (values) => browser.storage.local.set({ [STATUS_KEY]: { ...await loadStatus(), ...values } });
     const enqueue = (callback) => {
       const result = operations.catch(() => undefined).then(callback);
       operations = result.catch(() => undefined);
@@ -67,6 +106,11 @@
         DATA_TYPES.every((type) => granted.data_collection.includes(type));
     }
 
+    /**
+     * @param {object} state
+     * @param {string} path
+     * @param {{ method?: string, body?: unknown, token?: string, headers?: Record<string, string> }} [options]
+     */
     async function request(state, path, { method = "GET", body, token, headers = {} } = {}) {
       if (!await permitted(state)) throw new Error("Grant cloud sync permissions on the Account page to continue.");
       const epoch = generation;
@@ -105,11 +149,14 @@
         }
         if (epoch !== generation) throw new Error("Cloud sync stopped.");
         if (!response.ok) {
-          const error = new Error(response.status === 401 ? "Your cloud session expired. Sign in again." :
+          const error = Object.assign(new Error(response.status === 401 ? "Your cloud session expired. Sign in again." :
             response.status === 404 ? "Cloud sync is temporarily unavailable. Try again later." :
             response.status === 429 ? "Cloud sync is temporarily rate limited. It will retry later." :
-            `Cloud request failed (${response.status}). Please try again.`);
-          error.status = response.status;
+            `Cloud request failed (${response.status}). Please try again.`), { status: response.status, code: "" });
+          // A conflict names its kind; only a known code is kept, never server text.
+          if (response.status === 409) {
+            try { error.code = ["limit", "duplicate"].includes(JSON.parse(text).code) ? JSON.parse(text).code : ""; } catch (_error) { error.code = ""; }
+          }
           throw error;
         }
         return text ? JSON.parse(text) : null;
@@ -188,8 +235,10 @@
         if (remove.length) await browser.storage.local.remove(remove);
         await browser.storage.local.set({
           ...values,
-          [STATE_KEY]: { ...state, base: remote, journal: null, lastSync: Date.now(), error: "" }
+          ...stateValues({ ...state, base: remote, journal: null }, true),
+          ...synced()
         });
+        storedBase = UNKNOWN;
         needsRecovery = false;
       } finally {
         applying = false;
@@ -236,7 +285,7 @@
         if (!Array.isArray(rows) || rows.length > 1) throw new Error("Invalid cloud sync record.");
         if (clean && attempt === 0 && rows[0] && rows[0].revision === state.revision) {
           // Neither side changed: skip the full local snapshot and merge on idle polls.
-          await local(async () => save({ ...await load(), lastSync: Date.now(), error: "" }));
+          await local(() => browser.storage.local.set(synced()));
           return;
         }
         if (!initial) initial = await local(async () => Model.snapshot(await readSyncedStorage()));
@@ -270,6 +319,12 @@
           // Retain edits made while the request was in flight. A durable journal
           // finishes interrupted multi-key writes before the next local mutation.
           const target = Model.merge(initial, latest, merged);
+          if (revision === state.revision && Model.equal(merged, base) && Model.equal(target, latest)) {
+            // The first poll after the background restarts compares local data,
+            // usually to find nothing changed: then only the status is written.
+            await browser.storage.local.set(synced());
+            return;
+          }
           needsRecovery = true;
           await save({ ...state, revision, journal: { target, remote: merged } });
           await recover();
@@ -280,23 +335,32 @@
       throw new Error("Another device is updating your data. Sync will retry later.");
     }
 
+    // There is no tabs.onRemoved listener: it cannot be filtered and would wake
+    // the background for every closed tab. A login whose tab is gone is dropped
+    // when it is next read.
+    async function pendingLogin() {
+      const login = (await browser.storage.session.get(LOGIN_KEY))[LOGIN_KEY];
+      if (!login || login.expiresAt <= Date.now()) return null;
+      if (await browser.tabs.get(login.tabId).catch(() => null)) return login;
+      await browser.storage.session.remove(LOGIN_KEY);
+      return null;
+    }
+
     async function status() {
       const state = await load();
-      const login = (await browser.storage.session.get(LOGIN_KEY))[LOGIN_KEY];
+      const { lastSync, error } = await loadStatus();
       return {
         ok: true, configured: true, config: CONFIG, consent: Boolean(state.consent),
         signedIn: Boolean(state.session), email: state.session && state.session.email || "",
-        lastSync: state.lastSync || 0, error: state.error || "",
+        lastSync, error,
         syncing, autoSync: state.autoSync !== false,
         permissionGranted: await permitted(state),
-        pendingLogin: Boolean(login && login.expiresAt > Date.now()), accountBound: Boolean(state.owner)
+        pendingLogin: Boolean(await pendingLogin()), accountBound: Boolean(state.owner)
       };
     }
 
     async function report(error) {
-      const state = await load();
-      state.error = error.message || "Cloud sync failed. Local data is safe.";
-      await save(state);
+      await note({ error: error.message || "Cloud sync failed. Local data is safe." });
     }
     const sync = () => {
       if (autoSyncQueued) return operations;
@@ -314,10 +378,12 @@
     }
 
     async function schedule(state) {
-      await browser.alarms.clear(CHANGE_ALARM);
       if (state.session && state.consent && state.autoSync !== false) {
-        await browser.alarms.create(ALARM, { periodInMinutes: SYNC_MINUTES });
+        // Re-creating the alarm on every wake would restart its period.
+        const alarm = await browser.alarms.get(ALARM);
+        if (!alarm || alarm.periodInMinutes !== SYNC_MINUTES) await browser.alarms.create(ALARM, { periodInMinutes: SYNC_MINUTES });
       } else {
+        await browser.alarms.clear(CHANGE_ALARM);
         await browser.alarms.clear(ALARM);
       }
     }
@@ -328,8 +394,7 @@
       state.consent = true;
       if (!await permitted(state)) throw new Error("Allow cloud sync permissions first.");
       if (state.session) throw new Error("You are already signed in.");
-      const pending = (await browser.storage.session.get(LOGIN_KEY))[LOGIN_KEY];
-      if (pending && pending.expiresAt > Date.now()) throw new Error("Complete or cancel the current Google sign-in first.");
+      if (await pendingLogin()) throw new Error("Complete or cancel the current Google sign-in first.");
       const bytes = cryptoApi.getRandomValues(new Uint8Array(32));
       const encode = (value) => btoa(String.fromCharCode(...value)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       const verifier = encode(bytes);
@@ -351,7 +416,8 @@
       await browser.storage.session.set({ [LOGIN_KEY]: {
         tabId: tab.id, verifier, nonce, project: CONFIG.url, expiresAt: Date.now() + 10 * 60 * 1000
       } });
-      await save({ ...state, error: "" });
+      await save(state);
+      await note({ error: "" });
       await browser.tabs.update(tab.id, { url: url.href });
     }
 
@@ -384,8 +450,8 @@
       state.session = session;
       state.autoSync = true;
       state.owner = { userId: session.userId, project: login.project };
-      state.error = "";
       await save(state);
+      await note({ error: "" });
       await schedule(state);
       await browser.tabs.update(tabId, { url: browser.runtime.getURL("sync/sync.html") });
       await synchronize();
@@ -461,7 +527,7 @@
       } catch (error) {
         // Credential operations never call report(): no server text or key reaches durable sync errors.
         return { ok: false, code: error.status === 401 ? "signin" : error.status === 404 ? "missing" :
-          error.status === 400 ? "invalid" : error.status === 409 ? "limit" : "failed" };
+          error.status === 400 ? "invalid" : error.status === 409 ? error.code === "duplicate" ? "duplicate" : "limit" : "failed" };
       } finally {
         if (payload && Object.hasOwn(payload, "apiKey")) payload.apiKey = "";
       }
@@ -528,16 +594,16 @@
           } else if (["pause", "resume"].includes(message.action)) {
             if (!state.session) throw new Error("Sign in with Google first.");
             state.autoSync = message.action === "resume";
-            state.error = "";
             await save(state);
+            await note({ error: "" });
             await schedule(state);
             if (state.autoSync) await synchronize();
           } else if (message.action === "signout") {
             await browser.storage.session.remove(LOGIN_KEY);
             const old = state.session;
             state.session = null;
-            state.error = "";
             await save(state);
+            await note({ error: "" });
             await schedule(state);
             if (old && await permitted(state)) {
               await request(state, "/auth/v1/logout?scope=local", { method: "POST", token: old.accessToken }).catch(() => undefined);
@@ -553,14 +619,17 @@
       });
     });
 
-    browser.tabs.onUpdated.addListener((tabId, change, tab) => {
+    const tabUpdated = (tabId, change, tab) => {
       if (!change.url || !change.url.includes(CALLBACK_PATH)) return;
       return background(() => callback(tabId, change.url, tab));
-    });
-    browser.tabs.onRemoved.addListener((tabId) => background(async () => {
-      const login = (await browser.storage.session.get(LOGIN_KEY))[LOGIN_KEY];
-      if (login && login.tabId === tabId) await browser.storage.session.remove(LOGIN_KEY);
-    }));
+    };
+    try {
+      // Filtered so that only the sign-in callback, not every tab event, wakes the background.
+      browser.tabs.onUpdated.addListener(tabUpdated, { urls: [`${CONFIG.url}${CALLBACK_PATH}*`], properties: ["url"] });
+    } catch (_error) {
+      // Firefox for Android has no onUpdated filter and rejects the argument.
+      browser.tabs.onUpdated.addListener(tabUpdated);
+    }
     browser.storage.onChanged.addListener((changes, area) => {
       if (area !== "local") return;
       const account = changes[STATE_KEY];
@@ -588,10 +657,17 @@
         if (state.config && state.config.url !== CONFIG.url || state.owner && state.owner.project !== CONFIG.url) {
           // Recover local writes before discarding another project's tokens and merge history.
           await browser.storage.session.remove(LOGIN_KEY);
-          await save({ config: CONFIG, consent: false,
-            error: "Cloud sync now uses AnyDownload's shared service. Review consent and sign in again to sync this device's local data." });
-        } else if (state.config?.publicKey !== CONFIG.publicKey) {
-          await save({ ...state, config: CONFIG });
+          await browser.storage.local.set({ [STATE_KEY]: { config: CONFIG, consent: false }, [BASE_KEY]: null, [STATUS_KEY]: { lastSync: 0,
+            error: "Cloud sync now uses AnyDownload's shared service. Review consent and sign in again to sync this device's local data." } });
+        } else if (state.config?.publicKey !== CONFIG.publicKey || Object.hasOwn(state, "lastSync") || Object.hasOwn(state, "error") ||
+          storedBase === UNKNOWN && state.base) {
+          // Moves the status and the merge base out of the state of earlier
+          // versions; the session stays.
+          const moved = Object.hasOwn(state, "lastSync") || Object.hasOwn(state, "error");
+          const current = (await browser.storage.local.get(STATUS_KEY))[STATUS_KEY];
+          await browser.storage.local.set({ ...stateValues({ ...state, config: CONFIG }, true),
+            ...(moved && !current ? { [STATUS_KEY]: statusOf(state) } : {}) });
+          storedBase = UNKNOWN;
         }
       });
       const login = (await browser.storage.session.get(LOGIN_KEY))[LOGIN_KEY];
@@ -602,10 +678,10 @@
       }
       const state = await load();
       await schedule(state);
-      if (state.session && Date.now() - (state.lastSync || 0) > SYNC_MINUTES * 60 * 1000) await synchronize(true);
+      if (state.session && Date.now() - (await loadStatus()).lastSync > SYNC_MINUTES * 60 * 1000) await synchronize(true);
     });
     return { recover, ready };
   }
 
-  return { start, CONFIG, STATE_KEY, LOGIN_KEY, DATA_TYPES };
+  return { start, CONFIG, STATE_KEY, BASE_KEY, STATUS_KEY, LOGIN_KEY, DATA_TYPES };
 });

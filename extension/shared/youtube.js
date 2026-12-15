@@ -269,31 +269,11 @@
         return responses;
       }
 
-      try {
-        const globalResponse = safeObjectProperty(globalThis, "ytInitialPlayerResponse");
-        if (globalResponse && typeof globalResponse === "object") {
-          responses.push(globalResponse);
-        }
-      } catch (_error) {
-        // The normal extension isolated world does not expose page globals.
-      }
-
-      if (responses.length < maxResponses && typeof document === "object" && document) {
-        try {
-          const player = typeof document.getElementById === "function"
-            ? document.getElementById("movie_player")
-            : null;
-          if (player && typeof player.getPlayerResponse === "function") {
-            const response = player.getPlayerResponse();
-            if (response && typeof response === "object") {
-              responses.push(response);
-            }
-          }
-        } catch (_error) {
-          // Script parsing and the public-player request remain available.
-        }
-      }
-
+      // The collector runs in the extension's isolated world (or in the
+      // background page), where Firefox hides the page's own globals, so
+      // window.ytInitialPlayerResponse and the player element's
+      // getPlayerResponse() are never visible here: the player response is
+      // read from the page's scripts instead.
       for (const response of responsesFromScripts()) {
         if (responses.length >= maxResponses) {
           break;

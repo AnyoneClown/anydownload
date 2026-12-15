@@ -258,12 +258,62 @@ async function exerciseLauncher() {
   assert.deepEqual((await Launcher.scanTab(plain, 7)).candidates, [{ url: "https://cdn.example/a.m3u8", kind: "hls" }]);
 }
 
+// --- A live playlist's refreshes are not each written ---------------------------------
+
+async function exerciseRefreshes() {
+  const store = Catcher.normalizeStore(null);
+  assert.equal(Catcher.recordChange(store, response(), T0), "added");
+  assert.equal(Catcher.recordChange(store, response({ timeStamp: T0 + 2000 }), T0), "refreshed");
+  assert.equal(Catcher.recordChange(store, response({ timeStamp: T0 + 1000 }), T0), "", "An older response changes nothing");
+  assert.equal(Catcher.recordChange(store, response({ url: "https://cdn.example/video/master.m3u8?token=c", timeStamp: T0 + 2000 }), T0), "refreshed");
+  assert.equal(Catcher.recordChange(store, response({ url: "https://cdn.example/video/other.m3u8", timeStamp: T0 + 2000 }), T0), "added");
+
+  const background = fakeBackground({ granted: true });
+  const attached = Catcher.attachToBackground(background.browser);
+  const set = background.browser.storage.session.set;
+  let writes = 0;
+  background.browser.storage.session.set = (values) => { writes += 1; return set(values); };
+  const listener = background.events.response[0].listener;
+  listener(response({ url: "https://cdn.example/live/index.m3u8" }));
+  for (let index = 1; index <= 10; index += 1) {
+    listener(response({ url: "https://cdn.example/live/index.m3u8", timeStamp: T0 + index * 4000 }));
+  }
+  await attached.settled();
+  assert.equal(writes, 1, "Ten refreshes of a known playlist within 30 s are not written one by one");
+  // A page whose document started after the first request (a reload) still sees the stream.
+  const reloaded = { since: T0 + 30000 };
+  assert.deepEqual(await Catcher.caughtForTab(background.browser, 7, reloaded), [{ url: "https://cdn.example/live/index.m3u8", kind: "hls" }]);
+  assert.equal(writes, 2, "Reading first writes what was held back");
+  assert.deepEqual(await Catcher.caughtForTab(background.browser, 7, reloaded), [{ url: "https://cdn.example/live/index.m3u8", kind: "hls" }]);
+  assert.equal(writes, 2, "Nothing held back: nothing written");
+  listener(response({ url: "https://cdn.example/live/index.m3u8", timeStamp: T0 + 60000 }));
+  listener(response({ url: "https://cdn.example/live/audio.m3u8", timeStamp: T0 + 61000 }));
+  await attached.settled();
+  assert.equal(writes, 3, "A new manifest is written at once, with the held-back refresh");
+
+  // Another page asks the background through a message.
+  listener(response({ url: "https://cdn.example/live/index.m3u8", timeStamp: T0 + 90000 }));
+  await attached.settled();
+  assert.equal(writes, 3);
+  const page = {
+    storage: { session: { get: (key) => background.browser.storage.session.get(key) } },
+    runtime: { sendMessage: (message) => background.events.message[0].listener(message) }
+  };
+  assert.equal((await Catcher.caughtForTab(page, 7, { since: T0 + 89500 })).length, 1);
+  assert.equal(writes, 4);
+  assert.deepEqual(await Catcher.caughtForTab(page, 99), [], "A tab without finds asks nothing");
+  assert.deepEqual(await background.events.message[0].listener({ type: Catcher.FLUSH_MESSAGE }), { ok: true });
+  assert.equal(writes, 4);
+}
+
 Promise.resolve()
   .then(exerciseBackground)
   .then(exerciseLauncher)
+  .then(exerciseRefreshes)
   .then(() => {
     assert.deepEqual(Catcher.permissionRequest(), { permissions: ["webRequest"], origins: ["<all_urls>"] });
     console.log("All network detection checks passed.");
+    require("./support/finished.cjs")();
   })
   .catch((error) => {
     console.error(error);

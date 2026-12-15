@@ -203,9 +203,10 @@
     const seen = new Set();
     let lockedPaidMedia = 0;
     const selector = ".bubble[data-mid], .grouped-item[data-mid], .document-container[data-mid]";
+    /** @type {ArrayLike<Element>} */
     let nodes = document.querySelectorAll(selector);
     if (options.targetUrl) {
-      const target = Array.from(document.querySelectorAll("img, video")).slice(0, 2000)
+      const target = Array.from(/** @type {NodeListOf<HTMLImageElement | HTMLVideoElement>} */ (document.querySelectorAll("img, video"))).slice(0, 2000)
         .find((element) => (element.currentSrc || element.src) === options.targetUrl);
       const messageNode = target && target.closest(selector);
       nodes = messageNode ? [messageNode] : [];
@@ -230,6 +231,7 @@
           id: String(original.media.id), kind: original.kind }).toString();
         let previewUrl = "";
         try {
+          /** @type {(HTMLImageElement & HTMLVideoElement) | null} */
           const image = node.querySelector("img.media-photo:not(.thumbnail), .document-thumb img, video");
           const width = image && (image.videoWidth || image.naturalWidth);
           const height = image && (image.videoHeight || image.naturalHeight);

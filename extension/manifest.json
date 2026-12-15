@@ -83,7 +83,6 @@
       "shared/instagram.js",
       "shared/story-privacy.js",
       "shared/youtube.js",
-      "shared/archive.js",
       "shared/filters.js",
       "shared/templates.js",
       "shared/tracker.js",
@@ -102,6 +101,14 @@
       "stream/pipeline.js",
       "stream/runner.js",
       "stream/service.js",
+      "background/download-sources.js",
+      "background/download-records.js",
+      "background/queue.js",
+      "background/queue-dashboard.js",
+      "background/context-media.js",
+      "background/trackers.js",
+      "background/galleries.js",
+      "background/permission-follow-ups.js",
       "background.js"
     ]
   },

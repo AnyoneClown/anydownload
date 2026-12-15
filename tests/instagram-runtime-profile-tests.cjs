@@ -139,6 +139,7 @@ async function run() {
   assert.equal(disabled.result.images.length, 0);
   assert.equal(disabled.requests.length, 0, "Stories-only collection must not inspect profile post media");
   console.log("Instagram runtime profile tests passed");
+  require("./support/finished.cjs")();
 }
 
 run().catch((error) => { console.error(error); process.exitCode = 1; });

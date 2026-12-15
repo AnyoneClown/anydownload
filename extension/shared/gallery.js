@@ -320,14 +320,23 @@
       : { siteKey, records: [] });
   }
 
-  function getSite(sites, siteKey) {
-    return storedSite((Array.isArray(sites) ? sites : []).find((site) => site && site.siteKey === siteKey), siteKey);
+  // The UTF-8 size of `records` as JSON array items, without the brackets
+  // and commas: the sum of each record's byteLength, measured in one pass.
+  function recordsByteLength(records) {
+    return records.length ? byteLength(records) - 2 - (records.length - 1) : 0;
   }
 
   // Applies a save or clear to one site's stored gallery. Nothing may be
-  // written when the result is stale.
+  // written when the result is stale. A save adds or replaces the records it
+  // names and removes the records whose keys it lists in `remove` (smaller
+  // size variants the manager replaced). The stored gallery is already
+  // normalized and within the limits, so only the records the save names are
+  // normalized and measured. `bytes` is byteLength(gallery), for planSave.
   function updateSite(stored, message, now = Date.now()) {
-    const current = storedSite(stored, message.siteKey);
+    const siteKey = message.siteKey;
+    const current = stored && typeof stored === "object" && stored.siteKey === siteKey
+      ? normalizedSite(stored, siteKey)
+      : storedSite(null, siteKey);
     if (!current) {
       throw new Error("A saved gallery must belong to an HTTP(S) website.");
     }
@@ -335,48 +344,67 @@
       return { gallery: current, stale: true };
     }
     const clearing = message.action === "clear";
-    const gallery = normalizeSite({
-      ...current,
+    const fields = {
+      siteKey: current.siteKey,
       epoch: clearing ? current.epoch + 1 : current.epoch,
       // A clear starts a new collection for the profile it names; a save only
       // claims a gallery that does not belong to a profile yet.
       profileKey: clearing ? validProfileKey(message.profileKey)
         : galleryProfileKey(current) || validProfileKey(message.profileKey),
-      updatedAt: now,
-      records: message.action === "clear" ? [] : [
-        ...current.records,
-        ...(Array.isArray(message.records) ? message.records.slice(0, MAX_ITEMS) : [])
-      ]
-    });
-    return { gallery, stale: false };
-  }
-
-  // The single-array (v1) form of updateSite plus planSave. Storage no longer
-  // uses it; it is the reference the per-site layout is tested against.
-  function updateSites(sites, message, now = Date.now()) {
-    const { gallery, stale } = updateSite(
-      (Array.isArray(sites) ? sites : []).find((site) => site && site.siteKey === message.siteKey), message, now
-    );
-    if (stale) {
-      return { sites, gallery, stale: true };
-    }
-    const remaining = (Array.isArray(sites) ? sites : []).filter((site) => site && site.siteKey !== gallery.siteKey)
-      .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
-    const kept = [gallery];
-    let bytes = byteLength(gallery);
-    for (const raw of remaining.slice(0, MAX_SITES)) {
-      const site = normalizeSite(raw);
-      const size = site && kept.length < MAX_SITES ? byteLength(site) : 0;
-      if (site && kept.length < MAX_SITES && bytes + size <= MAX_BYTES) {
-        kept.push(site);
-        bytes += size;
+      updatedAt: Number.isFinite(now) ? now : 0
+    };
+    const removed = new Set((clearing || !Array.isArray(message.remove) ? [] : message.remove.slice(0, MAX_ITEMS * 2))
+      .map((key) => Ledger.normalizeFingerprint(key)).filter(Boolean));
+    const records = new Map();
+    const recordBytes = new Map();
+    let urls = 0;
+    for (const record of clearing ? [] : current.records) {
+      const key = recordKey(record);
+      if (!removed.has(key) && !records.has(key)) {
+        records.set(key, record);
+        urls += record.url.length + record.previewUrl.length;
       }
     }
-    return { sites: kept, gallery, stale: false };
+    let bytes = recordsByteLength(Array.from(records.values()));
+    let trimmed = false;
+    const sources = new Map();
+    for (const raw of clearing || !Array.isArray(message.records) ? [] : message.records.slice(0, MAX_ITEMS)) {
+      let record = normalizeRecordWithSources(raw, current.siteKey, sources);
+      if (!record) {
+        continue;
+      }
+      const key = recordKey(record);
+      const previous = records.get(key);
+      if (previous && previous.originalMediaType === 1 && record.originalMediaType !== 1) {
+        record = { ...previous, selected: record.selected };
+      }
+      const size = byteLength(record);
+      const previousSize = !previous ? 0 : recordBytes.has(key) ? recordBytes.get(key) : byteLength(previous);
+      const addedUrls = record.url.length + record.previewUrl.length -
+        (previous ? previous.url.length + previous.previewUrl.length : 0);
+      if ((!previous && records.size >= MAX_ITEMS) ||
+        bytes + size - previousSize > MAX_SITE_BYTES || urls + addedUrls > Core.MAX_BATCH_TOTAL_URL_LENGTH) {
+        trimmed = true;
+        continue;
+      }
+      records.set(key, record);
+      recordBytes.set(key, size);
+      bytes += size - previousSize;
+      urls += addedUrls;
+    }
+    const gallery = { ...fields, records: Array.from(records.values()), trimmed };
+    // byteLength(gallery): the gallery with an empty list, then the records
+    // and the commas between them inside that list.
+    const galleryBytes = byteLength({ ...gallery, records: [] }) + bytes + Math.max(0, records.size - 1);
+    return { gallery, stale: false, bytes: galleryBytes };
   }
 
-  function indexEntry(gallery) {
-    return { siteKey: gallery.siteKey, updatedAt: gallery.updatedAt, bytes: byteLength(gallery) };
+  function indexEntry(gallery, bytes) {
+    return {
+      siteKey: gallery.siteKey,
+      updatedAt: gallery.updatedAt,
+      bytes: Number.isSafeInteger(bytes) && bytes > 0 ? bytes : byteLength(gallery)
+    };
   }
 
   // The stored index as a list of entries, or null when it is missing or
@@ -419,9 +447,10 @@
   }
 
   // The index after `gallery` is saved, and the sites that no longer fit;
-  // the caller removes their records from storage.
-  function planSave(index, gallery) {
-    const entry = indexEntry(gallery);
+  // the caller removes their records from storage. `bytes`, when known, is
+  // byteLength(gallery) (updateSite measures it).
+  function planSave(index, gallery, bytes) {
+    const entry = indexEntry(gallery, bytes);
     return keepWithinLimits(entry,
       (Array.isArray(index) ? index : []).filter((item) => item.siteKey !== entry.siteKey), (item) => item);
   }
@@ -521,9 +550,10 @@
     const viewport = root.clientHeight || window.innerHeight || 600;
     root.scrollTo({ top: restart ? 0 : top + Math.max(300, viewport * 0.8), behavior: "instant" });
     const bottom = root.scrollTop + viewport >= height - 4;
-    const more = bottom && allowLoadMore && Array.from(document.querySelectorAll(
+    // A "see more" control may be a link; it then has no disabled or form.
+    const more = bottom && allowLoadMore && Array.from(/** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll(
       'button, .js_see-more[data-get="photos"][data-type="group"]'
-    )).slice(0, 500)
+    ))).slice(0, 500)
       .find((button) => !button.disabled && !button.form && !button.closest("form") &&
         button.getAttribute("aria-disabled") !== "true" &&
         button.getClientRects().length && /^(?:load|show|see) more(?: (?:images|photos|videos|media|posts|results))?$/i
@@ -532,9 +562,9 @@
       more.click();
     }
     const fapello = /(^|\.)fapello\.(?:com|su)$/i.test(location.hostname || new URL(location.href).hostname);
-    const nextLinks = Array.from(document.querySelectorAll(fapello ? "a[href]" :
+    const nextLinks = Array.from(/** @type {NodeListOf<HTMLAnchorElement | HTMLLinkElement>} */ (document.querySelectorAll(fapello ? "a[href]" :
       "a[rel~='next'],link[rel~='next'],a.next,.pagination a.next,.pager a.next,a[aria-label*='next' i]"
-    )).slice(0, fapello ? 1000 : 30).map((node) => node.href || node.getAttribute("href"));
+    ))).slice(0, fapello ? 1000 : 30).map((node) => node.href || node.getAttribute("href"));
     return {
       top: root.scrollTop, height,
       bottom, clickedMore: Boolean(more),
@@ -600,7 +630,7 @@
     pageUrl, isFapelloUrl, fapelloProfileUrl, fapelloNextPageUrl,
     profileKeyForUrl, galleryProfileKey, profileChanged,
     youtubeUrl, normalizeRecord, recordKey, normalizeSite, normalizedSite,
-    storageKeyForSite, siteKeyFromStorageKey, storedSite, getSite, updateSite, updateSites,
+    storageKeyForSite, siteKeyFromStorageKey, storedSite, updateSite,
     normalizeIndex, planSave, rebuildIndex, reconcileIndex, planMigration, scrollPage, fetchPage
   };
 });

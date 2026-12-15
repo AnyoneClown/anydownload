@@ -235,6 +235,7 @@ assert.notEqual(Listing.createToken("user:1:2", "secret"), Listing.createToken("
   }), /asked to wait 667 min\. Run this again later/);
 
   console.log("All AMO listing checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

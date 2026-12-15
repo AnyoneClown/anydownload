@@ -101,7 +101,7 @@
     // Videos from posts inspected so far, read by the popup from a slot named
     // by its random key while the run works; `stopped` ends the run early.
     const progressKey = typeof options.progressKey === "string" &&
-      /^anydownloadProgress[A-Za-z0-9]{16,64}$/.test(options.progressKey) ? options.progressKey : "";
+      /^[A-Za-z][A-Za-z0-9]{23,63}$/.test(options.progressKey) ? options.progressKey : "";
     let progress = null;
     const activeControllers = new Set();
     if (progressKey) {
@@ -473,9 +473,7 @@
       const nextTotal = totalDocumentBytes + byteLength;
       if (nextTotal > settings.maxTotalDocumentBytes) {
         responseLimitReached = true;
-        const error = new Error("The combined FapFolder post response limit was reached.");
-        error.code = "TOTAL_LIMIT";
-        throw error;
+        throw Object.assign(new Error("The combined FapFolder post response limit was reached."), { code: "TOTAL_LIMIT" });
       }
       totalDocumentBytes = nextTotal;
     }
@@ -484,9 +482,7 @@
       const declaredLength = Number(response && response.headers && response.headers.get("content-length"));
       if (Number.isFinite(declaredLength) && declaredLength > settings.maxDocumentBytes) {
         responseLimitReached = true;
-        const error = new Error("A FapFolder post response exceeded its size limit.");
-        error.code = "DOCUMENT_LIMIT";
-        throw error;
+        throw Object.assign(new Error("A FapFolder post response exceeded its size limit."), { code: "DOCUMENT_LIMIT" });
       }
       if (response && response.body && typeof response.body.getReader === "function") {
         const reader = response.body.getReader();
@@ -503,9 +499,7 @@
           if (documentBytes > settings.maxDocumentBytes) {
             responseLimitReached = true;
             await reader.cancel().catch(() => undefined);
-            const error = new Error("A FapFolder post response exceeded its size limit.");
-            error.code = "DOCUMENT_LIMIT";
-            throw error;
+            throw Object.assign(new Error("A FapFolder post response exceeded its size limit."), { code: "DOCUMENT_LIMIT" });
           }
           reserveDocumentBytes(value.byteLength);
           text += decoder.decode(value, { stream: true });
@@ -518,9 +512,7 @@
         : text.length * 2;
       if (bytes > settings.maxDocumentBytes) {
         responseLimitReached = true;
-        const error = new Error("A FapFolder post response exceeded its size limit.");
-        error.code = "DOCUMENT_LIMIT";
-        throw error;
+        throw Object.assign(new Error("A FapFolder post response exceeded its size limit."), { code: "DOCUMENT_LIMIT" });
       }
       reserveDocumentBytes(bytes);
       return text;

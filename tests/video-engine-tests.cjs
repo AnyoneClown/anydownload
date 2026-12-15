@@ -262,6 +262,7 @@ assert.deepEqual(EnginePage.ruleHeaderList({ Referer: "https://a.example/\r\nX: 
   assert.match(bridge, /'js_runtimes': \{\}/);
 
   console.log("All video engine checks passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

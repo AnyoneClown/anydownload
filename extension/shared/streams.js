@@ -56,6 +56,7 @@
     }
   }
 
+  /** @returns {never} */
   function fail(code, message) {
     throw new StreamError(code, message);
   }

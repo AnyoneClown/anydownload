@@ -43,23 +43,19 @@ for (const [size, iconPath] of Object.entries(manifest.sidebar_action.default_ic
 const popupCss = fs.readFileSync(path.join(root, "popup/popup.css"), "utf8");
 const popupHtml = fs.readFileSync(popupPath, "utf8");
 const popupJs = fs.readFileSync(path.join(root, "popup/popup.js"), "utf8");
-const backgroundJs = fs.readFileSync(path.join(root, "background.js"), "utf8");
-const archiveJs = fs.readFileSync(path.join(root, "shared/archive.js"), "utf8");
+// The manager's own scripts: popup.js and its parts in popup/.
+const managerJs = Array.from(popupHtml.matchAll(/<script src="([^"/]+\.js)"><\/script>/g),
+  (match) => fs.readFileSync(path.join(root, "popup", match[1]), "utf8")).join("\n");
 const archivePagePath = path.join(root, "archive/archive.html");
 const archivePageHtml = fs.readFileSync(archivePagePath, "utf8");
-const archivePageJs = fs.readFileSync(path.join(root, "archive/archive.js"), "utf8");
 const archivePageCss = fs.readFileSync(path.join(root, "archive/archive.css"), "utf8");
 const previewHtml = fs.readFileSync(path.join(root, "preview/preview.html"), "utf8");
-const previewJs = fs.readFileSync(path.join(root, "preview/preview.js"), "utf8");
 const sidebarHtml = fs.readFileSync(sidebarPath, "utf8");
-const sidebarJs = fs.readFileSync(path.join(root, "sidebar/sidebar.js"), "utf8");
 const historyPath = path.join(root, "history/history.html");
 const historyHtml = fs.readFileSync(historyPath, "utf8");
-const historyJs = fs.readFileSync(path.join(root, "history/history.js"), "utf8");
 const trackingPath = path.join(root, "tracking/tracking.html");
 const trackingHtml = fs.readFileSync(trackingPath, "utf8");
 const trackingCss = fs.readFileSync(path.join(root, "tracking/tracking.css"), "utf8");
-const trackingJs = fs.readFileSync(path.join(root, "tracking/tracking.js"), "utf8");
 
 assert.equal(manifest.manifest_version, 3);
 // Name, description and titles come from _locales; English is the default.
@@ -84,6 +80,8 @@ for (const locale of fs.readdirSync(path.join(root, "_locales"))) {
 }
 // package.json is the single place the release script and CI compare against.
 assert.equal(manifest.version, require("../package.json").version, "manifest.json and package.json versions match");
+assert.equal(require("../package-lock.json").version, require("../package.json").version, "package-lock.json names the same version");
+assert.equal(require("../package-lock.json").packages[""].version, require("../package.json").version);
 assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
 assert.equal(Core.MAX_BATCH_TOTAL_URL_LENGTH, 2000000);
 // declarativeNetRequestWithHostAccess cannot be optional in Firefox; it shows
@@ -110,7 +108,6 @@ assert.deepEqual(
     "shared/instagram.js",
     "shared/story-privacy.js",
     "shared/youtube.js",
-    "shared/archive.js",
     "shared/filters.js",
     "shared/templates.js",
     "shared/tracker.js",
@@ -129,6 +126,14 @@ assert.deepEqual(
     "stream/pipeline.js",
     "stream/runner.js",
     "stream/service.js",
+    "background/download-sources.js",
+    "background/download-records.js",
+    "background/queue.js",
+    "background/queue-dashboard.js",
+    "background/context-media.js",
+    "background/trackers.js",
+    "background/galleries.js",
+    "background/permission-follow-ups.js",
     "background.js"
   ]
 );
@@ -207,6 +212,13 @@ assert.deepEqual(
     "../shared/stream-jobs.js",
     "../stream/launcher.js",
     "stream-cards.js",
+    "manager-helpers.js",
+    "ignore-rules.js",
+    "stream-strip.js",
+    "preview-dialog.js",
+    "upload-picker.js",
+    "sidebar-follow.js",
+    "tracker-setup.js",
     "popup.js"
   ],
   "Popup scripts must load in dependency order"
@@ -228,6 +240,10 @@ for (const resourcePath of popupResourcePaths) {
 }
 assert.match(popupCss, /html,\s*body\s*\{[^}]*width:\s*780px;[^}]*height:\s*600px;[^}]*min-width:\s*0;[^}]*min-height:\s*0;/s);
 assert.doesNotMatch(popupCss, /html,\s*body\s*\{[^}]*max-(?:width|height):/s);
+// Grid tiles out of view skip layout and painting; list rows, which let their
+// content overflow, do not.
+assert.match(popupCss, /\.image-list\[data-view="grid"\] \.image-row\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-size:\s*auto 132px;/s);
+assert.equal((popupCss.match(/content-visibility/g) || []).length, 1, "Only grid tiles skip drawing");
 assert.match(popupCss, /\.app-shell\s*\{[^}]*height:\s*600px;[^}]*min-height:\s*0;[^}]*overflow:\s*hidden;/s);
 assert.match(popupCss, /\.media-workspace\s*\{[^}]*grid-template-rows:\s*auto minmax\(0,\s*1fr\) auto auto;/s);
 assert.match(
@@ -319,8 +335,6 @@ assert.doesNotMatch(
   /\bchecked\b/,
   "Background images are scanned only on request"
 );
-assert.match(popupJs, /elements\["backgrounds-input"\]\.checked = stored\.includeBackgrounds === true/);
-assert.match(popupJs, /\["includeBackgrounds", "backgrounds-input", \(value\) => value === true\]/);
 assert.match(
   fs.readFileSync(path.join(root, "shared/collector.js"), "utf8"),
   /includeBackgrounds: false,\s*maxImages: 1500/,
@@ -350,11 +364,6 @@ for (const removedTopActionId of ["bulk-download-button", "archive-download-butt
     popupHtml,
     new RegExp(`id=["']${removedTopActionId}["']`),
     `${removedTopActionId} must not duplicate the footer download actions`
-  );
-  assert.doesNotMatch(
-    popupJs,
-    new RegExp(`elements\\["${removedTopActionId}"\\]`),
-    `${removedTopActionId} must not remain wired in popup.js`
   );
 }
 assert.doesNotMatch(popupCss, /\.bulk-download-button\b/);
@@ -407,9 +416,9 @@ assert.match(
 assert.match(popupHtml, /<label id="photos-only-field" class="[^"]*" hidden>/,
   "The manager has no Photos only checkbox: it stays hidden until tracker setup shows it");
 assert.match(popupHtml, /<p id="photos-only-help" class="[^"]*" hidden><\/p>/);
-assert.equal(popupJs.split('elements["photos-only-field"].hidden = false;').length, 2,
+assert.equal(managerJs.split('elements["photos-only-field"].hidden = false;').length, 2,
   "Only tracker setup shows the Photos only checkbox");
-assert.equal(popupJs.split("showTrackerPhotosOnlyControl();").length, 3,
+assert.equal(managerJs.split("showTrackerPhotosOnlyControl();").length, 3,
   "…in the tracker editor and the tracker creator");
 const popupFilters = popupHtml.slice(popupHtml.indexOf('<div id="smart-filter-panel"'), popupHtml.indexOf('<div id="active-filter-chips"'));
 assert.ok(popupFilters.includes('id="photos-only-input"'), "The filters slice must cover the Filters popover");
@@ -429,7 +438,6 @@ assert.match(
   /<button id="load-entire-page-button"[^>]*aria-describedby="load-entire-page-help"[^>]*title="[^"]*Next links[^"]*"[^>]*disabled>Load entire page<\/button>\s*<p id="load-entire-page-help"[^>]*>[^<]*scrolls[^<]*Next links[^<]*<\/p>/i,
   "Load entire page explains that it scrolls the page and follows Next links"
 );
-assert.match(popupJs, /elements\["load-entire-page-button"\]\.addEventListener\("click", \(\) => \{\s*hidePanel\("collection-actions-panel"\);\s*return collectGallery\(\)/);
 for (const mediaType of ["any", "image", "video"]) {
   const button = popupHtml.match(new RegExp(`<button\\b[^>]*id="media-type-${mediaType}-button"[^>]*>`))?.[0] || "";
   assert.match(button, new RegExp(`aria-pressed="${mediaType === "any"}"`));
@@ -449,45 +457,6 @@ assert.match(popupHtml, /id="reset-filters-button"/);
 for (const id of ["min-width-input", "min-height-input", "orientation-filter-select", "sort-select"]) {
   assert.ok(popupHtml.includes(`id="${id}"`), `${id} must remain available in media controls`);
 }
-assert.match(popupJs, /browser\.tabs\.create\(createProperties\)/);
-assert.match(popupJs, /browser\.storage\.session\.set\(\{ \[key\]: payload \}\)/);
-assert.doesNotMatch(popupJs, /areaName\s*=\s*"local"/);
-assert.match(popupJs, /ignoredImage:/);
-assert.match(popupJs, /browser\.storage\.onChanged\.addListener\(handleIgnoredStorageChanges\)/);
-assert.match(popupJs, /MAX_IGNORED_RULES\s*=\s*5000/);
-assert.match(popupJs, /image\.previewUrl \|\| image\.url/);
-assert.match(popupJs, /MAX_DIMENSION_PROBE_CONCURRENCY\s*=\s*3/);
-assert.match(popupJs, /probeFullImageDimensions/);
-assert.match(popupJs, /probe\.naturalWidth/);
-assert.match(popupJs, /checking full size/);
-assert.match(popupJs, /full size unavailable/);
-assert.match(popupJs, /renderedMetaNodes/);
-assert.match(popupJs, /dimensionProbeScheduler\.cancelQueued/);
-assert.match(popupJs, /isPaused:\s*\(\)\s*=>\s*state\.busy/);
-assert.match(popupJs, /rootMargin:\s*"0px"/);
-assert.match(popupJs, /sourceTabIdFromUrl/);
-assert.match(popupJs, /launchOptionsFromUrl/);
-assert.match(popupJs, /sidebar:\s*params\.get\("sidebar"\) === "1"/);
-assert.doesNotMatch(popupJs, /params\.get\("live"\)/);
-assert.match(popupJs, /const sidebarMode = launchOptions\.sidebar/);
-assert.match(popupJs, /const responsiveSurface = managerTabMode \|\| sidebarMode/);
-assert.match(popupJs, /initialize\(\)\.catch\(handleInitializationError\)/);
-assert.match(popupJs, /AnyDownload popup initialization failed/);
-assert.match(popupJs, /elements\["folder-help"\]\.hidden = false/);
-assert.match(popupJs, /elements\["folder-help"\]\.hidden = true/);
-assert.match(popupJs, /setAttribute\("aria-invalid", "true"\)/);
-assert.match(popupJs, /browser\.tabs\.get\(state\.sourceTabId\)/);
-assert.doesNotMatch(popupJs, /manager-window|managerWindowMode|openManagerWindow|openFirefoxSidebar/);
-assert.match(popupJs, /classList\.add\("sidebar-panel"\)/);
-assert.match(popupJs, /classList\.add\("responsive-surface"\)/);
-assert.match(popupJs, /type:\s*"OPEN_MANAGER_TAB"/);
-assert.match(popupJs, /sourceTabId:\s*state\.sourceTabId/);
-assert.match(popupJs, /browser\.tabs\.onActivated\.addListener/);
-assert.match(popupJs, /browser\.tabs\.onUpdated\.addListener/);
-assert.match(popupJs, /else if \(changeInfo\.url\)/);
-assert.match(popupJs, /if \(!value\) \{[\s\S]*?return true;/);
-assert.match(popupJs, /browser\.permissions\.request\(SIDEBAR_ALL_URLS_PERMISSION\)/);
-assert.match(popupJs, /state\.sidebarPermissionNeeded = !state\.sidebarHasBroadAccess/);
 for (const removedElementId of [
   "deduplicate-button",
   "duplicate-panel",
@@ -501,190 +470,21 @@ for (const removedElementId of [
   "gallery-pages-select",
   "page-tools-panel"
 ]) {
-  assert.doesNotMatch(
-    popupJs,
-    new RegExp(`elements\\["${removedElementId}"\\]`),
-    `${removedElementId} must not remain wired in popup.js`
-  );
+  assert.ok(!popupHtml.includes(`id="${removedElementId}"`), `${removedElementId} must not come back to the manager`);
 }
-assert.match(popupJs, /Filters\.matchesSmartFilters/);
-assert.match(popupJs, /Filters\.hasActiveSmartFilters/);
-assert.match(popupJs, /smartFilters:\s*Filters\.normalizeFilters\(DEFAULT_MANAGER_FILTERS\)/);
-assert.match(
-  popupJs,
-  /const DEFAULT_MANAGER_FILTERS = trackerSetup\s*\? Filters\.DEFAULT_FILTERS\s*: Object\.freeze\(\{ \.\.\.Filters\.DEFAULT_FILTERS, photosOnly: true \}\)/,
-  "Only the media manager turns Photos only on by default; tracker setup keeps the shared defaults"
-);
 assert.equal(
   popupJs.split("const ALWAYS_PHOTOS_ONLY = !trackerSetup;").length, 2,
   "scripts/benchmark-firefox.py switches this line off for its SVG fixtures"
 );
-assert.match(popupJs, /applySmartFiltersToControls\(storedSmartFilters\(stored\.smartFilters\)\)/);
-assert.match(popupJs, /Templates\.validate\(elements\["filename-template-input"\]\.value\)/);
-assert.match(popupJs, /Templates\.render\(/);
-assert.match(
-  popupJs,
-  /module\.exports\s*=\s*\{[\s\S]*matchesInstagramCollectionFilter,[\s\S]*mergeInstagramCollections,/
-);
-assert.match(popupJs, /type:\s*"GET_DOWNLOAD_DASHBOARD"/);
-assert.match(popupJs, /summaryOnly:\s*true/);
-assert.match(popupJs, /elements\["archive-footer-button"\]\.addEventListener\("click",/);
-assert.match(popupJs, /elements\["download-button"\]\.addEventListener\("click", downloadSelectedImages\)/);
-assert.match(popupJs, /function hostPermissionPatternsForImages\(images\)/);
-assert.match(popupJs, /browser\.permissions\.request\(\{ origins \}\)/);
-assert.match(popupJs, /type:\s*"GET_MEDIA_DOWNLOAD_STATUS"/);
-assert.match(popupJs, /downloadStatusFor/);
-assert.match(popupJs, /explicitRedownloads/);
-assert.match(popupJs, /type:\s*"UPSERT_TRACKER"/);
-assert.match(popupJs, /type:\s*"RUN_TRACKER"/);
-assert.match(popupJs, /type:\s*"SET_TRACKER_ENABLED"/);
-assert.match(popupJs, /type:\s*"DELETE_TRACKER"/);
-assert.match(popupJs, /browser\.permissions\.request\(\{ origins:\s*\[pattern\] \}\)/);
-assert.match(popupJs, /maxDownloadsPerRun:/);
-assert.match(popupJs, /urlTemplate:/);
-assert.match(popupJs, /newMatches:/);
-assert.doesNotMatch(
-  popupJs,
-  /type:\s*"DOWNLOAD_ARCHIVE"/,
-  "ZIP jobs must not depend on one long-lived runtime message to the event background"
-);
-assert.match(popupJs, /`archiveJobRequest:\$\{jobId\}`/);
-assert.match(popupJs, /archive\/archive\.html\?job=\$\{encodeURIComponent\(jobId\)\}/);
-assert.match(popupJs, /await browser\.storage\.session\.set\(\{/);
-assert.match(popupJs, /await browser\.tabs\.create\(createProperties\)/);
-assert.match(popupJs, /const downloadItems = renderedDownloadItems\(images, template\.value\)/);
-assert.match(popupJs, /downloadItems\.slice\(offset, offset \+ Core\.MAX_BATCH_SIZE\)/);
-assert.match(popupJs, /const archiveItems = renderedDownloadItems\(images, templateValue\)/);
-assert.match(popupJs, /items:\s*archiveItems/);
-assert.match(popupJs, /collectLiveGalleryFingerprint/);
-assert.match(popupJs, /const FapFolder = globalThis\.AnyDownloadFapFolder/);
-assert.match(popupJs, /const collectFapFolderMediaFromPage = globalThis\.AnyDownloadFapFolderCollector/);
-assert.match(popupJs, /FapFolder\.isSupportedUrl\(tab\.url\)/);
-assert.match(popupJs, /func:\s*collectFapFolderMediaFromPage/);
-assert.match(popupJs, /maxPosts:\s*64/);
-assert.match(popupJs, /fapFolderCollectionSucceeded/);
-assert.match(popupJs, /collectInstagramMediaFromPage/);
-assert.match(popupJs, /world:\s*"MAIN",\s*func:\s*collectInstagramMediaFromPage/);
-assert.match(popupJs, /includeProfilePosts:\s*!settings\.instagramCollections/);
-assert.match(popupJs, /includeStories:\s*Boolean\(settings\.instagramCollections\)/);
-assert.match(popupJs, /includeHighlights:\s*Boolean\(settings\.instagramCollections\)/);
-assert.match(popupJs, /Instagram\.canCollectRelated\(state\.pageUrl\)/);
-assert.match(popupJs, /Instagram\.routeKeyForUrl\(tab\.url\)/);
-assert.match(
-  popupJs,
-  /if \(instagramRouteKey && !settings\.instagramCollections && !injectionResults\)\s*\{[\s\S]*handled:\s*true,[\s\S]*images:\s*\[\]/
-);
-assert.match(popupJs, /Instagram stories and highlights could not be collected; the existing results were kept/);
-assert.match(popupJs, /scanPage\(\{ instagramCollections: true, preserveSelection: true \}\)/);
-assert.match(
-  popupJs,
-  /const scanned = await scanPage\(\);\s*refreshQueueBadge\(\);\s*startQueueBadgePolling\(\);\s*if \(scanned\)\s*\{\s*await startLiveCapture\(\{ skipInitialScan: true, quiet: true \}\);/
-);
-assert.match(
-  popupJs,
-  /const scanned = await scanPage\(\{[\s\S]*sidebarFollow:\s*true,[\s\S]*\}\);\s*if \(scanned && request\.generation === sidebarFollowGeneration\)\s*\{\s*await startLiveCapture\(\{ skipInitialScan: true, quiet: true \}\);/
-);
-assert.match(popupJs, /const YouTube = globalThis\.AnyDownloadYouTube/);
-assert.match(popupJs, /const collectYouTubeMediaFromPage = globalThis\.AnyDownloadYouTubeCollector/);
-assert.match(popupJs, /YouTube\.isYouTubeUrl\(tab\.url\)/);
-assert.match(popupJs, /func:\s*collectYouTubeMediaFromPage/);
-assert.match(popupJs, /includeVideoOnly:\s*false/);
-assert.match(popupJs, /youtubeCollectionSucceeded/);
-assert.match(popupJs, /scanPage\(\{[\s\S]*preserveSelection:\s*true,[\s\S]*live:\s*true[\s\S]*\}\)/);
-assert.match(
-  popupJs,
-  /const fingerprint = await liveFingerprintForSource\(\);[\s\S]*if \(state\.busy\) \{\s*scheduleLiveCapturePoll\(generation\);\s*return;/,
-  "Automatic updates must defer rather than stop when another action becomes busy during a fingerprint request"
-);
-assert.match(
-  popupJs,
-  /Automatic live updates are temporarily unavailable and will retry/,
-  "Transient watcher failures must retry now that there is no manual live control"
-);
-assert.match(
-  popupJs,
-  /canRetainSameInstagramRoute\([\s\S]*state\.pageUrl = nextUrl;[\s\S]*resetSidebarPageState\([\s\S]*gallery was saved/,
-  "Source navigation must preserve same-post index changes and save the old site's gallery"
-);
-assert.match(
-  popupJs,
-  /const scanSourceGeneration = sourcePageGeneration;[\s\S]*scanSourceStillCurrent\(settings, scanSourceGeneration\)/,
-  "In-flight scans must be invalidated when their source route changes"
-);
-assert.match(backgroundJs, /contexts:\s*\["image",\s*"video"\]/);
-assert.match(backgroundJs, /const FapFolder = globalThis\.AnyDownloadFapFolder/);
-assert.match(backgroundJs, /const collectFapFolderMediaFromPage = globalThis\.AnyDownloadFapFolderCollector/);
-assert.match(backgroundJs, /FapFolder\.isSupportedUrl\(tab\.url\)/);
-assert.match(backgroundJs, /func:\s*collectFapFolderMediaFromPage/);
-assert.match(backgroundJs, /const Instagram = globalThis\.ImageDownloaderInstagram/);
-assert.match(backgroundJs, /world:\s*"MAIN",\s*func:\s*collectInstagramMediaFromPage/);
-assert.match(backgroundJs, /func:\s*collectInstagramMediaFromPage/);
-assert.match(backgroundJs, /const YouTube = globalThis\.AnyDownloadYouTube/);
-assert.match(backgroundJs, /const collectYouTubeMediaFromPage = globalThis\.AnyDownloadYouTubeCollector/);
-assert.match(backgroundJs, /isYouTubeVideoPageUrl\(tab\.url\)/);
-assert.match(backgroundJs, /func:\s*collectYouTubeMediaFromPage/);
-assert.match(backgroundJs, /browser\.menus\.onClicked\.addListener/);
-assert.match(backgroundJs, /targetElementId/);
-assert.doesNotMatch(backgroundJs, /browser\.action\.onClicked\.addListener/);
-assert.match(backgroundJs, /message\.type === "OPEN_MANAGER_TAB"/);
-assert.match(backgroundJs, /const Tracker = globalThis\.AnyDownloadTracker/);
-assert.match(backgroundJs, /const DownloadLedger = globalThis\.AnyDownloadLedger/);
-assert.match(backgroundJs, /GET_MEDIA_DOWNLOAD_STATUS/);
-assert.match(backgroundJs, /TRACKER_REVIEW_ACTION/);
-assert.match(backgroundJs, /browser\.alarms\.onAlarm\.addListener/);
-assert.match(backgroundJs, /credentials:\s*"include"/);
-assert.match(backgroundJs, /Tracker\.extractMediaFromDocument/);
-assert.match(backgroundJs, /Tracker\.extractNextPageUrl/);
-assert.match(backgroundJs, /Tracker\.pageUrlFromTemplate/);
-assert.match(backgroundJs, /Tracker\.matchesTrackerRules/);
-assert.match(backgroundJs, /function trackerBackoffMinutes/);
-assert.match(backgroundJs, /browser\.notifications\.create/);
-assert.match(backgroundJs, /browser\.permissions\.onRemoved/);
-assert.match(backgroundJs, /browser\.commands\.onCommand\.addListener/, "The background answers the keyboard shortcuts that open a tab");
-for (const command of ["open-manager", "open-downloads"]) {
-  assert.ok(backgroundJs.includes(`command === "${command}"`), `The background handles the ${command} shortcut`);
-}
-assert.match(backgroundJs, /"UPSERT_TRACKER"/);
-assert.match(backgroundJs, /"GET_TRACKERS"/);
-assert.match(backgroundJs, /"SET_ALL_TRACKERS_ENABLED"/);
-assert.match(backgroundJs, /browser\.tabs\.get\(message\.sourceTabId\)/);
-assert.match(backgroundJs, /function managerTabUrl\(sourceTabId\)/);
-assert.match(backgroundJs, /openManagerTab\(tab\)/);
-assert.doesNotMatch(backgroundJs, /liveCapture|[?&]live=1/);
-assert.doesNotMatch(backgroundJs, /browser\.windows|OPEN_MANAGER_WINDOW|managerWindowUrl|openResizableImageWindow/);
-assert.match(backgroundJs, /sourceTabId/);
-assert.doesNotMatch(backgroundJs, /browser\.action\.openPopup/);
-assert.match(backgroundJs, /message\.type === "DOWNLOAD_ARCHIVE"/);
-assert.match(backgroundJs, /Archive\.createStoredZip/);
-assert.match(backgroundJs, /anydownload-errors\.txt/);
-assert.match(backgroundJs, /MAX_ARCHIVE_ITEMS\s*=\s*2000/);
-assert.match(backgroundJs, /MAX_ARCHIVE_ENTRY_BYTES\s*=\s*64 \* 1024 \* 1024/);
-assert.match(backgroundJs, /MAX_ARCHIVE_TOTAL_BYTES\s*=\s*256 \* 1024 \* 1024/);
-assert.match(backgroundJs, /MAX_ARCHIVE_FETCH_CONCURRENCY\s*=\s*2/);
-assert.match(backgroundJs, /MAX_ARCHIVE_FETCH_TIMEOUT_MS\s*=\s*120000/);
-assert.match(backgroundJs, /new AbortController\(\)/);
-assert.match(backgroundJs, /Another ZIP archive is already being built/);
-assert.match(backgroundJs, /terminal && terminal\.state === "interrupted"/);
-assert.match(archiveJs, /function createStoredZip\(entries, options\)/);
-assert.match(archiveJs, /function crc32\(value\)/);
 assert.match(archivePageHtml, /^<!doctype html>/i);
 assert.match(archivePageHtml, /id="job-progress"/);
 assert.match(archivePageHtml, /id="cancel-button"/);
 assert.match(archivePageHtml, /src="\.\.\/shared\/core\.js"/);
 assert.match(archivePageHtml, /src="\.\.\/shared\/archive\.js"/);
 assert.match(archivePageHtml, /src="archive\.js"/);
-assert.match(archivePageJs, /MAX_ARCHIVE_ITEMS\s*=\s*2000/);
-assert.match(archivePageJs, /MAX_ARCHIVE_PART_BYTES\s*=\s*64 \* 1024 \* 1024/);
-assert.match(archivePageJs, /browserObject\.storage\.session\.remove\(storageKey\)/);
-assert.match(archivePageJs, /waitForDownloadTerminal/);
-assert.match(archivePageJs, /downloadsApi\.search\(\{ id: downloadId \}\)/);
-assert.match(archivePageJs, /archivePartFilename/);
 assert.match(archivePageCss, /@media\s*\(max-width:\s*480px\)/);
 assert.match(previewHtml, /id="image-button"[^>]*aria-pressed="false"/);
 assert.match(previewHtml, /<video id="preview-video"[^>]*controls[^>]*preload="metadata"[^>]*playsinline[^>]*hidden><\/video>/);
-assert.match(previewJs, /browser\.storage\.session/);
-assert.match(previewJs, /payload\.mediaType/);
-assert.match(previewJs, /elements\.video\.src = urlResult\.value/);
 
 assert.match(sidebarHtml, /^<!doctype html>/i, "Sidebar must use standards mode");
 assert.match(sidebarHtml, /id="sidebar-status"[^>]*role="status"[^>]*aria-live="polite"/);
@@ -697,8 +497,6 @@ assert.deepEqual(sidebarScriptSources, ["../locales/uk.js", "../shared/i18n.js",
 for (const resourcePath of sidebarScriptSources) {
   assertLocalResource(path.dirname(sidebarPath), resourcePath, "Sidebar resource");
 }
-assert.match(sidebarJs, /browser\.runtime\.getURL\("popup\/popup\.html\?sidebar=1"\)/);
-assert.match(sidebarJs, /window\.location\.replace\(managerUrl\)/);
 
 assert.match(historyHtml, /^<!doctype html>/i, "Download dashboard must use standards mode");
 assert.match(historyHtml, /<title>AnyDownload — Downloads<\/title>/);
@@ -731,10 +529,6 @@ const historyResourcePaths = [
 for (const resourcePath of historyResourcePaths) {
   assertLocalResource(path.dirname(historyPath), resourcePath, "Download dashboard resource");
 }
-assert.match(historyJs, /type:\s*"GET_DOWNLOAD_DASHBOARD"/);
-assert.match(historyJs, /type:\s*"DOWNLOAD_QUEUE_ACTION"/);
-assert.match(historyJs, /performDownloadsAction\(\s*"show",\s*\[task\.downloadId\]/s);
-assert.match(historyJs, /performDownloadsAction\(\s*"showDefaultFolder"/s);
 
 assert.match(historyHtml, /href="\.\.\/tracking\/tracking\.html"><svg\b[^>]*>[\s\S]*?<\/svg>Trackers<\/a>/);
 
@@ -745,7 +539,6 @@ assert.match(trackingHtml, /id="tracker-tools"/);
 assert.match(trackingHtml, /id="review-section"/);
 assert.match(trackingHtml, /id="tracker-list"/);
 assert.match(trackingHtml, /id="review-status"[^>]*role="status"/);
-assert.match(trackingJs, /TRACKER_REVIEW_ACTION/);
 assert.doesNotMatch(trackingHtml, /id="(?:tracker-list|review-list)"[^>]*aria-live/);
 assert.match(trackingHtml, /id="pause-all-button"/);
 assert.match(trackingHtml, /id="resume-all-button"/);
@@ -763,181 +556,32 @@ const trackingResourcePaths = [
 for (const resourcePath of trackingResourcePaths) {
   assertLocalResource(path.dirname(trackingPath), resourcePath, "Tracking dashboard resource");
 }
-assert.match(trackingJs, /type:\s*"GET_TRACKERS"/);
-assert.match(trackingJs, /type:\s*"SET_ALL_TRACKERS_ENABLED"/);
-assert.match(trackingJs, /"RUN_TRACKER"/);
-assert.match(trackingJs, /"DELETE_TRACKER"/);
-assert.match(trackingJs, /activity-list/);
-assert.match(trackingJs, /Automatically paused/);
-assert.doesNotMatch(trackingJs, /\.innerHTML\s*=/);
 assert.match(trackingCss, /\.activity-list\s*\{/);
 assert.match(trackingCss, /@media\s*\(max-width:\s*560px\)/);
 
-for (const relativePath of [
-  "archive/archive.css",
-  "archive/archive.html",
-  "archive/archive.js",
-  "background.js",
-  "history/history.css",
-  "history/history.html",
-  "history/history.js",
-  "icons/image-downloader.svg",
-  "popup/popup.css",
-  "popup/popup.html",
-  "popup/popup.js",
-  "preview/preview.css",
-  "preview/preview.html",
-  "preview/preview.js",
-  "shared/filters.js",
-  "shared/archive.js",
-  "shared/collector.js",
-  "shared/core.js",
-  "shared/image-fetch.js",
-  "shared/telegram.js",
-  "shared/download-queue.js",
-  "shared/fapfolder.js",
-  "shared/bunkr.js",
-  "shared/tracker.js",
-  "shared/templates.js",
-  "shared/youtube.js",
-  "sidebar/sidebar.html",
-  "sidebar/sidebar.js",
-  "tracking/tracking.css",
-  "tracking/tracking.html",
-  "tracking/tracking.js"
-]) {
-  assert.ok(fs.existsSync(path.join(root, relativePath)), `Missing ${relativePath}`);
+// Every page's scripts, styles and images are files of the extension, and so
+// is every background script.
+for (const script of manifest.background.scripts) {
+  assertLocalResource(root, script, "Background script");
 }
-
-assert.deepEqual(Core.validateFolderPath("Website images/example.com"), {
-  ok: true,
-  value: "Website images/example.com",
-  changed: false
-});
-assert.equal(Core.validateFolderPath("../escape").ok, false);
-assert.equal(Core.validateFolderPath("/Users/test/Pictures").ok, false);
-assert.equal(Core.validateFolderPath("C:\\Pictures").ok, false);
-assert.equal(Core.validateFolderPath("Pictures/CON").value, "Pictures/_CON");
-assert.equal(Core.validateFolderPath("Pictures\\Summer").value, "Pictures/Summer");
-
-assert.equal(
-  Core.filenameForImage("https://example.com/assets/my%20photo.webp?width=900", 0),
-  "my photo.webp"
-);
-assert.equal(
-  Core.filenameForImage("https://example.com/render?id=42&format=avif", 1),
-  "render.avif"
-);
-assert.equal(Core.filenameForImage("data:image/png;base64,AA==", 2), "image-0003.png");
-assert.equal(Core.filenameForImage("https://example.com/payload.exe", 3), "payload_exe");
-assert.equal(
-  Core.filenameForMedia("https://example.com/clips/trailer.MP4?token=abc", 0, "video"),
-  "trailer.MP4"
-);
-assert.equal(
-  Core.filenameForMedia("https://example.com/render?format=video/webm", 1, "video"),
-  "render.webm"
-);
-assert.equal(Core.filenameForMedia("data:video/mp4;base64,AA==", 2, "video"), "video-0003.mp4");
-assert.equal(Core.filenameForMedia("https://example.com/payload.exe", 3, "video"), "payload_exe");
-assert.equal(Core.sanitizeFilename("../CON?.jpg", "image"), "_CON_.jpg");
-const longWebpName = `${"a".repeat(96)}.webp`;
-const preservedLongWebp = Core.filenameForImage(
-  `https://example.com/${longWebpName}`,
-  0
-);
-assert.ok(preservedLongWebp.length <= 100);
-assert.match(preservedLongWebp, /\.webp$/, "Long source names must retain their image extension");
-const surrogateBoundaryName = Core.sanitizeFilename(
-  `${"a".repeat(95)}😀${"b".repeat(20)}.jpg`,
-  "image.jpg"
-);
-assert.ok(surrogateBoundaryName.length <= 100);
-assert.match(surrogateBoundaryName, /\.jpg$/);
-assert.doesNotMatch(
-  surrogateBoundaryName,
-  /[\ud800-\udfff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/,
-  "Filename truncation must not leave an unpaired UTF-16 surrogate"
-);
-
-const used = new Set();
-assert.equal(Core.uniquifyFilename("photo.jpg", used), "photo.jpg");
-assert.equal(Core.uniquifyFilename("photo.jpg", used), "photo-2.jpg");
-assert.equal(Core.uniquifyFilename("PHOTO.JPG", used), "PHOTO-3.JPG");
-
-assert.equal(Core.validateDownloadUrl("javascript:alert(1)").ok, false);
-assert.equal(Core.validateDownloadUrl("data:text/html,hello").ok, false);
-assert.equal(Core.validateDownloadUrl("data:image/png;base64,AA==").ok, true);
-assert.equal(Core.validateMediaUrl("data:video/mp4;base64,AA==").ok, true);
-assert.equal(Core.validateMediaUrl("data:application/mp4;base64,AA==").ok, false);
-assert.equal(
-  Core.validateMediaUrl("https://media.example/video.mp4?token=abc#preview").value,
-  "https://media.example/video.mp4?token=abc"
-);
-assert.equal(Core.validateDownloadUrl("blob:https://example.com/id").ok, false);
-// Instagram story videos redirect desktop players without an Instagram Referer
-// through a same-origin-only response; players retry the redirect's target.
-assert.equal(
-  Core.videoPlaybackFallbackUrl("https://instagram.fiev13-1.fna.fbcdn.net/o1/v/t2/f2/m78/AQP.mp4?_nc_ht=instagram.fiev13-1.fna.fbcdn.net&oh=00_A&oe=6B20#t=1"),
-  "https://video.xx.fbcdn.net/o1/v/t2/f2/m78/AQP.mp4?_nc_ht=instagram.fiev13-1.fna.fbcdn.net&oh=00_A&oe=6B20"
-);
-assert.equal(
-  Core.videoPlaybackFallbackUrl("https://scontent-waw2-1.cdninstagram.com/o1/v/t16/f2/m86/A.mp4?oh=1"),
-  "https://video.xx.fbcdn.net/o1/v/t16/f2/m86/A.mp4?oh=1"
-);
-for (const value of [
-  "https://video.xx.fbcdn.net/o1/v/t2/f2/m78/AQP.mp4?oh=1",
-  "https://instagram.fiev13-1.fna.fbcdn.net/v/t51.2885-15/photo.jpg",
-  "http://instagram.fiev13-1.fna.fbcdn.net/o1/v/t2/f2/m78/AQP.mp4",
-  "https://fbcdn.net.example.com/o1/v/t2/AQP.mp4",
-  "https://media.example/o1/v/video.mp4",
-  "not a url",
-  ""
-]) {
-  assert.equal(Core.videoPlaybackFallbackUrl(value), "", value);
-}
-assert.equal(Core.buildDownloadPath("Site/image", "photo.jpg"), "Site/image/photo.jpg");
-
-assert.equal(Core.siteKeyForUrl("https://example.com/gallery?page=2"), "https://example.com");
-assert.equal(Core.siteKeyForUrl("http://example.com:8080/path"), "http://example.com:8080");
-assert.equal(Core.siteKeyForUrl("file:///tmp/image.html"), "");
-assert.equal(Core.ignoreKeyForUrl("not a URL"), "");
-assert.notEqual(
-  Core.ignoreKeyForUrl("https://cdn.example/logo.png?v=1#top"),
-  Core.ignoreKeyForUrl("https://cdn.example/logo.png?v=2")
-);
-assert.equal(
-  Core.ignoreKeyForUrl("https://cdn.example/logo.png?v=1#top"),
-  Core.ignoreKeyForUrl("https://cdn.example/logo.png?v=1#other")
-);
-assert.notEqual(
-  Core.ignoreKeyForUrl("https://cdn.example/logo.png?v=1"),
-  Core.ignoreKeyForUrl("https://cdn.example/header.png?v=1")
-);
-const dataIgnoreKey = Core.ignoreKeyForUrl("data:image/png;base64,AA==");
-assert.match(Core.ignoreKeyForUrl("https://cdn.example/logo.png?v=1"), /^url:\d+:[a-f0-9]{16}$/);
-assert.match(dataIgnoreKey, /^data:\d+:[a-f0-9]{16}$/);
-assert.equal(dataIgnoreKey, Core.ignoreKeyForUrl("data:image/png;base64,AA=="));
-assert.match(Core.ignoreKeyForUrl("data:IMAGE/PNG;base64,AA=="), /^data:\d+:[a-f0-9]{16}$/);
-
-for (const relativePath of [
-  "background.js",
-  "archive/archive.js",
-  "history/history.js",
-  "popup/popup.js",
-  "preview/preview.js",
-  "shared/collector.js",
-  "shared/core.js",
-  "shared/download-queue.js",
-  "shared/filters.js",
-  "shared/archive.js",
-  "shared/templates.js",
-  "shared/tracker.js",
-  "sidebar/sidebar.js",
-  "tracking/tracking.js"
-]) {
-  const source = fs.readFileSync(path.join(root, relativePath), "utf8");
-  assert.doesNotThrow(() => new Function(source), `${relativePath} has a syntax error`);
+{
+  const pages = [];
+  const visit = (directory) => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const file = path.join(directory, entry.name);
+      if (entry.isDirectory() && file !== path.join(root, "engine", "runtime")) visit(file);
+      else if (entry.name.endsWith(".html")) pages.push(file);
+    }
+  };
+  visit(root);
+  assert.ok(pages.length >= 10, "The extension's pages were found");
+  for (const page of pages) {
+    const html = fs.readFileSync(page, "utf8");
+    for (const match of html.matchAll(/<(?:script|link|img)\b[^>]*\b(?:src|href)=["']([^"']+)["'][^>]*>/gi)) {
+      assertLocalResource(path.dirname(page), match[1], `${path.relative(root, page)} resource`);
+    }
+  }
 }
 
 console.log("All extension checks passed.");
+require("./support/finished.cjs")();

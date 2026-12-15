@@ -268,7 +268,7 @@ async function run() {
   // Videos from finished posts appear in the progress slot while later posts
   // load; a stop leaves the rest uninspected without calling them failures.
   {
-    const { readCollectorProgress } = require("../extension/popup/popup.js");
+    const { readCollectorProgress } = require("../extension/popup/manager-helpers.js");
     const progressKey = "anydownloadProgressFapFolder0123456789";
     const fetched = [];
     const reads = [];
@@ -339,6 +339,7 @@ async function run() {
   });
 
   console.log("All FapFolder post-video collector checks passed.");
+  require("./support/finished.cjs")();
 }
 
 run().catch((error) => {

@@ -2,7 +2,7 @@
 
 const assert = require("assert").strict;
 const Instagram = require("../extension/shared/instagram.js");
-const { readCollectorProgress } = require("../extension/popup/popup.js");
+const { readCollectorProgress } = require("../extension/popup/manager-helpers.js");
 const collectFromPage = new Function(`return (${Instagram.collectFromPage.toString()});`)();
 
 function jsonResponse(url, value) {
@@ -151,6 +151,7 @@ async function run() {
   assert.equal(unkeyed.result.stopped, false);
   assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "not a progress key"), false);
   console.log("Instagram deadline tests passed");
+  require("./support/finished.cjs")();
 }
 
 run().catch((error) => { console.error(error); process.exitCode = 1; });

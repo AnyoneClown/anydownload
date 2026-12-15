@@ -80,7 +80,7 @@
     // Files resolved so far, read by the popup from a slot named by its random
     // key while the run works; `stopped` ends the run early.
     const progressKey = typeof options.progressKey === "string" &&
-      /^anydownloadProgress[A-Za-z0-9]{16,64}$/.test(options.progressKey) ? options.progressKey : "";
+      /^[A-Za-z][A-Za-z0-9]{23,63}$/.test(options.progressKey) ? options.progressKey : "";
     let progress = null;
     const activeControllers = new Set();
     if (progressKey) {
@@ -277,6 +277,33 @@
       return file;
     }
 
+    // A body without a length is read only up to the limit, then cancelled.
+    async function readBoundedText(response, limit) {
+      const tooLarge = () => new Error("The response exceeded its size limit.");
+      if (!response.body || typeof response.body.getReader !== "function" || typeof TextDecoder !== "function") {
+        const text = await response.text();
+        if (text.length > limit) throw tooLarge();
+        return text;
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let size = 0;
+      let text = "";
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          size += chunk.value.byteLength;
+          if (size > limit) throw tooLarge();
+          text += decoder.decode(chunk.value, { stream: true });
+        }
+      } catch (error) {
+        await reader.cancel().catch(() => undefined);
+        throw error;
+      }
+      return text + decoder.decode();
+    }
+
     async function boundedFetch(url, init, readAs) {
       if (typeof fetch !== "function") {
         throw new Error("fetch is unavailable");
@@ -289,18 +316,15 @@
           signal: controller ? controller.signal : undefined
         }));
         if (!response || !response.ok) {
-          const error = new Error(`HTTP ${response ? response.status : 0}`);
-          error.status = response ? response.status : 0;
-          throw error;
+          throw Object.assign(new Error(`HTTP ${response ? response.status : 0}`), {
+            status: response ? response.status : 0
+          });
         }
         const declared = Number(response.headers && response.headers.get("content-length"));
         if (Number.isFinite(declared) && declared > settings.maxDocumentBytes) {
           throw new Error("The response exceeded its size limit.");
         }
-        const text = await response.text();
-        if (text.length > settings.maxDocumentBytes) {
-          throw new Error("The response exceeded its size limit.");
-        }
+        const text = await readBoundedText(response, settings.maxDocumentBytes);
         return readAs === "json" ? JSON.parse(text) : text;
       } finally {
         if (controller) activeControllers.delete(controller);

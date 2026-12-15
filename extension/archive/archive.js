@@ -22,6 +22,8 @@
   const MAX_ARCHIVE_ENTRY_BYTES = 64 * 1024 * 1024;
   const MAX_ARCHIVE_PART_BYTES = 64 * 1024 * 1024;
   const MAX_ARCHIVE_FETCH_TIMEOUT_MS = 2 * 60 * 1000;
+  // Images loading at once while an archive is built.
+  const ARCHIVE_FETCH_WORKERS = 3;
   const DOWNLOAD_RETENTION_POLL_MS = 1000;
   const DOWNLOAD_RETENTION_MAX_MS = 24 * 60 * 60 * 1000;
   const MAX_ERROR_REPORT_BYTES = 512 * 1024;
@@ -871,9 +873,34 @@
       let currentSize = ZIP_END_RECORD_BYTES;
       let multipart = false;
       let partNumber = 1;
+      // Up to ARCHIVE_FETCH_WORKERS images load at once, each from the moment
+      // the one ARCHIVE_FETCH_WORKERS places before it was taken; the ZIP
+      // still takes them in their order. Bytes received so far count in the
+      // progress as one sum.
+      const fetches = new Map();
+      const loadingBytes = new Map();
+      let nextFetch = 0;
+      const startFetches = (index) => {
+        while (nextFetch < candidates.length && nextFetch < index + ARCHIVE_FETCH_WORKERS) {
+          const fetchIndex = nextFetch;
+          nextFetch += 1;
+          loadingBytes.set(fetchIndex, 0);
+          fetches.set(fetchIndex, fetchImageBytes(candidates[fetchIndex].url, controller.signal, (loaded) => {
+            loadingBytes.set(fetchIndex, Number(loaded) || 0);
+            const now = Date.now();
+            if (now - state.lastBytePaint > 80) {
+              state.lastBytePaint = now;
+              let total = 0;
+              for (const value of loadingBytes.values()) total += value;
+              updateProgress(total);
+            }
+          }).then((value) => ({ value }), (error) => ({ error })));
+        }
+      };
 
       for (let index = 0; index < candidates.length; index += 1) {
         throwIfCancelled();
+        startFetches(index);
         const candidate = candidates[index];
         elements["current-item"].textContent = t("Image {number} of {total} — {filename}", {
           number: index + 1,
@@ -886,13 +913,13 @@
         }));
         let fetched;
         try {
-          fetched = await fetchImageBytes(candidate.url, controller.signal, (loaded) => {
-            const now = Date.now();
-            if (now - state.lastBytePaint > 80) {
-              state.lastBytePaint = now;
-              updateProgress(loaded);
-            }
-          });
+          const outcome = await fetches.get(index);
+          fetches.delete(index);
+          loadingBytes.delete(index);
+          if (outcome.error) {
+            throw outcome.error;
+          }
+          fetched = outcome.value;
         } catch (error) {
           if (error instanceof ArchiveCancelledError || controller.signal.aborted) {
             throw new ArchiveCancelledError();

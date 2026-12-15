@@ -12,6 +12,8 @@ const OTHER_PROJECT = "https://otherproject.supabase.co";
 const USER = "11111111-1111-4111-8111-111111111111";
 const OTHER_USER = "22222222-2222-4222-8222-222222222222";
 const STATE = "cloudSync:v1";
+const BASE = "cloudSyncBase:v1";
+const STATUS = "cloudSyncStatus:v1";
 const LOGIN = "cloudLogin:v1";
 const EXTENSION = "moz-extension://anydownload-test";
 const SITE = "https://example.test";
@@ -34,10 +36,21 @@ function token(userId = USER) {
 
 function event() {
   const listeners = [];
-  return { addListener: (listener) => listeners.push(listener), emit: (...args) => Promise.all(listeners.map((listener) => listener(...args))) };
+  const filters = [];
+  return { listeners, filters, addListener: (listener, filter) => { listeners.push(listener); filters.push(filter); },
+    emit: (...args) => Promise.all(listeners.map((listener) => listener(...args))) };
 }
 
-function harness({ stored = {}, session = {}, fetch: handler } = {}) {
+// Firefox for Android's schema has no onUpdated filter: an extra argument throws.
+function strictEvent() {
+  const inner = event();
+  return { ...inner, addListener(listener, ...extra) {
+    if (extra.length) throw new Error("Incorrect argument types for tabs.onUpdated.addListener.");
+    inner.addListener(listener);
+  } };
+}
+
+function harness({ stored = {}, session = {}, fetch: handler, android = false } = {}) {
   const local = clone(stored);
   const temporary = clone(session);
   const calls = [];
@@ -45,6 +58,7 @@ function harness({ stored = {}, session = {}, fetch: handler } = {}) {
   const tabs = new Map();
   const alarms = [];
   const clearedAlarms = [];
+  const liveAlarms = new Map();
   const hooks = {};
   const permissions = { origins: true, data: [...Runtime.DATA_TYPES] };
   const changed = event();
@@ -78,9 +92,13 @@ function harness({ stored = {}, session = {}, fetch: handler } = {}) {
       getAll: async () => permissions.data === undefined ? {} : { data_collection: [...permissions.data] },
       onRemoved: event()
     },
-    alarms: { create: (name, info) => alarms.push({ name, ...info }), clear: async name => { clearedAlarms.push(name); return true; }, onAlarm: event() },
+    alarms: {
+      create: (name, info) => { alarms.push({ name, ...info }); liveAlarms.set(name, { name, ...info }); },
+      clear: async name => { clearedAlarms.push(name); return liveAlarms.delete(name); },
+      get: async name => clone(liveAlarms.get(name)), onAlarm: event()
+    },
     tabs: {
-      onUpdated: event(), onRemoved: event(),
+      onUpdated: android ? strictEvent() : event(), onRemoved: event(),
       async create(info) { const tab = { id: tabs.size + 1, incognito: false, ...info }; tabs.set(tab.id, tab); return clone(tab); },
       async update(id, info) { Object.assign(tabs.get(id), info); return clone(tabs.get(id)); },
       async get(id) { if (!tabs.has(id)) throw new Error("No tab"); return clone(tabs.get(id)); },
@@ -176,10 +194,17 @@ async function sharedProjectMigration() {
   });
   const existing = harness({ stored: { ...base, [STATE]: saved }, fetch: () => response([{ revision: 7 }]) });
   await existing.runtime.ready;
-  assert.deepEqual(existing.local[STATE], { ...saved, config: CONFIG }, "Shared-project upgrades retain session, account binding and sync history");
+  const { lastSync: savedSync, base: savedBase, ...kept } = saved;
+  assert.deepEqual(existing.local[STATE], { ...kept, config: CONFIG }, "Shared-project upgrades retain session, account binding and sync history");
+  assert.deepEqual(existing.local[BASE], savedBase, "The merge base moves to its own record without a sign-out");
+  assert.deepEqual(existing.local[STATUS], { lastSync: savedSync, error: "" }, "The last sync time moves to its own small key");
   assert.equal(existing.calls.length, 0);
+  const writes = [];
+  existing.hooks.set = async (values) => { writes.push(Object.keys(values)); };
   assert.equal((await existing.message("sync")).ok, true);
   assert.equal(existing.calls.length, 1);
+  assert.ok(writes.length && writes.every((keys) => !keys.includes(BASE)), "A sync that changed nothing leaves the merge base alone");
+  existing.hooks.set = null;
 
   const target = { mediaLayout: "list" };
   for (const mismatch of ["config", "owner", "journal"]) {
@@ -200,10 +225,10 @@ async function sharedProjectMigration() {
     assert.equal(migrated.consent, false);
     assert.equal(Boolean(migrated.session), false);
     assert.equal(Boolean(migrated.owner), false);
-    assert.deepEqual(migrated.base || {}, {});
+    assert.deepEqual(migrated.base || h.local[BASE] || {}, {});
     assert.equal(migrated.revision || 0, 0);
     assert.equal(Boolean(migrated.journal), false);
-    assert.ok(migrated.error, "Changing the cloud destination requires an explanatory notice");
+    assert.ok(h.local[STATUS].error, "Changing the cloud destination requires an explanatory notice");
     assert.deepEqual(Model.snapshot(h.local), mismatch === "journal" ? target : base, "Migration retains local data and completes interrupted writes");
     assert.equal(h.local.destinationFolder, "device/path");
     assert.equal(h.temporary[PRIVATE_IGNORE], 100);
@@ -258,7 +283,7 @@ async function authentication() {
     await broken.callback(callbackUrl(flow));
     assert.equal(Boolean(broken.local[STATE].session), false, `${failure} mismatch must not establish a session`);
     assert.equal(broken.calls.some((call) => call.url.includes("/rest/")), false);
-    assert.ok(broken.local[STATE].error);
+    assert.ok(broken.local[STATUS].error);
   }
 }
 
@@ -318,7 +343,7 @@ async function syncConflictsAndConcurrentEdits() {
   assert.equal(patches, 2);
   assert.equal(h.local.mediaLayout, "list", "A local edit during HTTP work survives remote application");
   assert.equal(h.local.filenameTemplate, "{index}-{filename}");
-  assert.equal(h.local[STATE].base.mediaLayout, "grid", "Unsynced edits remain distinguishable from the remote base");
+  assert.equal(h.local[BASE].mediaLayout, "grid", "Unsynced edits remain distinguishable from the remote base");
   assert.equal(h.local[STATE].journal, null);
   assert.ok(h.alarms.some((alarm) => alarm.name === "anydownload-cloud-sync-changes"));
   for (const call of h.calls) {
@@ -396,8 +421,8 @@ async function journalRecovery() {
     assert.deepEqual(Model.snapshot(restarted.local), remote);
     assert.equal(restarted.local.destinationFolder, "device/path");
     assert.equal(restarted.local[STATE].journal, null);
-    assert.deepEqual(restarted.local[STATE].base, remote);
-    assert.equal(restarted.local[STATE].error, "");
+    assert.deepEqual(restarted.local[BASE], remote);
+    assert.equal(restarted.local[STATUS].error, "");
     assert.equal(restarted.calls.length, 0, "Startup recovery requires no cloud access");
     assert.equal((await restarted.write({ includeBackgrounds: false })).ok, true);
     assert.equal(restarted.local.includeBackgrounds, false);
@@ -436,12 +461,12 @@ async function automaticDevices() {
   await second.write({ includeBackgrounds: true });
   await tick(second);
   assert.equal(second.local.includeBackgrounds, true, "Offline changes survive a failed automatic sync");
-  assert.ok(second.local[STATE].error);
+  assert.ok(second.local[STATUS].error);
   offline = false;
   await reconnect();
   await tick(first);
   assert.equal(first.local.includeBackgrounds, true, "Automatic retries deliver offline edits");
-  assert.equal(second.local[STATE].error, "");
+  assert.equal(second.local[STATUS].error, "");
   assert.equal((await second.message("pause")).autoSync, false);
   assert.ok(second.clearedAlarms.includes("anydownload-cloud-sync"));
   const count = second.calls.length;
@@ -549,7 +574,7 @@ async function integrationsSecurity() {
   const failure = await invoke("credential", { connectionId: id });
   assert.deepEqual(failure, { ok: false, code: "failed" });
   assert.equal(JSON.stringify(h.local).includes(secret), false, "Credential error responses never enter durable sync error reporting");
-  assert.equal(h.local[STATE].error, undefined);
+  assert.equal(h.local[STATUS]?.error || "", "");
   failed = false;
   delay = true;
   const pending = invoke("credential", { connectionId: id });
@@ -604,7 +629,7 @@ async function idlePollSkipsLocalSnapshot() {
   await h.browser.alarms.onAlarm.emit({ name: "anydownload-cloud-sync" });
   assert.equal(fullReads, 0, "An idle poll does not read all of storage.local");
   assert.equal(h.calls.length - before, 1, "An idle poll only checks the remote revision");
-  assert.ok(h.local[STATE].lastSync > 0);
+  assert.ok(h.local[STATUS].lastSync > 0);
   await h.browser.storage.local.set({ includeBackgrounds: true });
   await h.browser.alarms.onAlarm.emit({ name: "anydownload-cloud-sync" });
   assert.equal(fullReads, 0, "Rewriting an identical value is not a local edit");
@@ -649,7 +674,81 @@ async function snapshotReadsOnlySyncedKeys() {
   assert.ok(!galleryKeys.some((key) => key in remote.payload), "Galleries are never uploaded");
 }
 
+// The endpoint answers 409 for the connection limit and for a server that is
+// already connected, and names which one; nothing else of its text is used.
+async function integrationConflicts() {
+  let answer;
+  const h = harness({ stored: { [STATE]: signedState() }, fetch: () => answer });
+  await h.runtime.ready;
+  const save = async () => (await h.browser.runtime.onMessage.emit({ type: "INTEGRATIONS", action: "save", provider: "immich",
+    serverUrl: "http://192.168.0.103:2283", apiKey: "immich-test-key" }, h.sender("integrations/integrations.html")))[0];
+  for (const [body, status, code] of [
+    [{ error: "Disconnect an existing connection before adding another.", code: "limit" }, 409, "limit"],
+    [{ error: "This server is already connected.", code: "duplicate" }, 409, "duplicate"],
+    [{ error: "do-not-show", code: "do-not-show" }, 409, "limit"],
+    [{ error: "Invalid integration request." }, 400, "invalid"]
+  ]) {
+    answer = response(body, status);
+    assert.deepEqual(await save(), { ok: false, code }, JSON.stringify(body));
+  }
+}
+
+// Users without a pending sign-in are not woken by tab events, and a poll
+// that finds nothing new writes only the small status key.
+async function quietWakes() {
+  const h = harness();
+  assert.equal(h.browser.tabs.onRemoved.listeners.length, 0, "Closing tabs never wakes the background for cloud sync");
+  const [filter] = h.browser.tabs.onUpdated.filters;
+  assert.deepEqual(filter, { urls: [`${PROJECT}/functions/v1/sync-callback*`], properties: ["url"] });
+  const matches = (url) => filter.urls.some((pattern) => new RegExp(`^${pattern.replace(/[.?+^$()[\]{}|\\/]/g, "\\$&").replace(/\*/g, ".*")}$`).test(url));
+  const login = await beginLogin(h);
+  assert.equal(matches(callbackUrl(login)), true, "The filter still lets the sign-in callback through");
+  assert.equal(matches(`${SITE}/functions/v1/sync-callback?state=x`), false);
+  assert.equal((await h.message("status")).pendingLogin, true);
+  h.tabs.delete(login.tabId); // The user closed the sign-in tab.
+  assert.equal((await h.message("status")).pendingLogin, false, "A closed sign-in tab ends the pending sign-in");
+  assert.equal(h.temporary[LOGIN], undefined);
+  assert.equal((await h.message("signin", { consent: true })).ok, true, "A new sign-in can start after the tab was closed");
+  const android = harness({ android: true });
+  assert.equal(android.browser.tabs.onUpdated.listeners.length, 1, "Android, without the filter, still receives the callback");
+  const androidLogin = await beginLogin(android);
+  await android.callback(callbackUrl(androidLogin));
+  assert.equal(android.local[STATE].session.userId, USER);
+
+  let remote = { revision: 4, payload: { includeBackgrounds: true } };
+  const fetch = (call) => {
+    if (call.method === "PATCH") { remote = { revision: call.body.revision, payload: call.body.payload }; return response([{ revision: remote.revision }]); }
+    return response([call.url.includes("payload") ? remote : { revision: remote.revision }]);
+  };
+  const stored = { includeBackgrounds: true, [STATE]: signedState({ base: { includeBackgrounds: true }, revision: 4 }) };
+  const restarted = harness({ stored, fetch });
+  restarted.browser.alarms.create("anydownload-cloud-sync", { periodInMinutes: 1 });
+  const created = restarted.alarms.length;
+  await restarted.runtime.ready;
+  assert.equal(restarted.alarms.length, created, "Waking up keeps the existing sync alarm and its period");
+  assert.equal(restarted.clearedAlarms.length, 0);
+  const writes = [];
+  restarted.hooks.set = async (values) => { writes.push(...Object.keys(values)); };
+  await restarted.browser.alarms.onAlarm.emit({ name: "anydownload-cloud-sync" });
+  assert.equal(restarted.calls.length, 1);
+  assert.deepEqual(writes, [STATUS], "The first poll after a restart, finding nothing new, writes only the status");
+  assert.ok(restarted.local[STATUS].lastSync >= stored[STATE].lastSync);
+  assert.equal(Object.hasOwn(restarted.local[STATE], "lastSync"), false);
+  await restarted.write({ mediaLayout: "list" });
+  writes.length = 0;
+  await restarted.browser.alarms.onAlarm.emit({ name: "anydownload-cloud-sync" });
+  assert.equal(remote.payload.mediaLayout, "list", "A real edit is still uploaded");
+  assert.ok(writes.includes(STATE));
+  assert.equal(Object.hasOwn(restarted.local[STATE], "lastSync") || Object.hasOwn(restarted.local[STATE], "error"), false);
+
+  const changedPeriod = harness({ stored, fetch });
+  changedPeriod.browser.alarms.create("anydownload-cloud-sync", { periodInMinutes: 15 });
+  await changedPeriod.runtime.ready;
+  assert.equal((await changedPeriod.browser.alarms.get("anydownload-cloud-sync")).periodInMinutes, 1, "An alarm with another period is replaced");
+}
+
 (async () => {
-  for (const check of [consentAndTrust, sharedProjectMigration, authentication, refreshAndOwnership, syncConflictsAndConcurrentEdits, revokedPermissions, journalRecovery, automaticDevices, syncProgressAndCancellation, integrationsSecurity, idlePollSkipsLocalSnapshot, snapshotReadsOnlySyncedKeys]) await check();
+  for (const check of [consentAndTrust, sharedProjectMigration, authentication, refreshAndOwnership, syncConflictsAndConcurrentEdits, revokedPermissions, journalRecovery, automaticDevices, syncProgressAndCancellation, integrationsSecurity, idlePollSkipsLocalSnapshot, snapshotReadsOnlySyncedKeys, quietWakes, integrationConflicts]) await check();
   console.log("Cloud sync runtime tests passed.");
+  require("./support/finished.cjs")();
 })().catch((error) => { console.error(error); process.exitCode = 1; });

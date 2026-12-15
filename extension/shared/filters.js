@@ -73,6 +73,13 @@
   const NON_PHOTO_TOKEN = /(?:^|[^a-z0-9])(?:analytics|avatar|avatars|badge|badges|beacon|blank|emoji|emojis|emoticon|emoticons|favicon|favicons|gravatar|icon|icons|logo|logos|pixel|pixels|spacer|sprite|sprites|tracker|tracking|transparent)(?:[^a-z0-9]|$)/i;
   const NON_PHOTO_EXTENSION = /\.(?:ico|cur)(?:$|[?#])/i;
   const fileTypeCache = new WeakMap();
+  // The photo verdict of each item, with the values it was made from. A
+  // manager filters every item on every redraw, and the verdict decodes and
+  // searches up to 8 KB of text.
+  const photoVerdictCache = new WeakMap();
+  const PHOTO_VERDICT_KEYS = Object.freeze([
+    "mediaType", "mimeType", "contentType", "type", "url", "alt", "filename", "name", "title", "width", "height"
+  ]);
   const normalizedFiltersCache = new WeakMap();
 
   const DEFAULT_FILTERS = Object.freeze({
@@ -332,7 +339,20 @@
     if (!image || typeof image !== "object") {
       return false;
     }
+    const inputs = PHOTO_VERDICT_KEYS.map((key) => readProperty(image, key));
+    const cacheable = inputs.every(cacheSafeValue);
+    const cached = cacheable ? photoVerdictCache.get(image) : null;
+    if (cached && cached.inputs.every((value, index) => value === inputs[index])) {
+      return cached.verdict;
+    }
+    const verdict = photoVerdict(image);
+    if (cacheable) {
+      photoVerdictCache.set(image, { inputs, verdict });
+    }
+    return verdict;
+  }
 
+  function photoVerdict(image) {
     if (mediaTypeForItem(image) === "video") {
       return false;
     }

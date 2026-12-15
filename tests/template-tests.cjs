@@ -355,6 +355,24 @@ try {
   String.prototype.toLocaleLowerCase = originalCaseFold;
 }
 assert.equal(largeBatchNames.size, 5000);
+
+// Identical names in one batch: each item has its own fallback name
+// (image-0001, image-0002, ...), which must not make every item try all the
+// suffixes taken before it again.
+{
+  const identicalNames = Templates.createUsedNames();
+  const startedAt = process.hrtime.bigint();
+  const rendered = [];
+  for (let index = 1; index <= 5000; index += 1) {
+    rendered.push(Templates.render("{name}", { filename: "Photo.jpg", index }, { usedNames: identicalNames }));
+  }
+  const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+  assert.equal(rendered[0], "Photo.jpg");
+  assert.equal(rendered[1], "Photo-2.jpg");
+  assert.equal(rendered[4999], "Photo-5000.jpg");
+  assert.equal(new Set(rendered.map((name) => name.toLowerCase())).size, 5000);
+  assert.ok(elapsedMs < 1500, `5,000 identical names must not take quadratic time, took ${elapsedMs.toFixed(0)} ms`);
+}
 assert.ok(caseFolds <= 5000 * 4,
   `A 5,000-name batch must use a bounded number of case folds per item, saw ${caseFolds}`);
 assert.throws(
@@ -391,6 +409,30 @@ assert.doesNotMatch(
   "Template truncation must not split an emoji surrogate pair"
 );
 assert.match(emojiBoundary, /\.jpg$/);
+
+// A long name loses text from the page title and the original name first, so
+// fixed tokens such as {index} survive; names stay within 255 UTF-8 bytes.
+{
+  const utf8 = (value) => Buffer.byteLength(value, "utf8");
+  const loneSurrogate = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+  for (const [template, metadata, pattern] of [
+    ["{page-title}-{index}", { filename: "a.jpg", pageTitle: "x".repeat(300), index: 7 }, /^x+-0007\.jpg$/],
+    ["{page-title}-{index}", { filename: "a.jpg", pageTitle: "猫".repeat(300), index: 7 }, /^猫+-0007\.jpg$/],
+    ["{index}-{filename}", { filename: `${"猫".repeat(200)}.png`, index: 3 }, /^0003-猫+\.png$/],
+    ["{filename}-{index}", { filename: `${"照片".repeat(60)}.webp`, index: 4 }, /^(照片)+(照)?\.webp-0004\.webp$/],
+    ["{page-title} {name} {index}", { filename: `${"照片".repeat(60)}.webp`, pageTitle: "🐈".repeat(80), index: 12 }, /^(🐈)+ (照片)+(照)? 0012\.webp$/u]
+  ]) {
+    const name = Templates.render(template, metadata);
+    assert.match(name, pattern, template);
+    assert.ok(name.length <= Templates.MAX_FILENAME_LENGTH && utf8(name) <= 255, `${template}: ${name.length} units, ${utf8(name)} bytes`);
+    assert.doesNotMatch(name, loneSurrogate);
+  }
+  const used = new Set();
+  const names = [1, 2, 3].map(() => Templates.render("{page-title}", { filename: "photo.jpg", pageTitle: "猫".repeat(300) }, { usedNames: used }));
+  assert.deepEqual(names.map((name) => name.replace(/^猫+/, "")), [".jpg", "-2.jpg", "-3.jpg"], "A duplicate's suffix is not cut off by the byte limit");
+  assert.ok(names.every((name) => utf8(name) <= 255));
+  assert.equal(Templates.render("{index}-{filename}", { filename: "summer.jpg", index: 2 }), "0002-summer.jpg", "Short names are unchanged");
+}
 
 const unsafeOutput = Templates.render("{page-title}_{filename}", {
   filename: "..\\..\\payload.exe",
