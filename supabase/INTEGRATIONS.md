@@ -4,12 +4,14 @@
 
 The integration migration and `external-integrations` Edge Function are **deployed** to the shared project as of 2026-09-12. AnyDownload 1.16.0 can use them without another extension update; reopen Integrations if it previously reported that connections could not load. Existing Google sign-in is reused; no Google Drive access is requested or granted. The steps below apply when deploying another project.
 
-1. Apply [`20260912090936_external_integrations.sql`](migrations/20260912090936_external_integrations.sql) to a development Supabase project after the cloud-sync migration. Supabase Vault must be available; the migration enables it. Run [`tests/integrations.sql`](tests/integrations.sql) as the database owner before applying the migration to the intended project.
+1. Apply [`20260912103600_external_integrations.sql`](migrations/20260912103600_external_integrations.sql), then [`20261214120000_integration_conflicts.sql`](migrations/20261214120000_integration_conflicts.sql), to a development Supabase project after the cloud-sync migration. Supabase Vault must be available; the first migration enables it. The second makes the 20-connection limit and an already connected server answer HTTP 409 with the code `limit` or `duplicate` instead of a generic 400. Run [`tests/integrations.sql`](tests/integrations.sql) as the database owner before applying the migrations to the intended project.
 2. Deploy the endpoint using the repository's [`config.toml`](config.toml):
 
    ```sh
    supabase functions deploy external-integrations --project-ref PROJECT
    ```
+
+   When updating a project, deploy the endpoint before `supabase db push`: the endpoint passes on a 409 and its code, and an older endpoint turns a 409 into a 500.
 
 3. Keep `anydownload_private` and `vault` outside Data API's exposed schemas. Keep the migration's grants, RLS, and function privileges intact. No client receives direct Vault access. Check Supabase's security/performance advisors after deployment.
 4. Test with two disposable accounts: account A saves a connection; B cannot list, retrieve, replace, change its default album, or delete it. Check no-store headers on success and error responses, then verify that disconnecting A removes both its metadata and Vault secret. Do not put real keys into SQL snippets, shell commands, test logs, or support reports.

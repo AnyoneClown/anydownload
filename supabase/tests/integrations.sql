@@ -1,4 +1,4 @@
--- Run as postgres in a DEVELOPMENT Supabase project after both migrations.
+-- Run as postgres in a DEVELOPMENT Supabase project after the cloud-sync and integration migrations.
 -- This uses synthetic credentials and rolls back every change.
 begin;
 do $$
@@ -30,6 +30,11 @@ begin
   if result ? 'error' then raise exception 'Save failed: %', result; end if;
   connection_id := result #>> '{connection,id}';
   perform set_config('anydownload.test_connection', connection_id, true);
+  perform set_config('response.status', '', true);
+  result := public.anydownload_external_integrations('{"action":"save","provider":"immich","serverUrl":"http://192.168.0.103:2283","apiKey":"synthetic-duplicate"}');
+  if result ->> 'code' is distinct from 'duplicate' or current_setting('response.status') <> '409' then
+    raise exception 'A server connected twice is not a 409 duplicate: %', result;
+  end if;
   if result::text like '%synthetic%' or result::text like '%secret%' then raise exception 'Save leaked credential'; end if;
   result := public.anydownload_external_integrations('{"action":"list"}');
   if jsonb_array_length(result -> 'connections') <> 1 or result::text like '%synthetic%' or result::text like '%secret%' then
@@ -77,7 +82,7 @@ $$;
 select set_config('request.jwt.claim.sub', 'a11d0000-0000-4000-8000-000000000012', true);
 select set_config('request.jwt.claims', '{"sub":"a11d0000-0000-4000-8000-000000000012","role":"authenticated"}', true);
 do $$
-declare action text; request jsonb; result jsonb;
+declare action text; request jsonb; result jsonb; counter integer;
 begin
   if exists(select 1 from public.anydownload_connections) then raise exception 'Cross-user metadata read'; end if;
   if public.anydownload_external_integrations('{"action":"list"}') <> '{"connections":[]}'::jsonb then
@@ -90,6 +95,17 @@ begin
     result := public.anydownload_external_integrations(request);
     if result <> '{"error":"Connection not found."}'::jsonb then raise exception 'Cross-user % isolation failed', action; end if;
   end loop;
+  -- Twenty connections are allowed; the next one is a 409 conflict with the code "limit".
+  for counter in 1..20 loop
+    result := public.anydownload_external_integrations(jsonb_build_object('action', 'save', 'provider', 'immich',
+      'serverUrl', format('http://limit-%s.test', counter), 'apiKey', 'synthetic-limit'));
+    if result ? 'error' then raise exception 'Connection % of 20 was refused: %', counter, result; end if;
+  end loop;
+  perform set_config('response.status', '', true);
+  result := public.anydownload_external_integrations('{"action":"save","provider":"immich","serverUrl":"http://limit-21.test","apiKey":"synthetic-limit"}');
+  if result ->> 'code' is distinct from 'limit' or current_setting('response.status') <> '409' then
+    raise exception 'The 21st connection is not a 409 limit: %', result;
+  end if;
 end;
 $$;
 

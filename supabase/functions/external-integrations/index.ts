@@ -101,10 +101,18 @@ export async function handler(
       method: "POST", body: JSON.stringify({ request: data }), signal: AbortSignal.timeout(15000),
     });
     if (!result.ok) {
-      const status = [400, 401, 404].includes(result.status) ? result.status : 500;
+      const status = [400, 401, 404, 409].includes(result.status) ? result.status : 500;
+      if (status === 409) {
+        // The connection limit or an already connected server; only a known code is passed on.
+        const answer = await result.json().catch(() => null);
+        const code = answer?.code === "duplicate" ? "duplicate" : "limit";
+        const error = code === "duplicate" ? "This server is already connected."
+          : "Disconnect an existing connection before adding another.";
+        return respond({ error, code }, status);
+      }
       const error = status === 404 ? "Connection not found." : status === 401
         ? "Sign in to your AnyDownload account." : status === 400
-        ? "Invalid integration request or existing server connection." : "Integration operation failed. Try again.";
+        ? "Invalid integration request." : "Integration operation failed. Try again.";
       return respond({ error }, status);
     }
     const output = await result.json();
