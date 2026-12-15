@@ -21,7 +21,15 @@ const outDir = path.join(siteDir, "dist");
 const SITE = "https://anydownload.anyoneclown.com";
 const REPO = "https://github.com/AnyoneClown/anydownload";
 const EMAIL = "anydownload@anyoneclown.com";
-const UPDATED = "2026-12-05";
+// When each legal page last changed, and a hash of its text in both
+// languages. tests/site-tests.cjs fails when the text changes but the hash
+// does not: then set that page's date to the day of the change, and its hash
+// to the one the test prints.
+const LEGAL = Object.freeze({
+  privacy: Object.freeze({ updated: "2026-12-14", sha256: "fb78b22129c3c243117e287df8d0aa71dfaaea17051f0fde86a892092321b9a5" }),
+  terms: Object.freeze({ updated: "2026-12-05", sha256: "a41a2c282dea4a609a5e810aafe6a206f3fd52a52530335c1926db5daaf23732" })
+});
+const UPDATED = Object.values(LEGAL).map((entry) => entry.updated).sort().at(-1);
 const LOCALES = ["en", "uk"];
 
 // (file name, kind, selected when the page loads); alt text comes from the dictionary.
@@ -278,15 +286,24 @@ function home(locale, t) {
   return layout({ locale, t, page: "home", title: t.title, description: t.description, main });
 }
 
+function legalHash(page) {
+  const hash = crypto.createHash("sha256");
+  for (const locale of LOCALES) {
+    hash.update(fs.readFileSync(path.join(siteDir, "content", "legal", `${page}.${locale}.html`), "utf8").replace(/\r\n/g, "\n"));
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
 function legal(locale, t, page) {
   const body = fill(fs.readFileSync(path.join(siteDir, "content", "legal", `${page}.${locale}.html`), "utf8"), locale);
   const heading = /<h1>([^<]+)<\/h1>/.exec(body);
   const sections = Array.from(body.matchAll(/<h2 id="([a-z0-9-]+)">([^<]+)<\/h2>/g));
   if (!heading || !sections.length) throw new Error(`${page}.${locale}.html needs an <h1> and <h2 id="…"> sections`);
   const date = new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-GB", { dateStyle: "long", timeZone: "UTC" })
-    .format(new Date(`${UPDATED}T00:00:00Z`));
+    .format(new Date(`${LEGAL[page].updated}T00:00:00Z`));
   const contents = sections.map(([, id, text]) => `<li><a href="#${id}">${text}</a></li>`).join("\n        ");
-  const dated = body.replace("</h1>", `</h1>\n<p class="doc-date">${esc(t.legal.updated)} <time datetime="${UPDATED}">${esc(date)}</time></p>`);
+  const dated = body.replace("</h1>", `</h1>\n<p class="doc-date">${esc(t.legal.updated)} <time datetime="${LEGAL[page].updated}">${esc(date)}</time></p>`);
   const main = `<div class="doc">
   <div class="wrap">
     <nav class="doc-nav" aria-label="${esc(t.legal.contents)}">
@@ -334,7 +351,7 @@ function build(target = outDir, { quiet = false } = {}) {
   }
   write("sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-${pages.map((page) => `  <url><loc>${SITE}${page}</loc><lastmod>${UPDATED}</lastmod></url>`).join("\n")}
+${pages.map((page) => `  <url><loc>${SITE}${page}</loc><lastmod>${(LEGAL[page.split("/").at(-2)] || {}).updated || UPDATED}</lastmod></url>`).join("\n")}
 </urlset>
 `);
   write("robots.txt", `User-agent: *\nAllow: /\n\nSitemap: ${SITE}/sitemap.xml\n`);
@@ -344,4 +361,4 @@ ${pages.map((page) => `  <url><loc>${SITE}${page}</loc><lastmod>${UPDATED}</last
 
 if (require.main === module) build();
 
-module.exports = { build, siteDir, LOCALES, SITE };
+module.exports = { build, legalHash, siteDir, LEGAL, LOCALES, SITE };

@@ -28,10 +28,11 @@ AnyDownload is a Manifest V3 Firefox extension for desktop and Android. Source c
 Run all checks with:
 
 ```bash
-npm run check   # npm test, then npm run lint (web-ext lint and ESLint)
+npm ci          # once: the pinned web-ext, ESLint, TypeScript and Wrangler
+npm run check   # npm test, npm run lint (web-ext lint and ESLint), npm run typecheck
 ```
 
-`npm test` runs every `tests/*-tests.cjs` file in parallel and lists all failures; `npm test -- popup` runs only matching files. CI runs the same checks on every push to `main` and on pull requests.
+`npm test` runs every `tests/*-tests.cjs` file in parallel and lists all failures; `npm test -- popup` runs only matching files. `npm run typecheck` checks `extension/shared/` with TypeScript (`tsconfig.json`, JSDoc types, globals in `types/globals.d.ts`). CI runs the same checks on every push to `main` and on pull requests, with ffmpeg installed (the stream remux tests fail instead of skipping when `CI` is set and ffmpeg is missing), plus `deno check` and `deno lint` on `supabase/functions`. Workflow actions are pinned to commit SHAs.
 
 The video engine's runtime is not in the repository. `npm run engine:fetch` installs the pinned, checksum-verified Pyodide and yt-dlp releases from `video-engine.lock.json` into `extension/engine/runtime/`; without it the extension works and the engine panel stays hidden. To move to a newer yt-dlp or Pyodide, update the version, address and checksums in the lock file. `extension/vendor/mediabunny.min.mjs` must stay the unmodified release file whose checksum `tests/stream-pipeline-tests.cjs` pins.
 
@@ -41,6 +42,8 @@ The video engine's runtime is not in the repository. `npm run engine:fetch` inst
 
 The website (landing page, privacy policy, terms of use; English and Ukrainian) lives in `site/` and is built by `scripts/build-site.cjs` (`npm run site:build`) into `site/dist/`; `npm run site:deploy` publishes it to Cloudflare at anydownload.anyoneclown.com. Its pages load nothing from other hosts (`site/static/_headers`), and a change to what the extension stores or sends needs the same change in `site/content/legal/privacy.*.html`. See **Website** in `README.md`.
 
+`extension/background.js` creates the parts in `extension/background/` (factories that register no listeners) and registers every listener at its top level; `extension/popup/popup.js` does the same for the manager's parts in `extension/popup/`. Tests run both in their real script order through `tests/support/load-background.cjs` and `tests/support/load-manager.cjs`. The functions `scripts/benchmark-firefox.py` wraps must stay function declarations in `popup.js`, and parts receive them as calls by name.
+
 Preserve minimal permissions, strict validation, bounded storage/network work, and normal/private-context separation. Streaming video requests host access per site at the moment of use; only turning on the video engine or network detection asks for all websites. www.instagram.com, for anonymous stories, is the only site granted at install.
 
 Interface text goes through `t()`, `tn()` or `localize()` from `extension/shared/i18n.js` and needs a Ukrainian entry in `extension/locales/uk.js`; `npm run i18n` reports what is missing. Functions injected into web pages and `extension/shared/` modules keep plain English text, which pages translate with `localize()` when they show it. See **Localization** in `README.md`.
@@ -48,7 +51,7 @@ Interface text goes through `t()`, `tn()` or `localize()` from `extension/shared
 ## Publishing a release
 
 1. Write the release notes under **Unreleased** in `CHANGELOG.md`.
-2. Run `npm run release:version -- 1.31.0`. It updates `extension/manifest.json` and `package.json` and dates the changelog section.
+2. Run `npm run release:version -- 1.31.0`. It updates `extension/manifest.json`, `package.json` and `package-lock.json` and dates the changelog section.
 3. Run `npm run check`, commit, and push `main`.
 4. Create and push an annotated matching tag:
 

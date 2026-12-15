@@ -15,10 +15,12 @@
 <ul>
   <li>the media it found on pages you opened it on, and your selections;</li>
   <li>settings, filters, filename templates and ignore rules;</li>
-  <li>the download queue, history, statistics and the record of files you already downloaded;</li>
+  <li>the download queue, in two records: one for the downloads that are still running and one for finished batches;</li>
+  <li>history, statistics and the record of files you already downloaded;</li>
   <li>trackers, the pages they watch and their review lists.</li>
 </ul>
-<p>Removing the extension deletes all of it. Data from private windows is kept apart, only for the session, and is gone when the private windows close.</p>
+<p>For the current Firefox session only, AnyDownload also keeps a random token that names the session. Firefox numbers its downloads anew in every session, and the token makes sure a download from an earlier session is never shown as one of your current files. It says nothing about you and is deleted when Firefox closes.</p>
+<p>Removing the extension deletes all of it. Data from private windows, their download queue included, is kept apart in Firefox’s session storage. AnyDownload deletes it when the last private window closes (or shortly after, if a private download was still running), and Firefox empties session storage when it quits.</p>
 <p>When AnyDownload scans a page, shows a preview, downloads a file or runs a tracker, Firefox connects to that website and to the servers that hold its media, as it does when you browse. Those sites see what any site sees of a visitor, such as your IP address, under their own policies.</p>
 
 <h2 id="permissions">Permissions</h2>
@@ -31,7 +33,7 @@
     <tr><th scope="row">www.instagram.com</th><td>From installation, for anonymous story viewing. It is on by default; you can turn it off in Settings or remove the access in Firefox.</td></tr>
     <tr><th scope="row">One site</th><td>When you ask for something on it: the server of a video stream you download, a page you track, your own Immich server.</td></tr>
     <tr><th scope="row">All websites</th><td>Only after you turn on the video engine or network detection. Both are off by default, and you can turn them off again.</td></tr>
-    <tr><th scope="row">Downloads, notifications, storage, alarms</th><td>To save files, tell you a batch is finished, keep the data listed above, and run trackers on schedule.</td></tr>
+    <tr><th scope="row">Downloads, notifications, storage, alarms</th><td>To save files, tell you when a batch or a streaming video has finished downloading, keep the data listed above, and run trackers on schedule.</td></tr>
   </tbody>
 </table>
 </div>
