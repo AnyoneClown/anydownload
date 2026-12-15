@@ -51,10 +51,11 @@ The screenshots are taken on a demo site by `npm run screenshots`; see [the phot
 
 ## Launch locally
 
-Use Node.js 26 (matching CI) and Firefox desktop 140+. Run commands from the repository root.
+Use Node.js 26 (matching CI) and Firefox desktop 140+. Run commands from the repository root. `npm ci` installs the development tools at the versions `package-lock.json` pins (web-ext, ESLint, TypeScript and Wrangler); the extension itself has no dependencies.
 
 ```bash
-npx --yes web-ext@10.8.0 run --source-dir extension --devtools
+npm ci
+npx web-ext run --source-dir extension --devtools
 ```
 
 This opens a temporary Firefox profile and reloads the extension when source files change. Open a media page and click the AnyDownload toolbar button.
@@ -83,7 +84,7 @@ The same manager opens in the Firefox Sidebar, with a compact list at narrow wid
 
 ## Streaming video
 
-Many players do not expose a video file: they request an HLS (`.m3u8`) or DASH (`.mpd`) stream in small parts. Start the video and open AnyDownload: each stream the page plays appears as a card above the collection, with the video's title, poster, duration and a menu of qualities with their estimated sizes. **Download** saves the video with its audio as one file in the manager's download folder. The download runs in the background: the card and the **Downloads** tab show its progress, and you can close the manager or the page with the video.
+Many players do not expose a video file: they request an HLS (`.m3u8`) or DASH (`.mpd`) stream in small parts. Start the video and open AnyDownload: each stream the page plays appears as a card above the collection, with the video's title, poster, duration and a menu of qualities with their estimated sizes. **Download** saves the video with its audio as one file in the manager's download folder. The download runs in the background: the card and the **Downloads** tab show its progress, and you can close the manager or the page with the video. A notification says when it is saved or has failed (the **Downloads** setting for finished batches turns it off); clicking it shows the file.
 
 **Page actions → Streaming video…** opens a separate page for the cases a card does not cover: pasting a stream address, the video engine, and private windows, whose videos are downloaded inside the private window and need that page to stay open. If no card appears, start the video and wait a few seconds, or choose **Scan the page again** on that page.
 
@@ -115,18 +116,19 @@ Without it everything else works and the engine section is hidden.
 
 ## Test and lint
 
-The Node tests require no dependency installation.
+The Node tests need no installed packages; the lint and type-check tools come from `npm ci`.
 
 ```bash
 npm test              # every test file, several at a time; lists all failures
 npm test -- queue     # only test files whose name contains "queue"
 npm run lint          # web-ext lint, then ESLint correctness rules
-npm run check         # both
+npm run typecheck     # TypeScript over extension/shared/ (JSDoc types, no build step)
+npm run check         # all three
 ```
 
-`tests/run-all.cjs` finds every `tests/*-tests.cjs` file, so a new test file needs no registration. Files ending in `-live-tests.cjs` call real services and only run when named, for example `npm test -- cloud-sync-live`. [CI](.github/workflows/ci.yml) runs `npm run check` on every push to `main` and on pull requests.
+`tests/run-all.cjs` finds every `tests/*-tests.cjs` file, so a new test file needs no registration. A file still running after three minutes (`TEST_TIMEOUT_MS`) is stopped and fails. A file with asynchronous checks calls `require("./support/finished.cjs")()` after its last check; without that call it fails, so a promise that never settles cannot end it early with success. Files ending in `-live-tests.cjs` call real services and only run when named, for example `npm test -- cloud-sync-live`. [CI](.github/workflows/ci.yml) runs `npm run check` on every push to `main` and on pull requests.
 
-When ffmpeg is installed, `npm test` also remuxes locally generated streams. To check the Streaming video page and the manager's stream cards in a real Firefox (ffmpeg and Python 3.9+ required; nothing outside `127.0.0.1` is contacted):
+When ffmpeg is installed, `npm test` also remuxes locally generated streams; without it those checks are skipped with a `SKIPPED:` line at the end of the report (and fail when `CI` is set). To check the Streaming video page and the manager's stream cards in a real Firefox (ffmpeg and Python 3.9+ required; nothing outside `127.0.0.1` is contacted):
 
 ```bash
 npm run check:streams
@@ -148,10 +150,11 @@ The interface is written in English in the code and follows Firefox's language w
 | --- | --- |
 | `extension/shared/` | Reusable validation, collectors, provider adapters, filtering, filenames, queue and storage models. Modules expose browser globals and CommonJS exports for dependency-free tests. |
 | `extension/locales/`, `extension/_locales/` | Interface dictionaries and the localized add-on name and description. |
-| `extension/background.js` | Firefox APIs, serialized durable queue operations, download reconciliation, trackers, saved galleries and cloud integration. Normal and private work use separate storage contexts. |
-| `extension/popup/` | Gallery state, filters, selection, paginated rendering, previews and bounded dimension probes. The Sidebar reuses this manager. |
+| `extension/background.js` | The event page's entry: it creates the parts in `extension/background/` and registers every listener and the message router while it first runs. |
+| `extension/background/` | The background's parts, each a factory with no listeners of its own: download sources, the ledger and settings, the durable queue and its dashboard, context-menu media, trackers, saved galleries and permission follow-ups. Normal and private work use separate storage contexts. |
+| `extension/popup/` | The media manager (`popup.js`: gallery state, filters, selection, paginated rendering, scans) and its parts: pure helpers (`manager-helpers.js`), ignore rules, stream cards, the preview dialog, the upload picker, Sidebar following and tracker setup. The Sidebar reuses this manager. |
 | Other extension page folders | Dedicated interfaces for history, tracking, archive creation, uploads, synchronization and integrations. |
-| `tests/` | Pure model tests and DOM/Firefox API fixtures that exercise page and background behavior. |
+| `tests/` | Pure model tests and DOM/Firefox API fixtures that exercise page and background behavior. `tests/support/load-background.cjs` and `load-manager.cjs` run the background scripts and the manager page's scripts in their real order. |
 
 Page scans reuse URL parsing and ancestor metadata within each scan, with bounded URL caches. Complete tree walks avoid a redundant media query; truncated scans retain a separate bounded media pass. The manager formats unselected filename previews as rows become visible and preserves cards when download statuses have not changed. Queue progress updates copy changed tasks, and batched reconciliation updates each affected job once. Queue admission determines all necessary history-detail evictions before validating the retained state.
 
@@ -205,7 +208,7 @@ Every opening retained all 5,000 selections. Full initialization includes galler
 
 ```bash
 npm run engine:fetch   # optional: include the video engine (about 9.5 MB more)
-npx --yes web-ext@10.8.0 build --source-dir extension --artifacts-dir release-artifacts
+npx web-ext build --source-dir extension --artifacts-dir release-artifacts
 ```
 
 The ZIP is written to `release-artifacts/`. For permanent installation, submit it for Mozilla signing through the [Firefox Add-on Developer Hub](https://addons.mozilla.org/developers/).
@@ -213,7 +216,7 @@ The ZIP is written to `release-artifacts/`. For permanent installation, submit i
 ## Publish a release
 
 1. Write the release notes under **Unreleased** in `CHANGELOG.md`.
-2. Set the version. This updates `extension/manifest.json` and `package.json` and turns **Unreleased** into a dated section:
+2. Set the version. This updates `extension/manifest.json`, `package.json` and `package-lock.json` and turns **Unreleased** into a dated section:
 
    ```bash
    npm run release:version -- 1.31.0
@@ -240,7 +243,7 @@ The add-on's page on addons.mozilla.org is kept in `amo/`: `listing.json` holds 
 
 `site/` is the project's website, <https://anydownload.anyoneclown.com>: a landing page, the privacy policy and the terms of use, in English and Ukrainian.
 
-- `site/content/en.cjs` and `uk.cjs` hold the text of the landing page, the header and the footer; `site/content/legal/` holds the privacy policy and the terms as one HTML fragment per language. Change the `UPDATED` date in `scripts/build-site.cjs` when a legal page changes.
+- `site/content/en.cjs` and `uk.cjs` hold the text of the landing page, the header and the footer; `site/content/legal/` holds the privacy policy and the terms as one HTML fragment per language. When a legal page changes, set its date in `LEGAL` in `scripts/build-site.cjs` to the day of the change; `npm test -- site` fails until that page's pinned hash is updated too, and prints the new one.
 - `site/static/` is copied as it is: the stylesheet (colours taken from `extension/shared/theme.css`), the script for the demo in the hero, images, and `_headers` with a content policy that allows nothing from other hosts.
 - `npm run site:build` writes the pages to `site/dist/`. `npm test -- site` checks that both languages hold the same entries and that no page loads anything from another host.
 - `npm run site:deploy` builds and publishes to Cloudflare Workers static assets (`site/wrangler.jsonc`); it needs `npx wrangler login` once.
