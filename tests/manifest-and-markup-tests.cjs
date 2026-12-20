@@ -195,6 +195,7 @@ assert.deepEqual(
     "../shared/collector.js",
     "../shared/fapfolder.js",
     "../shared/bunkr.js",
+    "../shared/picazor.js",
     "../shared/instagram.js",
     "../shared/story-privacy.js",
     "../shared/youtube.js",

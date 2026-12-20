@@ -4,6 +4,12 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.37.0] - 2026-12-20
+
+### Added
+
+- Picazor creator pages list every file of the creator in full size, not only the 24 thumbnails of the page you are on. All pages are read in a few seconds (a creator with 870 files takes about 2.5 s), photos and videos appear in the manager as they are found, and files keep their original names. Sort orders, albums and a single file's page work too. While the manager stays open, moving to another page of the same list reuses what was found; Refresh reads every page again.
+
 ## [1.36.0] - 2026-12-15
 
 ### Added

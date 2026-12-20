@@ -22,6 +22,9 @@
   const Bunkr = globalThis.AnyDownloadBunkr;
   const collectBunkrMediaFromPage = globalThis.AnyDownloadBunkrCollector ||
     Bunkr && Bunkr.collectFromPage;
+  const Picazor = globalThis.AnyDownloadPicazor;
+  const collectPicazorMediaFromPage = globalThis.AnyDownloadPicazorCollector ||
+    Picazor && Picazor.collectFromPage;
   const Instagram = globalThis.ImageDownloaderInstagram;
   const StoryPrivacy = globalThis.AnyDownloadStoryPrivacy || null;
   const collectInstagramMediaFromPage = Instagram && Instagram.collectFromPage;
@@ -225,6 +228,8 @@
   let instagramRateLimitedUntil = 0;
   // The Bunkr album or file whose full-size files were last resolved here.
   let bunkrCollectedRouteKey = "";
+  // The Picazor listing whose pages were last read here.
+  let picazorCollectedRouteKey = "";
   let queueBadgeGeneration = 0;
   let queueBadgePollingStopped = false;
   let queueBadgeTimer = null;
@@ -3248,6 +3253,9 @@
       if (Bunkr && typeof Bunkr.isSupportedUrl === "function" && Bunkr.isSupportedUrl(value)) {
         return "Bunkr";
       }
+      if (Picazor && typeof Picazor.isSupportedUrl === "function" && Picazor.isSupportedUrl(value)) {
+        return "Picazor";
+      }
       if (YouTube && typeof YouTube.isYouTubeUrl === "function" && YouTube.isYouTubeUrl(value) &&
         YOUTUBE_VIDEO_URL.test(value)) {
         return "YouTube";
@@ -4235,6 +4243,7 @@
       !(Instagram && typeof Instagram.isInstagramUrl === "function" && Instagram.isInstagramUrl(value)) &&
       !(FapFolder && typeof FapFolder.isSupportedUrl === "function" && FapFolder.isSupportedUrl(value)) &&
       !(Bunkr && typeof Bunkr.isSupportedUrl === "function" && Bunkr.isSupportedUrl(value)) &&
+      !(Picazor && typeof Picazor.isSupportedUrl === "function" && Picazor.isSupportedUrl(value)) &&
       !(YouTube && typeof YouTube.isYouTubeUrl === "function" && YouTube.isYouTubeUrl(value)) &&
       !/^https:\/\/web\.telegram\.org\//i.test(value);
   }
@@ -4395,6 +4404,8 @@
       let fapFolderCollectionSucceeded = false;
       const bunkrWarnings = [];
       let bunkrCollectionSucceeded = false;
+      const picazorWarnings = [];
+      let picazorCollectionSucceeded = false;
       let youtubeWarning = "";
       let youtubeCollectionSucceeded = false;
       const instagramPage = Boolean(
@@ -4417,6 +4428,15 @@
         typeof Bunkr.isSupportedUrl === "function" &&
         typeof collectBunkrMediaFromPage === "function" &&
         Bunkr.isSupportedUrl(tab.url)
+      );
+      const picazorPage = Boolean(
+        !instagramPage &&
+        !fapFolderPage &&
+        !bunkrPage &&
+        Picazor &&
+        typeof Picazor.isSupportedUrl === "function" &&
+        typeof collectPicazorMediaFromPage === "function" &&
+        Picazor.isSupportedUrl(tab.url)
       );
 
       if (instagramPage) {
@@ -4610,10 +4630,66 @@
         }
       }
 
+      // A Picazor creator lists its files 24 to a page as thumbnails. The
+      // collector reads every page of the listing and names the originals.
+      // Automatic rescans of the same listing (its other pages included)
+      // keep what the last run found; an explicit scan reads it again.
+      const picazorRouteKey = picazorPage && typeof Picazor.routeKeyForUrl === "function"
+        ? Picazor.routeKeyForUrl(tab.url)
+        : "";
+      if (picazorPage && settings.live && picazorRouteKey && picazorRouteKey === picazorCollectedRouteKey) {
+        const reusable = previousImages.filter((image) => image && image.sourceProvider === "picazor");
+        if (reusable.length) {
+          injectionResults = [{
+            frameId: 0,
+            result: {
+              handled: true,
+              pageUrl: tab.url,
+              pageTitle: state.pageTitle || String(tab.title || ""),
+              embeddedFrameCount: 0,
+              images: reusable,
+              warnings: state.scanWarnings
+            }
+          }];
+        }
+      }
+      if (picazorPage && !injectionResults) {
+        elements["page-label"].textContent = t("Reading every Picazor page…");
+        try {
+          const picazorResults = await runWithProgress({
+            func: collectPicazorMediaFromPage,
+            options: {
+              maxItems: MAX_DISCOVERED_IMAGES,
+              maxPages: 300,
+              maxConcurrency: 4,
+              maxDocumentBytes: 4000000,
+              maxPayloadLength: Core.MAX_BATCH_TOTAL_URL_LENGTH,
+              requestTimeoutMs: 15000
+            }
+          });
+          const picazorResult = picazorResults && picazorResults[0] && picazorResults[0].result;
+          if (picazorResult && picazorResult.handled && Array.isArray(picazorResult.images)) {
+            injectionResults = picazorResults;
+            collectorStopped = picazorResult.stopped === true;
+            picazorCollectionSucceeded = picazorResult.images.length > 0;
+            picazorCollectedRouteKey = picazorCollectionSucceeded ? picazorRouteKey : "";
+          } else {
+            // Not a page of files: the visible page is scanned as usual.
+            injectionResults = partialResults(t("Picazor page reading stopped early; the files found so far were kept."));
+          }
+        } catch (error) {
+          injectionResults = partialResults(t("Picazor page reading stopped early; the files found so far were kept. ({detail})", { detail: errorText(error) }));
+          if (!injectionResults) {
+            picazorWarnings.push(t("Picazor pages could not be read; the visible page was scanned instead. ({detail})", { detail: errorText(error) }));
+          }
+        }
+      }
+
       const youtubePage = Boolean(
         !instagramPage &&
         !fapFolderPage &&
         !bunkrPage &&
+        !picazorPage &&
         YouTube &&
         typeof YouTube.isYouTubeUrl === "function" &&
         typeof collectYouTubeMediaFromPage === "function" &&
@@ -4727,6 +4803,7 @@
         merged.warnings.push(fapFolderWarning);
       }
       merged.warnings.push(...bunkrWarnings);
+      merged.warnings.push(...picazorWarnings);
       if (youtubeWarning) {
         merged.warnings.push(youtubeWarning);
       }
@@ -4887,6 +4964,13 @@
           tn(merged.images.length,
             "Found {count} full-size Bunkr file.",
             "Found {count} full-size Bunkr files.", foundCount),
+          "success"
+        );
+      } else if (picazorCollectionSucceeded && !merged.warnings.length) {
+        setNotice(
+          tn(merged.images.length,
+            "Found {count} full-size file on every Picazor page.",
+            "Found {count} full-size files on every Picazor page.", foundCount),
           "success"
         );
       } else if (youtubeCollectionSucceeded && !merged.warnings.length) {

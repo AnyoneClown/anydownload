@@ -1426,6 +1426,37 @@ async function checkBunkrLiveReuse() {
   assert.equal(harness.scrolls, 0, "Load entire page does not start on a Bunkr page");
 }
 
+// Live updates of a Picazor listing, its other pages included, reuse what the
+// last run read instead of reading every page again.
+async function checkPicazorLiveReuse() {
+  const harness = popupHarness();
+  const { popup, tab, scriptCalls, elements } = harness;
+  tab.url = "https://picazor.com/uk/creator-1";
+  const file = (name) => ({
+    url: `https://picazor.com/uploads/a/${name}.jpg`, previewUrl: `https://picazor.com/uploads/a/300px_${name}.jpg`,
+    pageUrl: tab.url, filename: `${name}.jpg`, mediaType: "image", sourceProvider: "picazor",
+    identityKey: `picazor:/uploads/a/${name}.jpg`, sourcePostUrl: "https://picazor.com/uk/creator-1/1", width: 0, height: 0
+  });
+  harness.setImages([file("first"), file("second")]);
+  const collectorRuns = () => scriptCalls.filter((call) => call.name === "collectFromPage").length;
+  const live = { preserveSelection: true, quiet: true, pinnedSource: true, live: true };
+  assert.equal(await popup.scanPage(), true);
+  assert.equal(collectorRuns(), 1);
+  assert.equal(popup.state.images.length, 2);
+  tab.url = "https://picazor.com/uk/creator-1/page/5";
+  assert.equal(await popup.scanPage(live), true);
+  assert.equal(collectorRuns(), 1, "Another page of the same listing reuses the files");
+  assert.equal(popup.state.images.length, 2);
+  tab.url = "https://picazor.com/uk/creator-1/most-liked";
+  assert.equal(await popup.scanPage(live), true);
+  assert.equal(collectorRuns(), 2, "Another sort order is read again");
+  assert.equal(await popup.scanPage(), true);
+  assert.equal(collectorRuns(), 3, "Refresh always reads every page again");
+  popup.renderImages();
+  assert.equal(elements.get("load-entire-page-button").disabled, true);
+  assert.match(elements.get("load-entire-page-button").title, /its own Picazor collector/);
+}
+
 // A collection is asked about in one message; afterwards only media whose
 // answer can still change is asked about again.
 async function checkStatusLookups() {
@@ -1658,6 +1689,7 @@ function checkScrolling() {
   await checkSizeVariants();
   await checkLoadEntirePage();
   await checkBunkrLiveReuse();
+  await checkPicazorLiveReuse();
   await checkStatusLookups();
   await checkGallerySaveCost();
   await checkOpenPath();
