@@ -291,7 +291,7 @@ def run_variant(name, extension, firefox, directory, origin, port, opening_only=
         driver.navigate(f'moz-extension://{uuid}/history/history.html')
         manager_handle = driver.command('WebDriver:GetWindowHandle')
         # The fixture galleries are SVG files, which "Photos only" hides.
-        # Store it as off so every fixture item is listed and selected, as
+        # Store it as off so every fixture item is listed, as
         # these measurements expect (see instrument()).
         driver.async_execute('''
           await browser.storage.local.set({smartFilters: {mediaType: 'any', photosOnly: false, format: 'any',
@@ -357,7 +357,8 @@ def run_variant(name, extension, firefox, directory, origin, port, opening_only=
                     ''')
                 driver.navigate(manager_url)
                 ready = driver.wait('return window.__anydownloadBench && window.__anydownloadBench.initialized && window.__anydownloadBench.firstPaintAt && {count:window.__anydownloadBench.state.images.length,selected:window.__anydownloadBench.state.selected.size,ms:window.__anydownloadBench.initialized,firstReadyMs:window.__anydownloadBench.firstReadyAt,firstPaintMs:window.__anydownloadBench.firstPaintAt,stages:window.__anydownloadBench.openingStages,errors:window.__anydownloadBench.errors,notice:document.getElementById("notice").textContent};')
-                assert ready['count'] == 5000 and ready['selected'] == 5000 and not ready['errors'], ready
+                # A scan selects nothing since 1.35; older baselines selected everything.
+                assert ready['count'] == 5000 and ready['selected'] in (0, 5000) and not ready['errors'], ready
                 openings.append({'mode':mode,'sample':sample,**ready})
                 print(name, mode, sample, 'ready',ready['ms'],'paint',ready['firstPaintMs'],'ms',flush=True)
                 (directory / 'openings.json').write_text(json.dumps(openings, indent=2))

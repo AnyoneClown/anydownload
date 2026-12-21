@@ -281,6 +281,10 @@
       "a[href$='.png' i]",
       "a[href$='.webp' i]",
       "a[href$='.avif' i]",
+      "a[href$='.gif' i]",
+      "a[href$='.heic' i]",
+      "a[href$='.heif' i]",
+      "a[href$='.jxl' i]",
       "a[href$='.mp4' i]",
       "a[href$='.webm' i]",
       "a[href$='.ogv' i]",
@@ -730,14 +734,15 @@
       if (image && typeof image.url === "string" && image.url) {
         const key = mediaIdentityKey(image);
         const current = byIdentity.get(key);
-        byIdentity.set(key, settings.preferExisting && current && previousKeys.has(key)
-          ? Object.assign({}, current, {
-            instagramCollections: mergeInstagramCollections(
-              current.instagramCollections,
-              image.instagramCollections
-            )
-          })
-          : mergeMediaRecord(current, image));
+        if (!settings.preferExisting || !current || !previousKeys.has(key)) {
+          byIdentity.set(key, mergeMediaRecord(current, image));
+          continue;
+        }
+        // An unchanged record stays the same object, so its caches stay too.
+        const instagramCollections = mergeInstagramCollections(current.instagramCollections, image.instagramCollections);
+        if (!sameMediaValue(instagramCollections, current.instagramCollections)) {
+          byIdentity.set(key, Object.assign({}, current, { instagramCollections }));
+        }
       }
     }
 

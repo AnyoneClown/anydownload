@@ -53,13 +53,14 @@
     }
 
     function dashboardJobPart(state, job, session, now, previous) {
-      // Which retries still wait changes with the clock, not with the job.
-      let waiting = 0;
-      for (const task of job.tasks) {
-        if (task.retryAt && DownloadQueue.retryDelayRemaining(task, now)) {
-          waiting += 1;
-        }
-      }
+      // When a file may start again; 0 unless it waits for its retry.
+      const retryAtFor = (task) => {
+        const wait = task.retryAt ? DownloadQueue.retryDelayRemaining(task, now, state) : 0;
+        return wait ? now + wait : 0;
+      };
+      // Which retries still wait, and until when, changes with the clock and
+      // with a held host, not with the job.
+      const waiting = job.tasks.map(retryAtFor).filter(Boolean).join();
       const cached = dashboardJobParts.get(job);
       if (cached && cached.session === session && cached.waiting === waiting) {
         return cached;
@@ -87,7 +88,7 @@
           // Automatic retries used since the last manual start, and when
           // the next one is due (0 unless the file is waiting for it).
           autoRetries: Number(task.autoRetries) || 0,
-          retryAt: DownloadQueue.retryDelayRemaining(task, now) ? task.retryAt : 0
+          retryAt: retryAtFor(task)
         }))
       };
       // A job copied without a visible change keeps its revision; a running
@@ -201,6 +202,29 @@
       return { ok: true, revision, snapshot };
     }
 
+    async function firefoxDownload(downloadId) {
+      const found = await browser.downloads.search({ id: downloadId }).catch(() => null);
+      return found && found[0] || null;
+    }
+
+    // resume() settles only when the file has finished, so the queue asks
+    // whether the download runs again instead of waiting for it.
+    async function resumeInFirefox(downloadId) {
+      const resumed = Promise.resolve(browser.downloads.resume(downloadId));
+      resumed.catch(() => undefined);
+      const item = await firefoxDownload(downloadId);
+      if (!item || !["in_progress", "complete"].includes(item.state)) {
+        await resumed;
+      }
+    }
+
+    // Firefox keeps nothing of a stopped file whose server cannot go on from
+    // the middle; such a file starts anew when it is resumed.
+    async function cannotGoOn(downloadId) {
+      const item = await firefoxDownload(downloadId);
+      return Boolean(item) && item.state === "interrupted" && item.canResume === false;
+    }
+
     async function downloadQueueAction(message) {
       const action = String(message.action || "");
       const targetType = String(message.targetType || "");
@@ -256,6 +280,7 @@
             }
           }
           const updatedTaskIds = [];
+          const startAnewIds = [];
           for (const taskId of taskIds) {
             const found = tasksById.get(taskId);
             if (!found) {
@@ -273,6 +298,9 @@
                 }
                 try {
                   await browser.downloads.pause(task.downloadId);
+                  if (await cannotGoOn(task.downloadId)) {
+                    startAnewIds.push(taskId);
+                  }
                 } catch (error) {
                   controlErrors.push({
                     taskId,
@@ -292,13 +320,17 @@
                   continue;
                 }
                 try {
-                  await browser.downloads.resume(task.downloadId);
+                  await resumeInFirefox(task.downloadId);
                 } catch (error) {
-                  controlErrors.push({
-                    taskId,
-                    error: `Firefox could not resume this download. (${error && error.message ? error.message : error})`
-                  });
-                  continue;
+                  if (await cannotGoOn(task.downloadId)) {
+                    startAnewIds.push(taskId);
+                  } else {
+                    controlErrors.push({
+                      taskId,
+                      error: `Firefox could not resume this download. (${error && error.message ? error.message : error})`
+                    });
+                    continue;
+                  }
                 }
               }
               updatedTaskIds.push(taskId);
@@ -328,6 +360,7 @@
               updatedTaskIds.push(taskId);
             }
           }
+          context.state = DownloadQueue.releaseDownloads(context.state, startAnewIds);
           if (action === "pause") {
             context.state = DownloadQueue.setTasksPaused(
               context.state,

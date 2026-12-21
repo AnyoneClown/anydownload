@@ -75,6 +75,9 @@
         if (segment.init && segment.init !== previousInit) {
           previousInit = segment.init;
           urls.add(new URL(segment.init.url).origin);
+          if (segment.init.key) {
+            urls.add(new URL(segment.init.key.url).origin);
+          }
         }
       }
     }
@@ -110,7 +113,7 @@
     if (name === "QuotaExceededError") {
       return t("There is not enough free disk space for the temporary video file.");
     }
-    return error && error.message ? String(error.message) : String(error);
+    return localize(error && error.message ? String(error.message) : String(error));
   }
 
   function trackSampleUrls(track) {
@@ -454,18 +457,41 @@
     };
   }
 
+  // Waits for a stream's description, but no longer than until the job is
+  // cancelled. What arrives after that is released again.
+  function untilCancelled(resolving, signal) {
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        reject(new StreamError("cancelled", "The download was cancelled."));
+        resolving.then((resolved) => {
+          if (typeof resolved.release === "function") {
+            return resolved.release();
+          }
+          return undefined;
+        }).catch(() => undefined);
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      resolving.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    });
+  }
+
   // Runs one download.
   //
   //   environment  browser, window (fetch, URL, crypto), navigator,
   //                privateContext, report(record), loadMediaLibrary()
   //   job          id, key, controller, option, title, pageUrl, pageTitle,
   //                folder, tabId, permission, requestedOrigins,
-  //                makeFetcher(signal, onBytes, headers)
+  //                makeFetcher(signal, onBytes, headers, retrying)
   //   hooks        stage(name, detail), listed(record), bytes(total),
-  //                progress(progress)
+  //                progress(progress), waiting(value)
   //
   // Never throws: the result says how it ended. `missing` lists sites the
-  // stream turned out to need that the extension may not read yet.
+  // stream turned out to need that the extension may not read yet, `notice`
+  // says what a saved file lacks.
   async function runJob(environment, job, hooks) {
     const browserObject = environment.browser;
     const windowObject = environment.window;
@@ -499,6 +525,7 @@
       partsTotal: 0,
       seconds: 0,
       durationSeconds: 0,
+      waiting: false,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       finishedAt: 0,
@@ -507,18 +534,20 @@
     };
     const report = createJobReporter(environment.report, record);
     const outcome = {
-      id: job.id, state: "failed", message: "", missing: [], filename: "", targetPath: "", size: 0, downloadId: null,
+      id: job.id, state: "failed", message: "", notice: "", missing: [], filename: "", targetPath: "", size: 0, downloadId: null,
       stoppedByUser: false
     };
     let reported = false;
     let release = null;
+    // Ends the requests that are still running when the job no longer needs them.
+    const requests = new AbortController();
     try {
       notify("stage", "preparing");
       if (!await job.permission) {
         fail("cancelled", t("Without access to {hosts} this stream cannot be downloaded.", { hosts: hostsLabel(job.requestedOrigins || []) }));
       }
       option.missing = [];
-      const resolved = await option.resolve({ signal: controller.signal });
+      const resolved = await untilCancelled(option.resolve({ signal: controller.signal }), controller.signal);
       release = typeof resolved.release === "function" ? resolved.release : null;
       const needed = resolved.mode === "segments"
         ? planUrls(resolved.plan)
@@ -530,15 +559,34 @@
         outcome.missing = missing;
         fail("cancelled", t("This stream also needs access to {hosts}. Choose Download again to allow it.", { hosts: hostsLabel(missing) }));
       }
+      const setWaiting = (value) => {
+        if (reported && record.waiting !== value) {
+          report({ waiting: value }, value);
+          notify("waiting", value);
+        }
+      };
       const onBytes = (delta) => {
+        if (requests.signal.aborted) {
+          return;
+        }
+        if (delta > 0) {
+          setWaiting(false);
+        }
         work.bytes += delta;
         notify("bytes", work.bytes);
         if (reported) {
           report({ bytes: work.bytes });
         }
       };
-      const fetcher = job.makeFetcher(controller.signal, onBytes, resolved.headers);
+      // A connection that is gone for a minute does not cost the download.
+      const fetcher = job.makeFetcher(AbortSignal.any([controller.signal, requests.signal]), onBytes, resolved.headers, {
+        patienceMs: LIMITS.FETCH_PATIENCE_MS,
+        onWait: () => setWaiting(true)
+      });
       const MB = await (environment.loadMediaLibrary || loadMediaLibrary)();
+      if (controller.signal.aborted) {
+        fail("cancelled", "The download was cancelled.");
+      }
       const scratchName = `${Cleanup.SCRATCH_PREFIX}${job.id}${Cleanup.SCRATCH_SUFFIX}`;
       let fragmented = true;
       if (!privateContext) {
@@ -581,19 +629,19 @@
         });
         notify("progress", progress, { ...record });
       };
-      const common = { MB, sink: work.sink, fetcher, signal: controller.signal, fragmented, onProgress };
+      const common = { MB, sink: work.sink, fetcher, signal: controller.signal, fragmented, concurrency: streamSettings.concurrency, onProgress };
       const result = resolved.mode === "segments"
         ? await Pipeline.downloadSegments({
           ...common,
           plan: resolved.plan,
-          subtle: windowObject.crypto && windowObject.crypto.subtle,
-          concurrency: streamSettings.concurrency
+          subtle: windowObject.crypto && windowObject.crypto.subtle
         })
         : await Pipeline.downloadFiles({
           ...common,
           files: resolved.files,
           maximumBytes: fragmented ? LIMITS.MAX_MEMORY_OUTPUT_BYTES : LIMITS.MAX_OUTPUT_BYTES
         });
+      requests.abort();
       notify("bytes", work.bytes);
       notify("stage", "saving");
       const file = await work.sink.finish(result.mimeType);
@@ -621,12 +669,15 @@
         }
         outcome.state = "complete";
         outcome.downloadId = downloadId;
+        outcome.notice = result.notice ? localize(result.notice) : "";
         notify("stage", "saved", filename);
-        await report({ state: "complete", downloadId, bytes: file.size, finishedAt: Date.now() }, true);
+        // What the file lacks is kept where a failed job keeps its reason.
+        await report({ state: "complete", error: result.notice || "", downloadId, bytes: file.size, finishedAt: Date.now() }, true);
       } finally {
         windowObject.URL.revokeObjectURL(objectUrl);
       }
     } catch (error) {
+      requests.abort();
       const cancelled = error instanceof StreamError && error.code === "cancelled";
       outcome.state = cancelled ? "cancelled" : "failed";
       outcome.stoppedByUser = controller.signal.aborted;

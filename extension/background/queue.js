@@ -20,12 +20,20 @@
     // Finished batches, with their files, live in their own record, so a file
     // that completes rewrites only the work that is still running.
     const QUEUE_HISTORY_KEY = "downloadQueueHistory:v1";
-    // Completed files reach the ledger when their batch ends, or in groups of
-    // this size or after this delay while it runs. Until then the queue record
-    // itself marks them as downloaded, and a restarted background writes them.
+    // While a big batch runs, only the files that changed since
+    // QUEUE_STORAGE_KEY was written go to this small record, until this many
+    // have changed. The whole record of 1,500 files is almost 1 MB.
+    const QUEUE_CHANGES_KEY = "downloadQueueChanges:v1";
+    const QUEUE_CHANGES_MIN_TASKS = 100;
+    const QUEUE_CHANGES_MAX_TASKS = 50;
+    const ENDED_STATUSES = ["complete", "interrupted", "cancelled"];
+    // Completed files reach the ledger in groups of this size or after this
+    // delay. Until then the queue record itself marks them as downloaded, and
+    // a background that starts again writes them.
     const LEDGER_FLUSH_TASKS = 100;
     const LEDGER_FLUSH_DELAY_MS = 15000;
     const QUEUE_RETRY_TIMER_MAX_MS = 60000;
+    const QUEUE_OFFLINE_CHECK_MS = 60000;
     const downloadQueueContexts = new Map();
     // Queued files whose address is resolved over the network (a Telegram
     // transfer, a fresh YouTube address) are resolved outside the queue lock.
@@ -33,9 +41,9 @@
     // the download, so a file paused, resumed and claimed again starts once.
     const pendingQueueResolutions = new Map();
     let queueResolutionCounter = 0;
+    let saveDialogs = Promise.resolve();
 
-    // With `whenDue`, completed files of a running batch wait (see
-    // LEDGER_FLUSH_TASKS); a finished batch is always written at once.
+    // With `whenDue`, completed files may wait (see LEDGER_FLUSH_TASKS).
     async function recordCompletedLedgerTasksLocked(context, options) {
       if (!context || !context.state) {
         return false;
@@ -43,15 +51,11 @@
       const whenDue = Boolean(options && options.whenDue);
       const completed = [];
       const markable = [];
-      let due = !whenDue;
       let oldest = Infinity;
       for (const job of context.state.jobs) {
         for (const task of job.tasks) {
           if (task.status !== "complete" || task.ledgerRecorded === true) {
             continue;
-          }
-          if (!due && ["complete", "interrupted", "cancelled"].includes(job.status)) {
-            due = true;
           }
           oldest = Math.min(oldest, Number(task.completedAt) || Date.now());
           const identity = ledgerIdentityForQueueTask(job, task);
@@ -69,7 +73,7 @@
       if (!markable.length) {
         return false;
       }
-      if (!due && markable.length < LEDGER_FLUSH_TASKS &&
+      if (whenDue && markable.length < LEDGER_FLUSH_TASKS &&
         Date.now() - oldest < LEDGER_FLUSH_DELAY_MS) {
         scheduleLedgerFlush(context, oldest + LEDGER_FLUSH_DELAY_MS - Date.now());
         return false;
@@ -122,6 +126,10 @@
           // The finished jobs last written to QUEUE_HISTORY_KEY, or null when
           // that record must be written again.
           persistedFinishedJobs: null,
+          // What QUEUE_STORAGE_KEY and QUEUE_CHANGES_KEY hold, or null when
+          // the next write must be a whole one.
+          persistedRunning: null,
+          changesStored: false,
           // What the last Downloads page snapshot held, by job id, and its
           // revision.
           dashboardJobs: new Map(),
@@ -171,12 +179,26 @@
       });
     }
 
+    // Without a network every start would only fail and use up its retries.
+    function networkOffline() {
+      return Boolean(globalThis.navigator) && globalThis.navigator.onLine === false;
+    }
+
+    function queueWakeAt(state) {
+      if (!state) {
+        return 0;
+      }
+      return networkOffline() && state.jobs.some((job) => job.tasks.some((task) => task.status === "queued"))
+        ? Date.now() + QUEUE_OFFLINE_CHECK_MS
+        : DownloadQueue.nextRetryAt(state);
+    }
+
     function scheduleQueueRetryWake(context) {
       // The retry time itself is persisted on the task. The alarm is the wake-up
       // that survives a suspended background; the timer only covers the short
       // delay while this context is still alive. Both end in the same pump, and
       // resuming the stored queue picks up anything that became due meanwhile.
-      const next = context.state ? DownloadQueue.nextRetryAt(context.state) : 0;
+      const next = queueWakeAt(context.state);
       if (next === context.retryWakeAt && (!next || context.retryTimer !== null)) {
         // Already armed for this time. A timer that fired early (the retry was
         // not due yet) is gone and gets armed again below.
@@ -293,10 +315,37 @@
           (task.status !== "complete" || task.ledgerRecorded === true));
     }
 
-    // The queue is kept as two records: QUEUE_STORAGE_KEY holds the running
-    // work, statistics and batch summaries; QUEUE_HISTORY_KEY holds finished
-    // jobs and is written only when that set changes. Queue states share
-    // unchanged job objects, so comparing them by identity is enough.
+    // The ids of the files that differ from what QUEUE_STORAGE_KEY holds, or
+    // null when that record must be written whole: it is small, much of it
+    // changed, or something other than running files did.
+    function changedRunningTasks(context, activeJobs) {
+      const stored = context.persistedRunning;
+      if (!stored || stored.jobs.length !== activeJobs.length ||
+        stored.historyLength !== context.state.history.length) {
+        return null;
+      }
+      const changed = new Set(stored.changed);
+      let total = 0;
+      for (const [index, job] of activeJobs.entries()) {
+        const before = stored.jobs[index];
+        if (before.id !== job.id || before !== job && ENDED_STATUSES.includes(job.status)) {
+          return null;
+        }
+        total += job.tasks.length;
+        job.tasks.forEach((task, position) => {
+          if (task !== before.tasks[position]) {
+            changed.add(task.id);
+          }
+        });
+      }
+      return total >= QUEUE_CHANGES_MIN_TASKS && changed.size <= QUEUE_CHANGES_MAX_TASKS ? changed : null;
+    }
+
+    // The queue is kept as three records: QUEUE_STORAGE_KEY holds the running
+    // work, statistics and batch summaries; QUEUE_CHANGES_KEY the files of it
+    // that changed since; QUEUE_HISTORY_KEY holds finished jobs and is written
+    // only when that set changes. Queue states share unchanged job and task
+    // objects, so comparing them by identity is enough.
     async function persistQueueLocked(context) {
       context.dirty = true;
       const state = context.state;
@@ -305,24 +354,64 @@
       for (const job of state.jobs) {
         (finishedQueueJob(job) ? finishedJobs : activeJobs).push(job);
       }
-      const values = {
-        [QUEUE_STORAGE_KEY]: {
+      const previous = context.persistedFinishedJobs;
+      const finishedChanged = !previous || previous.length !== finishedJobs.length ||
+        finishedJobs.some((job, index) => job !== previous[index]);
+      const changed = finishedChanged ? null : changedRunningTasks(context, activeJobs);
+      const save = changed ? context.persistedRunning.save : Date.now();
+      const values = {};
+      if (changed || context.changesStored) {
+        values[QUEUE_CHANGES_KEY] = {
+          save,
+          tasks: changed ? activeJobs.flatMap((job) => job.tasks.filter((task) => changed.has(task.id))) : [],
+          hosts: state.hosts,
+          stats: state.stats
+        };
+      }
+      if (!changed) {
+        values[QUEUE_STORAGE_KEY] = {
           schemaVersion: state.schemaVersion,
+          // Names this write for QUEUE_CHANGES_KEY. A version that does not
+          // know that record drops the name, and with it the changes.
+          save,
           jobs: activeJobs,
+          hosts: state.hosts,
           history: state.history,
           stats: state.stats
-        }
-      };
-      const previous = context.persistedFinishedJobs;
-      if (!previous || previous.length !== finishedJobs.length ||
-        finishedJobs.some((job, index) => job !== previous[index])) {
+        };
+      }
+      if (finishedChanged) {
         values[QUEUE_HISTORY_KEY] = { schemaVersion: state.schemaVersion, jobs: finishedJobs };
       }
-      // Until this write lands, the stored finished jobs are unknown.
+      // Until this write lands, what is stored is unknown.
       context.persistedFinishedJobs = null;
+      context.persistedRunning = null;
+      context.changesStored = context.changesStored || Boolean(changed);
       await context.area.set(values);
+      context.changesStored = Boolean(changed);
       context.persistedFinishedJobs = finishedJobs;
+      context.persistedRunning = {
+        save, jobs: activeJobs, changed: changed || new Set(), historyLength: state.history.length
+      };
       context.dirty = false;
+    }
+
+    // QUEUE_STORAGE_KEY as it would be had the later changes been written there.
+    function withRunningChanges(running, changes) {
+      if (!running || !Array.isArray(running.jobs) || !changes || !changes.save ||
+        changes.save !== running.save || !Array.isArray(changes.tasks) || !changes.tasks.length) {
+        return running;
+      }
+      const tasks = new Map(changes.tasks.map((task) => [task && task.id, task]));
+      return {
+        ...running,
+        hosts: changes.hosts,
+        stats: changes.stats,
+        changed: tasks.keys(),
+        jobs: running.jobs.map((job) => ({
+          ...job, tasks: (job && Array.isArray(job.tasks) ? job.tasks : []).map((task) => tasks.get(task && task.id) || task)
+        }))
+      };
     }
 
     function queueTasksWithDownloadIds(state) {
@@ -515,6 +604,10 @@
             id: task.downloadId,
             state: task.status
           }, { taskId: task.id });
+        } else if (task.downloadSession !== session) {
+          // Firefox closed while the file was downloading, and it does not keep
+          // an extension's unfinished downloads: the file starts anew.
+          context.state = DownloadQueue.releaseDownloads(context.state, [task.id]);
         } else {
           context.state = DownloadQueue.interruptTask(
             context.state,
@@ -531,8 +624,9 @@
       if (context.state) {
         return;
       }
-      const stored = await context.area.get([QUEUE_STORAGE_KEY, QUEUE_HISTORY_KEY]);
-      const running = stored && stored[QUEUE_STORAGE_KEY];
+      const stored = await context.area.get([QUEUE_STORAGE_KEY, QUEUE_CHANGES_KEY, QUEUE_HISTORY_KEY]);
+      const changes = stored && stored[QUEUE_CHANGES_KEY];
+      const running = withRunningChanges(stored && stored[QUEUE_STORAGE_KEY], changes);
       const finished = stored && stored[QUEUE_HISTORY_KEY];
       const runningJobs = running && Array.isArray(running.jobs) ? running.jobs : [];
       const finishedJobs = finished && Array.isArray(finished.jobs) ? finished.jobs : [];
@@ -559,6 +653,14 @@
         loadedFinished.length === finishedJobs.length &&
         !runningJobs.some((job) => loadedFinished.some((entry) => entry.id === (job && job.id)))
         ? loadedFinished
+        : null;
+      context.changesStored = Boolean(changes && Array.isArray(changes.tasks) && changes.tasks.length);
+      const loadedRunning = context.state.jobs.filter((job) => !loadedFinished.includes(job));
+      context.persistedRunning = context.persistedFinishedJobs && running.save && loadedRunning.length === runningJobs.length
+        ? {
+          save: running.save, jobs: loadedRunning, historyLength: context.state.history.length,
+          changed: new Set(running.changed)
+        }
         : null;
       const reconciled = await reconcileQueueLocked(context, true);
       const ledgerChanged = await recordCompletedLedgerTasksLocked(context);
@@ -604,13 +706,13 @@
     }
 
     // Hands a claimed task's address to Firefox and returns the download id.
-    async function startQueueDownload(context, task, resolvedUrl, settings) {
+    async function startQueueDownload(incognito, task, resolvedUrl, settings) {
       const downloadOptions = {
         url: resolvedUrl,
         filename: Core.buildDownloadPath(task.folder, task.filename),
         conflictAction: settings.conflictAction,
         saveAs: Boolean(task.saveAs),
-        incognito: context.incognito
+        incognito
       };
       const headers = downloadHeadersForSource(task.source);
       if (headers.length) {
@@ -621,6 +723,15 @@
         throw new Error("Firefox did not return a download identifier.");
       }
       return downloadId;
+    }
+
+    function failQueueStartLocked(context, task, error) {
+      const message = error && error.message ? error.message : String(error);
+      // Closing the Save As dialog is the user's choice, not a failure.
+      context.state = task.saveAs && message.includes("canceled by the user")
+        ? DownloadQueue.cancelTasks(context.state, [task.id], { reason: "Cancelled by user" }).state
+        : DownloadQueue.interruptTask(context.state, task.id, message);
+      context.dirty = true;
     }
 
     // Firefox has accepted this download. Its object URL, if any, is retained
@@ -635,15 +746,23 @@
       context.dirty = true;
     }
 
+    function queueClaimCurrent(context, taskId, token) {
+      const found = pendingQueueResolutions.get(queueResolutionKey(context.incognito, taskId)) === token &&
+        context.state && findQueueTask(context.state, taskId);
+      return Boolean(found) && found.task.status === "starting" && found.task.downloadId === null;
+    }
+
     // Resolves a claimed task's address without holding the queue lock (a
     // Telegram transfer can take up to two minutes), then starts it under the
     // lock if the claim is still current: the task was not paused, cancelled,
-    // removed or claimed again meanwhile.
+    // removed or claimed again meanwhile. A file with a Save As dialog also
+    // starts without the lock: Firefox answers only when the dialog closes.
     async function resolveQueueTaskOutsideLock(incognito, task, token) {
       const key = queueResolutionKey(incognito, task.id);
       let resolvedUrl = "";
       let objectUrl = "";
       let failure = null;
+      let downloadId = null;
       try {
         const telegram = globalThis.AnyDownloadTelegram;
         if (telegram && telegram.isMediaUrl(task.url)) {
@@ -658,25 +777,33 @@
             resolvedUrl = objectUrl;
           }
         }
+        if (task.saveAs) {
+          // One dialog at a time.
+          const start = saveDialogs.then(async () => queueClaimCurrent(queueContext(incognito), task.id, token)
+            ? startQueueDownload(incognito, task, resolvedUrl, await loadDownloadSettings())
+            : null);
+          saveDialogs = start.catch(() => undefined);
+          downloadId = await start;
+        }
       } catch (error) {
         failure = error;
       }
       try {
         await queueOperation(incognito, async (context) => {
-          if (pendingQueueResolutions.get(key) !== token) {
+          if (!queueClaimCurrent(context, task.id, token)) {
+            if (downloadId !== null) {
+              await browser.downloads.cancel(downloadId).catch(() => undefined);
+            }
             return;
           }
           pendingQueueResolutions.delete(key);
-          const found = findQueueTask(context.state, task.id);
-          if (!found || found.task.status !== "starting" || found.task.downloadId !== null) {
-            return;
-          }
           if (!failure) {
-            let downloadId = null;
             try {
               const session = await currentDownloadSession();
               // `task` is the claim, which carries its job's folder and source.
-              downloadId = await startQueueDownload(context, task, resolvedUrl, await loadDownloadSettings());
+              if (downloadId === null) {
+                downloadId = await startQueueDownload(incognito, task, resolvedUrl, await loadDownloadSettings());
+              }
               bindQueueDownloadLocked(context, task, downloadId, objectUrl, session);
               objectUrl = "";
             } catch (error) {
@@ -687,12 +814,11 @@
             }
           }
           if (failure) {
-            context.state = DownloadQueue.interruptTask(
-              context.state,
-              task.id,
-              failure && failure.message ? failure.message : String(failure)
-            );
-            context.dirty = true;
+            failQueueStartLocked(context, task, failure);
+          } else if (task.saveAs) {
+            // Its first events came before the queue knew the download.
+            await reconcileQueueLocked(context, false);
+            await recordCompletedLedgerTasksLocked(context, { whenDue: true });
           }
           // Writes the result and lets a freed slot start the next file.
           await pumpQueueLocked(context, true);
@@ -712,23 +838,44 @@
     // Bunkr signs each file's address for about two hours ("ex", in seconds).
     // The background page cannot sign it again: Bunkr's signing service
     // answers only Bunkr's own pages. A file whose address expired before it
-    // started fails at once and says what to do.
+    // started fails at once and says what to do, together with every other
+    // waiting file whose address expired.
     const BUNKR_PAGE_HOST = /^(?:www\.)?bunkrr*\.[a-z]{2,12}$/;
     const BUNKR_LINK_EXPIRED = "The Bunkr link expired. Rescan the album, then download the files again.";
 
-    function expiredBunkrLink(task, now) {
+    function bunkrPageSource(value) {
       try {
-        const source = new URL(String(task.source || ""));
-        if (source.protocol !== "https:" || !BUNKR_PAGE_HOST.test(source.hostname.toLowerCase())) {
-          return false;
-        }
-        const link = new URL(task.url);
+        const source = new URL(String(value || ""));
+        return source.protocol === "https:" && BUNKR_PAGE_HOST.test(source.hostname.toLowerCase());
+      } catch (_error) {
+        return false;
+      }
+    }
+
+    function expiredBunkrLink(url, now) {
+      try {
+        const link = new URL(url);
         const expires = Number(link.searchParams.get("ex")) * 1000;
         // A start in the last half minute would not get far.
         return link.searchParams.has("token") && Number.isFinite(expires) && expires > 0 && expires <= now + 30000;
       } catch (_error) {
         return false;
       }
+    }
+
+    function failExpiredBunkrTasks(state, now) {
+      const expired = state.jobs.filter((job) => bunkrPageSource(job.source)).flatMap((job) => job.tasks
+        .filter((task) => task.status === "queued" && expiredBunkrLink(task.url, now))
+        .map((task) => task.id));
+      return expired.length ? DownloadQueue.interruptQueuedTasks(state, expired, BUNKR_LINK_EXPIRED) : state;
+    }
+
+    // Firefox starts a private download even when no private window is open.
+    async function privateWindowOpen() {
+      if (!browser.windows || typeof browser.windows.getAll !== "function") {
+        return true;
+      }
+      return (await browser.windows.getAll()).some((window) => window && window.incognito);
     }
 
     async function pumpQueueLocked(context, hasUnpersistedChanges) {
@@ -744,6 +891,12 @@
       // Claim finished batches before the writes below so that marking them as
       // announced does not need a storage write of its own.
       claimCompletionNoticesLocked(context);
+      if (networkOffline() || (context.incognito && !await privateWindowOpen())) {
+        if (context.dirty) {
+          await persistQueueLocked(context);
+        }
+        return;
+      }
       while (true) {
         const pausedCount = context.state.jobs.reduce(
           (total, job) => total + job.tasks.filter((task) =>
@@ -776,18 +929,21 @@
         // once, after Firefox accepted the downloads it started.
         context.dirty = true;
         let failedStarts = 0;
+        let slotsTaken = false;
         for (const task of claimed.tasks) {
-          if (expiredBunkrLink(task, Date.now())) {
+          if (bunkrPageSource(task.source) && expiredBunkrLink(task.url, Date.now())) {
             failedStarts += 1;
-            context.state = DownloadQueue.interruptTask(context.state, task.id, BUNKR_LINK_EXPIRED);
+            context.state = failExpiredBunkrTasks(
+              DownloadQueue.interruptTask(context.state, task.id, BUNKR_LINK_EXPIRED), Date.now());
             continue;
           }
-          if (queueTaskNeedsNetworkResolution(task)) {
+          if (task.saveAs || queueTaskNeedsNetworkResolution(task)) {
             // The claim keeps the slot; the download starts when the address
-            // arrives, in a queue operation of its own.
+            // or the user's answer arrives, in a queue operation of its own.
             const token = ++queueResolutionCounter;
             pendingQueueResolutions.set(queueResolutionKey(context.incognito, task.id), token);
             resolveQueueTaskOutsideLock(context.incognito, task, token);
+            slotsTaken = true;
             continue;
           }
           let objectUrl = "";
@@ -796,21 +952,22 @@
             const resolvedUrl = task.url.startsWith("data:")
               ? (objectUrl = dataUrlToObjectUrl(task.url))
               : task.url;
-            downloadId = await startQueueDownload(context, task, resolvedUrl, settings);
+            downloadId = await startQueueDownload(context.incognito, task, resolvedUrl, settings);
           } catch (error) {
             failedStarts += 1;
-            context.state = DownloadQueue.interruptTask(
-              context.state,
-              task.id,
-              error && error.message ? error.message : String(error)
-            );
-            context.dirty = true;
+            failQueueStartLocked(context, task, error);
             if (objectUrl) {
               URL.revokeObjectURL(objectUrl);
             }
             continue;
           }
           bindQueueDownloadLocked(context, task, downloadId, objectUrl, session);
+          slotsTaken = true;
+        }
+        if (failedStarts && !slotsTaken) {
+          // Nothing started in this round, so the write can wait for the end:
+          // a batch that cannot start at all is written once, not per file.
+          continue;
         }
         try {
           await persistQueueLocked(context);
@@ -971,10 +1128,24 @@
             break;
           }
         }
+        const session = await currentDownloadSession();
+        if (!matchedTask && change.state && ["in_progress", "complete"].includes(change.state.current)) {
+          // Firefox went on with a download that had ended here: after the
+          // computer woke up, or because the user restarted it in Firefox.
+          matchedJob = context.state.jobs.find((job) => job.tasks.some((task) => task.status === "interrupted" &&
+            task.downloadId === downloadId && task.downloadSession === session)) || null;
+          if (matchedJob) {
+            const taskId = matchedJob.tasks.find((task) => task.status === "interrupted" && task.downloadId === downloadId &&
+              task.downloadSession === session).id;
+            context.state = DownloadQueue.bindDownload(
+              DownloadQueue.retryTask(context.state, taskId).state, taskId, downloadId, { session });
+            context.dirty = true;
+            matchedTask = findQueueTask(context.state, taskId).task;
+          }
+        }
         if (!matchedTask) {
           return false;
         }
-        const session = await currentDownloadSession();
         if (matchedTask.downloadSession !== session) {
           // Bound in another browser session or before an update of the
           // extension: trust the id only when Firefox's record still matches.
@@ -1063,6 +1234,10 @@
         } catch (_error) {
           item = null;
         }
+        if (item && item.byExtensionId !== browser.runtime.id) {
+          // Not one of this extension's downloads: no need to read the queue.
+          return;
+        }
         if (item && typeof item.incognito === "boolean") {
           incognito = item.incognito;
           rememberDownloadRoute(change.id, incognito);
@@ -1096,28 +1271,25 @@
       }
     }
 
-    // The last private window closed: forget the private queue, its finished
-    // batches included, unless one of its batches has not ended. Answers
-    // whether it did.
+    // The last private window closed: forget the private queue. Firefox has
+    // ended its downloads by then; one that started in that moment ends here.
     function forgetPrivateQueue() {
       return storageOperation(true, async (context) => {
-        await loadQueueLocked(context);
-        const ended = ["complete", "interrupted", "cancelled"];
-        if (context.state && context.state.jobs.some((job) => !ended.includes(job.status))) {
-          return false;
-        }
+        const running = context.state ? queueTasksWithDownloadIds(context.state) : [];
+        await Promise.all(running.filter((task) => !ENDED_STATUSES.includes(task.status)).map((task) =>
+          Promise.resolve(browser.downloads.cancel(task.downloadId)).catch(() => undefined)));
         for (const timer of [context.retryTimer, context.ledgerTimer]) {
           if (timer !== null && timer !== undefined) clearTimeout(timer);
         }
         Object.assign(context, {
           state: null, dirty: false, completionNotices: [], retryWakeAt: 0, retryTimer: null, ledgerTimer: null,
-          persistedFinishedJobs: null, dashboardJobs: new Map(), dashboardSignature: "", dashboardRevision: ""
+          persistedFinishedJobs: null, persistedRunning: null, changesStored: false,
+          dashboardJobs: new Map(), dashboardSignature: "", dashboardRevision: ""
         });
-        await context.area.remove([QUEUE_STORAGE_KEY, QUEUE_HISTORY_KEY]);
+        await context.area.remove([QUEUE_STORAGE_KEY, QUEUE_CHANGES_KEY, QUEUE_HISTORY_KEY]);
         if (browser.alarms && typeof browser.alarms.clear === "function") {
           await Promise.resolve(browser.alarms.clear(queueRetryAlarmName(true))).catch(() => undefined);
         }
-        return true;
       });
     }
 

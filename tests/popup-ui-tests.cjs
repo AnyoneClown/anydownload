@@ -1357,6 +1357,22 @@ for (const embedded of [false, true]) {
   assert.equal(get("upload-album-select").value, "", "The Immich library is available without loading albums");
   assert.equal(get("upload-album-select").children.some(option => option.value === integrationAlbum), true,
     "Opening Upload selected automatically refreshes writable Immich albums");
+  // Cancel while Firefox still asks for the access: a later yes starts nothing.
+  {
+    const { request } = context.browser.permissions;
+    let allow;
+    context.browser.permissions.request = () => new Promise(resolve => { allow = resolve; });
+    const confirming = get("confirm-upload-destination-button").listeners.click();
+    get("cancel-upload-destination-button").listeners.click();
+    allow(true);
+    await confirming;
+    context.browser.permissions.request = request;
+    assert.equal(ui.state.workspace, "media", "A cancelled upload does not start");
+    assert.equal(Object.keys(previewSession).some(key => key.startsWith("uploadJobRequest:")), false);
+    await get("upload-button").listeners.click();
+    assert.equal(get("upload-destination-dialog").open, true);
+    assert.equal(get("confirm-upload-destination-button").disabled, false, "The next upload can be started as usual");
+  }
   get("upload-album-select").value = integrationAlbum;
   await get("confirm-upload-destination-button").listeners.click();
   assert.equal(ui.state.workspace, "upload", "Confirming the album opens upload progress inside the widget");
@@ -1456,7 +1472,14 @@ for (const embedded of [false, true]) {
     assert.deepEqual(emptyState.children.slice(2).map(child => child.textContent), ["Show 2 hidden images"],
       "With no other filter, Clear filters would only repeat the same action");
     assert.equal(ui.state.selected.size, 0, "Hidden icons are never selected for download");
+    // An automatic update draws the list again; it must not take the button away.
+    emptyState.children[2].focus();
+    ui.renderImages();
+    assert.equal(get("image-list").children[0], emptyState, "An empty list with the same text stays the same");
+    assert.equal(context.document.activeElement, emptyState.children[2]);
     emptyState.children[2].listeners.click();
+    assert.equal(context.document.activeElement, get("image-list").querySelector("[data-focus-key]"),
+      "Showing the hidden images moves the focus to the first of them");
     assert.equal(ui.state.smartFilters.photosOnly, false);
     assert.equal(saved.smartFilters.photosOnly, true, "Showing icons and logos is not remembered: the next manager starts without them");
     assert.deepEqual(shown(), [logo.url, pixel.url]);
@@ -1517,6 +1540,34 @@ for (const embedded of [false, true]) {
     ui.applySmartFiltersToControls(Filters.DEFAULT_FILTERS);
     ui.updateTrackerUi();
     assert.doesNotMatch(get("tracker-status").textContent, /photos only/);
+
+    // The panel says what a background check of this website can find.
+    const note = get("tracker-site-note");
+    assert.equal(note.hidden, true, "An ordinary page needs no note");
+    assert.equal(get("tracker-pagination-field").hidden, false);
+    ui.applySmartFiltersToControls({ ...Filters.DEFAULT_FILTERS, photosOnly: true });
+    ui.state.smartFilters = { ...Filters.DEFAULT_FILTERS, photosOnly: true };
+    ui.state.pageUrl = "https://picazor.com/uk/creator-1/page/3";
+    ui.updateTrackerUi();
+    assert.equal(note.hidden, false);
+    assert.match(note.textContent, /^Checked with the Picazor collector: full-size photos and videos .* new files\.$/);
+    assert.doesNotMatch(get("tracker-status").textContent, /photos only/, "A site's own list keeps its videos");
+    assert.equal(ui.trackerFiltersFromControls().photosOnly, false);
+    assert.equal(get("tracker-pagination-field").hidden, true, "The collector finds the pages by itself");
+    get("min-width-input").value = "800";
+    get("min-width-input").listeners.change();
+    assert.match(note.textContent, /size and orientation filters are ignored here\.$/);
+    for (const [url, site] of [
+      ["https://picazor.com/uk/creator-1/870", "Picazor"], ["https://bunkr.cr/a/Album123", "Bunkr"],
+      ["https://www.instagram.com/alice/", "Instagram"]
+    ]) {
+      ui.state.pageUrl = url;
+      ui.updateTrackerUi();
+      assert.ok(note.textContent.startsWith(`A tracker cannot use the ${site} collector on this page.`), url);
+      assert.equal(get("tracker-pagination-field").hidden, false);
+    }
+    ui.applySmartFiltersToControls(Filters.DEFAULT_FILTERS);
+    ui.state.smartFilters = { ...Filters.DEFAULT_FILTERS };
 
     ui.state.pageUrl = before.pageUrl;
     ui.state.tracker = before.tracker;
@@ -1677,6 +1728,7 @@ for (const embedded of [false, true]) {
   assert.equal(created.url, "https://new.example/photos");
   assert.equal(created.intervalMinutes, 360);
   assert.equal(created.action, "review");
+  assert.equal(get("tracker-site-note").hidden, true);
   creatorExistingTracker = tracker;
   get("tracker-page-input").value = tracker.url;
   get("tracker-page-input").listeners.input();

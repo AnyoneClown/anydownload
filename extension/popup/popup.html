@@ -146,7 +146,7 @@
             <button id="select-none-button" class="quiet-button" type="button">Deselect</button>
           </div>
         </div>
-        <button id="download-settings-button" class="destination-button" aria-controls="download-settings-panel" aria-expanded="false" type="button" popovertarget="download-settings-panel" title="Download settings and destination folder" aria-label="Download settings and destination folder"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 6a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/></svg><span id="action-detail">Choose files to download</span></button>
+        <button id="download-settings-button" class="destination-button" aria-controls="download-settings-panel" aria-expanded="false" type="button" popovertarget="download-settings-panel" title="Download settings and destination folder"><svg aria-hidden="true" viewBox="0 0 20 20"><path d="M2 6a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/></svg><span class="visually-hidden">Download settings</span><span id="action-detail">Choose files to download</span></button>
         <div class="action-buttons">
           <button id="download-button" class="primary-button" type="button" disabled>Download selected</button>
           <button id="download-options-button" class="primary-button icon-button download-options-button" type="button" popovertarget="download-options-panel" aria-expanded="false" aria-controls="download-options-panel" aria-label="More download options" disabled><svg aria-hidden="true" viewBox="0 0 20 20"><path d="m5 7 5 5 5-5"/></svg></button>
@@ -270,7 +270,7 @@
                 <option value="100" selected>100</option>
               </select>
             </label>
-            <label class="compact-field">
+            <label id="tracker-pagination-field" class="compact-field">
               <span>Pagination</span>
               <select id="tracker-pagination-mode-select">
                 <option value="none">First page only</option>
@@ -309,6 +309,7 @@
           <p class="tracker-note">Patterns support <code>*</code> and <code>?</code>, one per line. Pagination stays on the same website and is capped; AJAX “More” requests are not replayed yet.</p>
         </details>
         <div id="tracker-destination-field" class="compact-field tracker-destination-field" hidden><span>Download destination &amp; filenames</span></div>
+        <p id="tracker-site-note" class="tracker-note tracker-site-note" hidden></p>
         <p id="tracker-status" class="tracker-status" role="status" aria-live="polite" aria-atomic="true">Start tracking to create a baseline.</p>
         <div class="tracker-actions">
           <button id="tracker-save-button" class="tracker-action primary" type="button">Start tracking</button>
@@ -371,6 +372,7 @@
     <script src="../shared/instagram.js"></script>
     <script src="../shared/story-privacy.js"></script>
     <script src="../shared/youtube.js"></script>
+    <script src="../shared/sites.js"></script>
     <script src="../shared/filters.js"></script>
     <script src="../shared/templates.js"></script>
     <script src="../shared/tracker.js"></script>
@@ -387,6 +389,7 @@
     <script src="stream-cards.js"></script>
     <script src="manager-helpers.js"></script>
     <script src="ignore-rules.js"></script>
+    <script src="site-collectors.js"></script>
     <script src="stream-strip.js"></script>
     <script src="preview-dialog.js"></script>
     <script src="upload-picker.js"></script>

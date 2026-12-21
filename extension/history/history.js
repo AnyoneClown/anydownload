@@ -17,7 +17,8 @@
   // it is opened; small batches keep their files and Show buttons in view.
   const COLLAPSE_COMPLETE_ABOVE = 3;
   const DEFAULT_AUTO_RETRY_LIMIT = 2;
-  const MAX_RETRY_COUNTDOWN_MS = 60000;
+  // The files of a website that stopped answering wait up to five minutes.
+  const MAX_RETRY_COUNTDOWN_MS = 300000;
   const SETTING_CONTROL_IDS = Object.freeze([
     "concurrency-select",
     "conflict-select",
@@ -35,10 +36,14 @@
   let snapshot = null;
   // The queue revision `snapshot` belongs to, from the background page.
   let snapshotRevision = "";
+  // Grows with every action that brought a snapshot: the answer to a poll sent
+  // before it is older than what the page shows.
+  let actionRevision = 0;
   let streamJobs = [];
   let renderedSnapshotSignature = "";
   let pollTimer = null;
   let refreshing = false;
+  let errorSource = "";
   let privateContext = false;
   let confirmingClearHistory = false;
   let downloadSettings = null;
@@ -215,8 +220,9 @@
   }
 
   // Shows an error. Text from Firefox or the background arrives in English.
-  function setError(message) {
+  function setError(message, source) {
     message = localize(message);
+    errorSource = message && source || "";
     elements["error-banner"].textContent = message || "";
     elements["error-banner"].hidden = !message;
   }
@@ -394,9 +400,11 @@
         : Streams.formatDuration(job.durationSeconds)
       : "");
     fact("job-size", job.bytes ? active ? t("{size} received", { size: formatBytes(job.bytes) }) : formatBytes(job.bytes) : "");
-    fact("job-left", progressNow && progressNow.secondsLeft !== null && job.state === "downloading"
-      ? t("{time} left", { time: Streams.formatDuration(progressNow.secondsLeft) })
-      : "");
+    fact("job-left", active && job.waiting
+      ? t("Waiting for the network…")
+      : progressNow && progressNow.secondsLeft !== null && job.state === "downloading"
+        ? t("{time} left", { time: Streams.formatDuration(progressNow.secondsLeft) })
+        : "");
     fact("job-quality", job.quality);
     const dateValue = job.finishedAt || job.createdAt;
     const dateText = formatDate(dateValue);
@@ -1089,10 +1097,14 @@
       elements["refresh-button"].setAttribute("aria-busy", "true");
     }
     try {
+      const askedAt = actionRevision;
       const [response, nextStreamJobs] = await Promise.all([
         requestDashboard(true),
         loadStreamJobs()
       ]);
+      if (askedAt !== actionRevision) {
+        return;
+      }
       const unchanged = Boolean(response && response.ok && response.unchanged === true && snapshot &&
         snapshotRevision && response.revision === snapshotRevision);
       if (!response || !response.ok || !response.snapshot && !unchanged) {
@@ -1105,7 +1117,11 @@
       // longer reads the whole queue.
       const nextSignature = snapshotSignature(nextSnapshot);
       snapshot = nextSnapshot;
-      setError("");
+      // A poll takes back only its own error; what went wrong with an action
+      // stays until the next one or a manual refresh.
+      if (manual || errorSource === "refresh") {
+        setError("");
+      }
       // A retry countdown changes with the clock, not with the snapshot.
       if (
         nextSignature === null ||
@@ -1116,7 +1132,7 @@
         render();
       }
     } catch (error) {
-      setError(error && error.message ? error.message : String(error));
+      setError(error && error.message ? error.message : String(error), "refresh");
       if (!snapshot) {
         elements["history-empty-title"].textContent = t("Downloads unavailable");
         elements["history-empty-detail"].textContent = t("Refresh to try again.");
@@ -1148,6 +1164,7 @@
       if (response.snapshot) {
         snapshot = response.snapshot;
         snapshotRevision = typeof response.revision === "string" ? response.revision : "";
+        actionRevision += 1;
       }
       renderedSnapshotSignature = snapshotSignature(snapshot) || "";
       render();

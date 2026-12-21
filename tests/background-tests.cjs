@@ -6,6 +6,7 @@ const path = require("path");
 const { BACKGROUND_SCRIPTS, loadBackground } = require("./support/load-background.cjs");
 const Core = require("../extension/shared/core.js");
 const I18n = require("../extension/shared/i18n.js");
+const Ledger = require("../extension/shared/download-ledger.js");
 
 function storageArea(initial = {}) {
   const data = { ...initial };
@@ -55,6 +56,7 @@ function storageArea(initial = {}) {
   });
   const session = storageArea();
   let menuClicked = null;
+  const menuNotices = [];
   let commandListener = null;
   let actionClicked = null;
   let installed = null;
@@ -229,6 +231,11 @@ function storageArea(initial = {}) {
       async removeAll() {}
     },
     commands: { onCommand: { addListener(listener) { commandListener = listener; } } },
+    notifications: {
+      async create(id, details) {
+        if (id === "anydownload-menu-error") menuNotices.push([details.title, details.message]);
+      }
+    },
     runtime: {
       lastError: null,
       getURL(relativePath) {
@@ -566,6 +573,29 @@ function storageArea(initial = {}) {
   assert.equal(youtubePreview.duration, 213.4);
   assert.equal(youtubePreview.mediaType, "video");
 
+  // A Picazor thumbnail or poster stands for its original, wherever the page
+  // shows it. The ledger knows it by the collector's identity, as the manager does.
+  const picazorTab = {
+    id: 46, incognito: false, url: "https://picazor.com/uk/creator-1", title: "Creator - Picazor", windowId: 7
+  };
+  sourceTabs.set(picazorTab.id, picazorTab);
+  const uploads = "https://picazor.com/uploads/o26/creator/abc";
+  const callsBeforePicazor = scriptingCalls.length;
+  for (const [name, original] of [["300px_f1.jpg", "f1.jpg"], ["300px_v1.mp4.jpg", "v1.mp4"]]) {
+    await menuClicked({
+      frameId: 0, pageUrl: picazorTab.url, mediaType: "image", srcUrl: `${uploads}/${name}`,
+      menuItemId: "anydownload-download-image"
+    }, picazorTab);
+    const request = downloadRequests[downloadRequests.length - 1];
+    assert.equal(request.url, `${uploads}/${original}`);
+    assert.ok(request.filename.endsWith(original), request.filename);
+    const recorded = JSON.stringify(local.data);
+    const fingerprint = Ledger.mediaFingerprint({ url: request.url, identityKey: `picazor:/uploads/o26/creator/abc/${original}` });
+    assert.notEqual(fingerprint, Ledger.mediaFingerprint({ url: request.url }));
+    assert.ok(recorded.includes(fingerprint), `${original} is recorded under its identity`);
+  }
+  assert.equal(scriptingCalls.length, callsBeforePicazor, "The thumbnail's address is enough");
+
   const downloadsBeforeManifest = downloadRequests.length;
   const scriptingBeforeManifest = scriptingCalls.length;
   const queueStateBeforeManifest = local.data["downloadQueueState:v1"];
@@ -596,6 +626,20 @@ function storageArea(initial = {}) {
     "The rejected HLS context must explain that a manifest is not a standalone file"
   );
   assert.ok(badgeCalls.some((call) => call.type === "text" && call.details.text === "!"));
+
+  assert.deepEqual(menuNotices, [["AnyDownload", "This player exposes a streaming manifest, not a standalone video file."]],
+    "The menu has no page of its own, so a notification gives the reason");
+
+  // A Bunkr album shows small previews; saving one instead of the file would
+  // look like a finished download. Previewing it is fine.
+  const bunkrTab = { ...tab, id: 47, url: "https://bunkr.cr/a/AbCd1234", title: "Album" };
+  sourceTabs.set(bunkrTab.id, bunkrTab);
+  const bunkrThumbnail = { ...contextInfo, pageUrl: bunkrTab.url, srcUrl: "https://static.scdn.st/3f2a/thumbs/photo-1.png" };
+  await menuClicked({ ...bunkrThumbnail, menuItemId: "anydownload-download-image" }, bunkrTab);
+  assert.equal(downloadRequests.length, downloadsBeforeManifest);
+  assert.match(menuNotices[1][1], /only Bunkr's small preview/);
+  await menuClicked({ ...bunkrThumbnail, menuItemId: "anydownload-preview-image" }, bunkrTab);
+  assert.equal(menuNotices.length, 2);
 
   const tabsBeforeManager = createdTabs.length;
   const openResult = await runtimeMessage({
@@ -982,11 +1026,10 @@ function storageArea(initial = {}) {
   }
 
   // When the last private window closes, what private windows left in session
-  // storage goes, unless a private batch has not ended yet.
+  // storage goes, batches that have not ended included.
   {
     let windowRemoved = null;
     const windows = [{ id: 1, incognito: false }, { id: 2, incognito: true }];
-    const timers = [];
     const kept = {
       "downloadSession:v1": { token: "t" }, "imageManagerTab:normal": { tabId: 3 }, "archiveJobRequest:1": {},
       "streamCatches:v1": { tabs: {} }
@@ -1002,9 +1045,7 @@ function storageArea(initial = {}) {
       windows: { onRemoved: { addListener: (listener) => { windowRemoved = listener; } }, getAll: async () => windows },
       storage: { ...browser.storage, local: storageArea(), session }
     };
-    startBackground(privateBrowser, {
-      globals: { setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; } }
-    });
+    startBackground(privateBrowser);
     assert.equal(typeof windowRemoved, "function", "windows.onRemoved is listened to from the top level");
     assert.equal(Object.keys(privateData).every((key) => key.startsWith("download") ||
       key.startsWith("site") || key.startsWith("ignored") || key.startsWith("imageManagerTab")), true);
@@ -1012,30 +1053,63 @@ function storageArea(initial = {}) {
     assert.deepEqual(Object.keys(session.data).sort(), Object.keys({ ...kept, ...privateData }).sort(),
       "A private window is still open: nothing goes");
 
-    // A private batch that has not ended keeps everything; one later look follows.
     windows.splice(1, 1);
     const QueueModel = require("../extension/shared/download-queue.js");
     session.data["downloadQueueState:v1"] = JSON.parse(JSON.stringify(QueueModel.enqueueBatch(QueueModel.emptyState(),
       [{ url: "https://private.example/a.jpg", filename: "a.jpg" }], { folder: "Private" }).state));
-    assert.equal(await windowRemoved(2), false);
-    assert.ok(session.data["downloadQueueState:v1"] && session.data["imageManagerTab:private"],
-      "A private batch that has not ended keeps private data");
-    assert.equal(timers.filter((timer) => timer.delay === 60000).length, 1, "One later look is scheduled");
-    assert.equal(await windowRemoved(2), false);
-    assert.equal(timers.filter((timer) => timer.delay === 60000).length, 1, "…only one");
-
-    // The batch was cancelled; the later look clears what is left.
-    const cancelled = session.data["downloadQueueState:v1"];
-    for (const job of cancelled.jobs) {
-      job.status = "cancelled";
-      for (const task of job.tasks) task.status = "cancelled";
-    }
-    const reload = loadBackground({ browser: privateBrowser, globals: { ...globals,
-      setTimeout: (callback, delay) => { timers.push({ callback, delay }); return timers.length; } }, overrides });
-    assert.ok(reload.AnyDownloadBackgroundQueue, "A fresh background reads the cancelled batch from storage");
-    await windowRemoved(2);
+    const left = { ...session.data };
+    const startsBefore = downloadRequests.length;
+    assert.equal(await windowRemoved(2), true);
     assert.deepEqual(Object.keys(session.data).sort(), Object.keys(kept).sort(),
       "Without private windows only what normal windows use stays in session storage");
+
+    // A background that was stopped before it could do that does it when it
+    // starts again, and starts nothing private.
+    Object.assign(session.data, left);
+    startBackground(privateBrowser);
+    for (let turn = 0; turn < 50 && session.data["downloadQueueState:v1"]; turn += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(Object.keys(session.data).sort(), Object.keys(kept).sort());
+    assert.equal(downloadRequests.length, startsBefore);
+  }
+
+  // A YouTube quality that is gone when its turn comes is replaced, and said so
+  // without naming the video. A quality still offered needs no notice.
+  {
+    const notices = [];
+    const settings = storageArea();
+    const quality = loadBackground({
+      browser: { ...browser, storage: { local: settings, session: storageArea() },
+        notifications: { async create(id, details) { notices.push({ id, ...details }); } } },
+      globals, overrides
+    });
+    const parts = quality.AnyDownloadBackgroundSources.create();
+    const task = (itag) => ({
+      url: `https://www.youtube.com/watch?v=dQw4w9WgXcQ&anydownload_provider=youtube&anydownload_itag=${itag}`,
+      filename: "Private title.mp4", attempt: 1
+    });
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    assert.equal(await parts.resolveQueueMediaUrl(task(18)), youtubeDirectUrl);
+    await settle();
+    assert.equal(notices.length, 0);
+    assert.equal(await parts.resolveQueueMediaUrl(task(137)), youtubeDirectUrl);
+    await settle();
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].message, /360p/);
+    assert.doesNotMatch(`${notices[0].title} ${notices[0].message}`, /Private title|dQw4w9WgXcQ/);
+    settings.data["downloadSettings:v1"] = { notifyOnComplete: false };
+    await parts.resolveQueueMediaUrl(task(137));
+    await settle();
+    assert.equal(notices.length, 1, "Turned-off notifications stay off");
+
+    // The site's own name of a file survives for every listed image format.
+    for (const extension of ["heic", "heif", "jfif", "jxl", "apng", "tiff"]) {
+      assert.equal(parts.preferredFilenameForMedia({ url: "https://example.test/f?id=1", filename: `photo.${extension}` }, 0),
+        `photo.${extension}`);
+      assert.equal(Core.filenameForMedia(`https://example.test/photo.${extension}`, 0, "image"), `photo.${extension}`);
+    }
   }
 
   console.log("All context-menu background checks passed.");

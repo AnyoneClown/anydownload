@@ -56,7 +56,7 @@
       type: "basic",
       iconUrl: browserObject.runtime.getURL("icons/image-downloader-illustrated-v2-96.png"),
       title: complete ? t("Video downloaded") : t("Video download failed"),
-      message: complete ? label : [label, localize(outcome.message)].filter(Boolean).join("\n")
+      message: [label, complete ? outcome.notice : localize(outcome.message)].filter(Boolean).join("\n")
     });
   }
 
@@ -99,7 +99,8 @@
     }
 
     function fetcherFor(pageUrl) {
-      return (signal, onBytes, headers) => Pipeline.createFetcher({
+      return (signal, onBytes, headers, retrying) => Pipeline.createFetcher({
+        ...retrying,
         fetch: (url, init) => windowObject.fetch(url, init),
         signal,
         onBytes,

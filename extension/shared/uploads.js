@@ -18,10 +18,14 @@
     uncertain: "Immich may have received this media file, but its result was not confirmed. Retry explicitly; Immich detects duplicate bytes.",
     failed: "The operation failed. Check the source, connection, and permissions, then retry."
   });
-  const PROVIDER_CODES = new Set(["invalid_server", "invalid_key", "missing_upload_permission", "missing_album_permission", "forbidden",
+  const PROVIDER_CODES = new Set(["invalid_server", "insecure_server", "invalid_key", "missing_upload_permission", "missing_album_permission", "forbidden",
     "unreachable", "timeout", "cancelled", "unsupported_api", "invalid_response", "server_error", "rejected", "album_failed", "invalid_asset"]);
   const MEDIA_CODES = new Set(["source_permission", "source_failed", "source_timeout", "image_too_large", "video_too_large",
     "invalid_image", "invalid_video", "embedded_image", "embedded_video", "file_required"]);
+  // The address or the key is at fault: every further upload would end the same way.
+  const STOP_CODES = new Set(["invalid_key", "forbidden", "missing_upload_permission", "insecure_server", "unsupported_api"]);
+  const CONNECTION_CODES = new Set(["unreachable", "timeout"]);
+  const MAX_CONNECTION_FAILURES = 3;
   function errorMessage(code) {
     return LOCAL_MESSAGES[code] || (MEDIA_CODES.has(code) ? ImageFetch.errorMessage(code) :
       PROVIDER_CODES.has(code) ? Immich.errorMessage(code) : LOCAL_MESSAGES.failed);
@@ -134,6 +138,8 @@
   }
 
   /**
+   * Uploads the unfinished items one by one. When the server cannot take any of
+   * them, the items not tried yet stay pending and the reason is thrown.
    * @param job the saved job; recoverJob() checks it
    * @param {{ credential?: { serverUrl: string, apiKey: string, ownerId?: string, connectionId?: string },
    *   signal?: AbortSignal, onChange?: (job: object, item: object | null, durable: boolean) => unknown,
@@ -153,12 +159,19 @@
       job.updatedAt = new Date().toISOString();
       try { await onChange(job, item || null, durable); } catch (_error) { throw failure("checkpoint_failed"); }
     }
+    let stopCode = "";
+    let connectionFailures = 0;
+    // The outcome of a request to the server; an empty code is a success.
+    function noteOutcome(code, stops) {
+      connectionFailures = CONNECTION_CODES.has(code) ? connectionFailures + 1 : 0;
+      if (stops || connectionFailures >= MAX_CONNECTION_FAILURES) stopCode = code;
+    }
     job.status = "running";
     await checkpoint();
     try {
       for (const item of job.items) {
         if (complete(item)) continue;
-        if (signal.aborted) break;
+        if (signal.aborted || stopCode) break;
         item.errorCode = "";
         if (!item.assetId) {
           item.uploadStatus = "fetching";
@@ -193,10 +206,13 @@
             item.assetId = result.assetId;
             item.duplicate = Boolean(result.duplicate);
             item.uploadStatus = "complete";
+            noteOutcome("", false);
           } catch (error) {
             const uncertain = error && typeof error.uncertain === "boolean" ? error.uncertain : true;
+            const code = safeCode(error && error.code);
             item.uploadStatus = uncertain ? "uncertain" : signal.aborted ? "cancelled" : "failed";
-            item.errorCode = uncertain ? "uncertain" : safeCode(error && error.code);
+            item.errorCode = uncertain ? "uncertain" : code;
+            noteOutcome(code, STOP_CODES.has(code));
           } finally { blob = null; }
           // Do not attempt an album request until the returned asset identity is durable.
           await checkpoint(item);
@@ -209,20 +225,24 @@
             await provider.addToAlbum(credential, job.albumId, item.assetId, { signal });
             item.albumStatus = "complete";
             item.errorCode = "";
+            noteOutcome("", false);
           } catch (error) {
             item.albumStatus = "failed";
             item.errorCode = signal.aborted ? "cancelled" : safeCode(error && error.code || "album_failed");
+            // Without the album the files can still reach the library.
+            noteOutcome(item.errorCode, item.errorCode === "invalid_key");
           }
           await checkpoint(item);
         }
       }
       job.status = job.items.every(complete) ? "complete" : signal.aborted ? "cancelled" : "partial";
       await checkpoint();
-      return job;
     } catch (_error) {
       job.status = "interrupted";
       throw failure("checkpoint_failed");
     }
+    if (stopCode && !signal.aborted && job.items.some((item) => item.uploadStatus === "pending")) throw failure(stopCode);
+    return job;
   }
 
   const api = Object.freeze({ MAX_ITEMS, UPLOAD_STATUSES, ALBUM_STATUSES, JOB_STATUSES, createJob, recoverJob, summarize, run, errorMessage });

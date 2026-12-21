@@ -7,9 +7,22 @@
     const { downloadedFingerprintSet, enqueueDownloadBatch, validateBatch } = deps;
     const Core = globalThis.ImageDownloaderCore;
     const Filters = globalThis.ImageDownloaderFilters;
+    const Gallery = globalThis.AnyDownloadGallery;
+    const Sites = globalThis.AnyDownloadSites;
     const Templates = globalThis.ImageDownloaderTemplates;
     const Tracker = globalThis.AnyDownloadTracker;
     const { t, tn, localize } = globalThis.AnyDownloadI18n;
+    // Firefox stops an idle background page after 30 seconds; a check of
+    // several pages can take longer.
+    const KEEP_ALIVE_MS = 20 * 1000;
+    const LISTING_RETRY_MS = 2000;
+    const LISTING_PAGE_PAUSE_MS = 250;
+    const LISTING_RATE_LIMIT_MS = 60 * 1000;
+    const LISTING_RATE_LIMIT_RETRIES = 2;
+    // These failures say nothing about the page: they are tried again soon,
+    // and only one that comes back is worth a notification.
+    const PASSING_ERRORS = ["network", "timeout", "server"];
+    const PASSING_RETRY_MINUTES = 5;
     const trackerRuns = new Map();
     let trackerMutationQueue = Promise.resolve();
 
@@ -187,7 +200,7 @@
         : 0;
     }
 
-    async function fetchTrackerDocumentWithSignal(tracker, pageUrl, signal) {
+    async function fetchTrackerHtmlWithSignal(tracker, pageUrl, signal) {
       const response = await fetch(pageUrl, {
         method: "GET",
         credentials: "include",
@@ -279,25 +292,186 @@
           throw trackerRunError("The tracked page is larger than the 4 MB safety limit.", "content");
         }
       }
+      return { html: Tracker.decodeHtml(bytes, contentType), responseUrl };
+    }
+
+    async function fetchTrackerHtml(tracker, pageUrl) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), Tracker.REQUEST_TIMEOUT_MS);
+      try {
+        return await fetchTrackerHtmlWithSignal(tracker, pageUrl, controller.signal);
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    function parseTrackerHtml(html) {
       if (typeof DOMParser !== "function") {
         throw trackerRunError("Firefox could not initialize the tracker HTML parser.", "parser");
       }
-      const html = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
       const documentObject = new DOMParser().parseFromString(html, "text/html");
       if (!documentObject || !documentObject.documentElement) {
         throw trackerRunError("Firefox could not parse the tracked page.", "parser");
       }
-      return { documentObject, responseUrl };
+      return documentObject;
     }
 
     async function fetchTrackerDocument(tracker, pageUrl) {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), Tracker.REQUEST_TIMEOUT_MS);
-      try {
-        return await fetchTrackerDocumentWithSignal(tracker, pageUrl, controller.signal);
-      } finally {
-        clearTimeout(timeout);
+      const { html, responseUrl } = await fetchTrackerHtml(tracker, pageUrl);
+      return { documentObject: parseTrackerHtml(html), responseUrl };
+    }
+
+    // The page as an open tab of the same website gets it, or "". A website
+    // that checks its visitors lets that tab read what it refuses to a request
+    // of the background page.
+    async function fetchThroughOpenTab(pageUrl) {
+      if (!browser.tabs || typeof browser.tabs.query !== "function" || !browser.scripting) {
+        return "";
       }
+      try {
+        const { origin } = new URL(pageUrl);
+        const tabs = await browser.tabs.query({ url: Tracker.permissionPatternForUrl(pageUrl) });
+        const tab = tabs.find((candidate) => !candidate.incognito && !candidate.discarded &&
+          candidate.status === "complete" && new URL(candidate.url).origin === origin);
+        if (!tab) {
+          return "";
+        }
+        const results = await browser.scripting.executeScript({
+          target: { tabId: tab.id }, func: Gallery.fetchPage, args: [pageUrl, tab.url]
+        });
+        const page = results && results[0] && results[0].result;
+        return page && typeof page.html === "string" ? page.html : "";
+      } catch (_error) {
+        // The tab was closed or left the page; the caller reports the refusal.
+        return "";
+      }
+    }
+
+    function pause(milliseconds) {
+      return new Promise((resolve) => setTimeout(resolve, milliseconds));
+    }
+
+    // One page of a listing: { html, items, nextUrl }. `walk.refused` is set
+    // once the website refused the background, which is then not tried again
+    // for the other pages of this check.
+    async function readListingPage(tracker, listing, url, walk) {
+      if (!walk.refused) {
+        try {
+          const { html } = await fetchTrackerHtml(tracker, url);
+          const page = await listing.readPage({ url, html });
+          if (page.listing) {
+            return { html, ...page };
+          }
+        } catch (error) {
+          if (!error || error.trackerCode !== "authorization") {
+            throw error;
+          }
+        }
+        walk.refused = true;
+      }
+      const html = await fetchThroughOpenTab(url);
+      const page = html ? await listing.readPage({ url, html }) : null;
+      if (page && page.listing) {
+        return { html, ...page };
+      }
+      // Not an authorization failure, which pauses the tracker after three:
+      // the next check works again once the website let a tab in.
+      throw trackerRunError(
+        `${listing.site} did not show its files to the tracker. Open the tracked page in a tab, wait until it loads and leave it open; the next check will use it.`,
+        "refused"
+      );
+    }
+
+    // A lost connection is tried again once. A website that limits requests in
+    // the middle of a listing gets a minute's rest, unless it asks for more.
+    async function readListingPagePatiently(tracker, listing, url, walk) {
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          return await readListingPage(tracker, listing, url, walk);
+        } catch (error) {
+          const code = error && error.trackerCode;
+          const limited = code === "rate_limited" && url !== listing.url && error.retryAfterMinutes <= 1;
+          if (limited ? attempt > LISTING_RATE_LIMIT_RETRIES : code && code !== "server" || attempt > 1) {
+            throw error;
+          }
+          await pause(limited ? LISTING_RATE_LIMIT_MS : LISTING_RETRY_MS);
+        }
+      }
+    }
+
+    // Reads a listing with its site's collector, from the first page on:
+    //   media    files no earlier check has seen, and the others it met
+    //   old      fingerprints to remember without reporting them
+    //
+    // The first check reads the whole listing. After it, a listing that starts
+    // with its newest files is read up to the first page without an unseen
+    // file; any other listing is read whole each time.
+    async function collectTrackerListing(tracker, listing) {
+      const seen = new Set(tracker.seen);
+      const review = Tracker.normalizeAction(tracker.action) === "review" ? await loadTrackerReviews() : [];
+      for (const item of review) {
+        if (item.trackerId === tracker.id) {
+          seen.add(item.fingerprint);
+        }
+      }
+      // A tracker from before its site had a collector remembers thumbnails,
+      // and only those of the pages it was told to read.
+      const upgrade = tracker.initialized && tracker.listingUrl !== listing.url;
+      // Only where it checked this very page can it tell new files from old.
+      const comparable = listing.newestFirst && tracker.url === listing.url;
+      const known = (item, fingerprint) => seen.has(fingerprint) ||
+        upgrade && seen.has(Tracker.mediaFingerprint({ url: item.previewUrl }));
+      const media = [];
+      const old = [];
+      const fingerprints = new Set();
+      const visited = new Set();
+      const walk = { refused: false };
+      let pageTitle = tracker.pageTitle;
+      let pagesChecked = 0;
+      let metKnown = false;
+      let url = listing.url;
+      while (url && !visited.has(url) && pagesChecked < Tracker.MAX_LISTING_PAGES && fingerprints.size < Tracker.MAX_SEEN) {
+        visited.add(url);
+        if (pagesChecked) {
+          await pause(LISTING_PAGE_PAUSE_MS);
+        }
+        const page = await readListingPagePatiently(tracker, listing, url, walk);
+        pagesChecked += 1;
+        if (pagesChecked === 1) {
+          pageTitle = String(parseTrackerHtml(page.html).title || "").trim().slice(0, 300) || tracker.pageTitle;
+        }
+        let unseen = 0;
+        for (const item of page.items) {
+          const fingerprint = Tracker.mediaFingerprint(item);
+          if (!fingerprint || fingerprints.has(fingerprint)) {
+            continue;
+          }
+          if (fingerprints.size >= Tracker.MAX_SEEN) {
+            // More than a tracker can remember would be new at every check.
+            break;
+          }
+          fingerprints.add(fingerprint);
+          const wasKnown = known(item, fingerprint);
+          metKnown = metKnown || wasKnown;
+          unseen += wasKnown ? 0 : 1;
+          // What such an older tracker never saw below a file it did see
+          // was there before, not new.
+          if (upgrade && (metKnown || !comparable)) {
+            old.push(fingerprint);
+          } else {
+            media.push(item);
+          }
+        }
+        if (listing.newestFirst && tracker.initialized && !upgrade && page.items.length && !unseen) {
+          break;
+        }
+        url = page.nextUrl;
+      }
+      if (upgrade && !metKnown) {
+        // Nothing in common with what it remembers: start from here.
+        old.push(...media.splice(0).map((item) => Tracker.mediaFingerprint(item)));
+      }
+      return { media, old, pageTitle, pagesChecked, listing };
     }
 
     async function trackerPermissionGranted(tracker) {
@@ -310,6 +484,10 @@
     }
 
     async function collectTrackerPages(tracker) {
+      const listing = Sites.trackedListing(tracker.url);
+      if (listing) {
+        return collectTrackerListing(tracker, listing);
+      }
       const pagination = tracker.pagination || { mode: "none", maxPages: 1 };
       const media = [];
       const mediaUrls = new Set();
@@ -369,16 +547,16 @@
           currentUrl = "";
         }
       }
-      return { media, pageTitle, pagesChecked };
+      return { media, old: [], pageTitle, pagesChecked, listing: null };
     }
 
-    function trackerBackoffMinutes(tracker, error, consecutiveErrors) {
+    function trackerBackoffMinutes(tracker, error, code, consecutiveErrors) {
       const interval = Math.max(Tracker.MIN_INTERVAL_MINUTES, Number(tracker.intervalMinutes) || 60);
-      const exponential = Math.min(24 * 60, 15 * (2 ** Math.min(6, Math.max(0, consecutiveErrors - 1))));
-      return Math.min(
-        24 * 60,
-        Math.max(interval, exponential, Number(error && error.retryAfterMinutes) || 0)
-      );
+      const factor = 2 ** Math.min(6, Math.max(0, consecutiveErrors - 1));
+      const delay = PASSING_ERRORS.includes(code)
+        ? Math.min(interval, PASSING_RETRY_MINUTES * factor)
+        : Math.max(interval, 15 * factor);
+      return Math.min(24 * 60, Math.max(delay, Number(error && error.retryAfterMinutes) || 0));
     }
 
     function finishTrackerRun(id, startedAt, reason, changes, activity) {
@@ -521,6 +699,13 @@
       if (reason === "alarm" && Number(tracker.nextRunAt) > startedAt + 1000) {
         return trackerPublicSnapshot(tracker);
       }
+      if (reason === "alarm" && globalThis.navigator && globalThis.navigator.onLine === false) {
+        // Firefox has no network, which is no failure of the page.
+        return trackerPublicSnapshot(await updateStoredTracker(id, (current) => ({
+          ...current,
+          nextRunAt: startedAt + PASSING_RETRY_MINUTES * 60000
+        })));
+      }
       await updateStoredTracker(id, (current) => ({
         ...current,
         lastRunAt: startedAt,
@@ -538,8 +723,13 @@
         const collected = await collectTrackerPages(tracker);
         pagesChecked = collected.pagesChecked;
         const pageTitle = collected.pageTitle;
+        const { listing } = collected;
+        // A listing does not say how large its files are.
+        const filters = listing
+          ? { ...tracker.filters, minWidth: 0, minHeight: 0, orientation: "any" }
+          : tracker.filters;
         const matches = collected.media.filter((item) =>
-          Filters.matchesSmartFilters(item, tracker.filters) &&
+          Filters.matchesSmartFilters(item, filters) &&
           Tracker.matchesTrackerRules(item, tracker.matching)
         );
         const fingerprintsInDocument = new Set();
@@ -552,6 +742,16 @@
           fingerprintsInDocument.add(fingerprint);
           fingerprinted.push({ item, fingerprint });
         }
+        // The files of a listing that match nothing are remembered as well: the
+        // next check stops at the first page it knows in full.
+        const settled = listing
+          ? [...collected.old, ...collected.media.map(Tracker.mediaFingerprint)
+            .filter((fingerprint) => fingerprint && !fingerprintsInDocument.has(fingerprint))]
+          : [];
+        const remember = (fingerprints) => ({
+          seen: Tracker.recordSeen(tracker.seen, [...fingerprints, ...settled]),
+          listingUrl: listing ? listing.url : ""
+        });
         const seen = new Set(tracker.seen);
         const pendingReviewFingerprints = await refreshPendingTrackerReviews(
           tracker,
@@ -565,7 +765,7 @@
           const updated = await finishTrackerRun(id, startedAt, reason, {
             pageTitle,
             initialized: true,
-            seen: Tracker.recordSeen(tracker.seen, baseline),
+            ...remember(baseline),
             lastSuccessAt: finishedAt,
             nextRunAt: finishedAt + tracker.intervalMinutes * 60000,
             backoffUntil: 0,
@@ -590,16 +790,20 @@
           return trackerPublicSnapshot(updated);
         }
 
-        const fresh = fingerprinted
-          .filter((entry) =>
-            !seen.has(entry.fingerprint) && !pendingReviewFingerprints.has(entry.fingerprint)
-          )
-          .slice(0, tracker.matching.maxDownloadsPerRun);
+        const unseen = fingerprinted.filter((entry) =>
+          !seen.has(entry.fingerprint) && !pendingReviewFingerprints.has(entry.fingerprint)
+        );
+        // Of more files than one check may take, the oldest go first where the
+        // newest are listed first: the rest is on top when the next check comes.
+        const fresh = listing && listing.newestFirst
+          ? unseen.reverse().slice(0, tracker.matching.maxDownloadsPerRun)
+          : unseen.slice(0, tracker.matching.maxDownloadsPerRun);
         if (!fresh.length) {
           const finishedAt = Date.now();
           const updated = await finishTrackerRun(id, startedAt, reason, {
             pageTitle,
             initialized: true,
+            ...(listing ? remember([]) : {}),
             lastSuccessAt: finishedAt,
             nextRunAt: finishedAt + tracker.intervalMinutes * 60000,
             backoffUntil: 0,
@@ -634,7 +838,7 @@
           const updated = await finishTrackerRun(id, startedAt, reason, {
             pageTitle,
             initialized: true,
-            seen: Tracker.recordSeen(tracker.seen, downloadedFingerprints),
+            ...remember(downloadedFingerprints),
             lastSuccessAt: finishedAt,
             nextRunAt: finishedAt + tracker.intervalMinutes * 60000,
             backoffUntil: 0,
@@ -661,6 +865,13 @@
             )
           });
           return trackerPublicSnapshot(updated);
+        }
+
+        // The tracker may have been deleted or turned off while its pages were
+        // read; then nothing more is added or downloaded for it.
+        const current = (await loadTrackers()).find((candidate) => candidate.id === id);
+        if (!current || (!current.enabled && reason !== "manual")) {
+          return trackerPublicSnapshot(current);
         }
 
         const action = Tracker.normalizeAction(tracker.action);
@@ -757,10 +968,7 @@
         const updated = await finishTrackerRun(id, startedAt, reason, {
           pageTitle,
           initialized: true,
-          seen: Tracker.recordSeen(
-            tracker.seen,
-            [...downloadedFingerprints, ...acceptedFingerprints]
-          ),
+          ...remember([...downloadedFingerprints, ...acceptedFingerprints]),
           lastSuccessAt: finishedAt,
           nextRunAt: finishedAt + tracker.intervalMinutes * 60000,
           backoffUntil: 0,
@@ -799,7 +1007,7 @@
           : 0;
         const shouldAutoPause = code === "permission" ||
           consecutiveAuthorizationErrors >= 3;
-        const backoffMinutes = trackerBackoffMinutes(tracker, error, consecutiveErrors);
+        const backoffMinutes = trackerBackoffMinutes(tracker, error, code, consecutiveErrors);
         const finishedAt = Date.now();
         const nextRunAt = finishedAt + backoffMinutes * 60000;
         const autoPausedReason = shouldAutoPause
@@ -836,7 +1044,10 @@
           queued: 0,
           message: displayMessage
         });
-        if (updated && (consecutiveErrors === 1 || shouldAutoPause)) {
+        const announce = PASSING_ERRORS.includes(code)
+          ? consecutiveErrors === 2
+          : consecutiveErrors === 1 || (consecutiveErrors === 2 && !tracker.lastError.startsWith(message));
+        if (updated && (announce || shouldAutoPause)) {
           await notifyTracker(updated, "error", `${updated.pageTitle}: ${localize(displayMessage)}`)
             .catch(() => undefined);
         }
@@ -849,6 +1060,9 @@
       if (existing) {
         return existing;
       }
+      const keepAlive = setInterval(() => {
+        Promise.resolve(browser.runtime.getPlatformInfo && browser.runtime.getPlatformInfo()).catch(() => undefined);
+      }, KEEP_ALIVE_MS);
       const operation = performTrackerRun(id, reason)
         .then(async (tracker) => {
           if (tracker) {
@@ -857,6 +1071,7 @@
           return tracker;
         })
         .finally(() => {
+          clearInterval(keepAlive);
           if (trackerRuns.get(id) === operation) {
             trackerRuns.delete(id);
           }
@@ -901,6 +1116,7 @@
           url,
           matching: suppliedMatching,
           seen: existing ? existing.seen : [],
+          listingUrl: existing ? existing.listingUrl : "",
           initialized: existing ? existing.initialized : false,
           createdAt: existing ? existing.createdAt : now,
           updatedAt: now,
@@ -942,80 +1158,119 @@
       return stored.enabled ? runTracker(stored.id, "save") : trackerPublicSnapshot(stored);
     }
 
-    async function trackerReviewAction(message) {
-      const action = String(message && message.action || "");
-      const id = String(message && message.id || "").slice(0, 160);
-      if (!["approve", "dismiss"].includes(action) || !id) {
-        throw new Error("The review action is invalid.");
-      }
-      const snapshot = await queueTrackerMutation(async () => {
-        const reviews = await loadTrackerReviews();
-        const review = reviews.find((item) => item.id === id);
-        if (!review) {
-          throw new Error("This review item no longer exists.");
-        }
-        if (action === "dismiss") {
-          const updated = Tracker.removeReviewItems(reviews, [id]);
-          await saveTrackerReviews(updated);
-          return { review, tracker: null, reviews: updated };
-        }
-        const trackers = await loadTrackers();
-        const tracker = trackers.find((item) => item.id === review.trackerId);
-        if (!tracker) {
-          throw new Error("The tracker for this review item no longer exists. Dismiss the item instead.");
-        }
-        return { review, tracker, reviews };
-      });
-      if (action === "dismiss") {
-        return {
-          ok: true,
-          action,
-          queued: 0,
-          reviews: snapshot.reviews.map(trackerReviewPublicSnapshot)
-        };
-      }
-
-      const alreadyDownloaded = await downloadedFingerprintSet(
+    // Queues the approved items of one tracker as one batch. Each file is named
+    // the way a single approval names it. Returns the error of every item the
+    // queue did not take, by item id.
+    async function queueApprovedReviews(tracker, reviews) {
+      const done = await downloadedFingerprintSet(
         false,
-        snapshot.tracker.url,
-        [snapshot.review.fingerprint]
+        tracker.url,
+        reviews.map((review) => review.fingerprint)
       );
-      let queueResult = null;
-      if (!alreadyDownloaded.has(snapshot.review.fingerprint)) {
-        const [approvedItem] = trackerDownloadItems(
-          {
-            ...snapshot.tracker,
-            pageTitle: snapshot.review.pageTitle || snapshot.tracker.pageTitle
-          },
-          [{
-            ...snapshot.review,
-            filename: snapshot.review.sourceFilename || snapshot.review.filename
-          }]
-        );
-        queueResult = await enqueueDownloadBatch(validateBatch({
+      const waiting = reviews.filter((review) => !done.has(review.fingerprint));
+      const errors = new Map();
+      if (!waiting.length) {
+        return { queued: 0, errors };
+      }
+      let result;
+      try {
+        result = await enqueueDownloadBatch(validateBatch({
           type: "DOWNLOAD_BATCH",
-          folder: snapshot.tracker.folder,
+          folder: tracker.folder,
           saveAs: false,
           incognito: false,
-          pageTitle: snapshot.review.pageTitle || snapshot.tracker.pageTitle,
-          pageUrl: snapshot.tracker.url,
-          items: [approvedItem]
+          pageTitle: waiting[0].pageTitle || tracker.pageTitle,
+          pageUrl: tracker.url,
+          items: waiting.map((review) => trackerDownloadItems(
+            { ...tracker, pageTitle: review.pageTitle || tracker.pageTitle },
+            [{ ...review, filename: review.sourceFilename || review.filename }]
+          )[0])
         }));
-        if (!queueResult.ok || !queueResult.queued) {
-          throw new Error(queueResult.error || "The review item could not be queued.");
+      } catch (error) {
+        result = { error: String(error && error.message || error) };
+      }
+      const accepted = new Set(result.acceptedIndexes);
+      waiting.forEach((review, index) => {
+        if (!accepted.has(index)) {
+          const failure = (result.errors || []).find((entry) => entry.index === index);
+          errors.set(review.id, failure && failure.error || result.error ||
+            result.errors && result.errors[0] && result.errors[0].error ||
+            "The review item could not be queued.");
+        }
+      });
+      return { queued: Number(result.queued) || 0, errors };
+    }
+
+    // Takes one `id` or a list of `ids`. What could not be done stays in the
+    // inbox and is listed in `failed`; a single `id` that failed is an error.
+    async function trackerReviewAction(message) {
+      const action = String(message && message.action || "");
+      const single = !Array.isArray(message && message.ids);
+      const ids = [...new Set((single ? [message && message.id] : message.ids)
+        .map((id) => String(id || "").slice(0, 160))
+        .filter(Boolean))];
+      if (!["approve", "dismiss"].includes(action) || !ids.length || ids.length > Tracker.MAX_REVIEW_ITEMS) {
+        throw new Error("The review action is invalid.");
+      }
+      const errors = new Map();
+      const found = await queueTrackerMutation(async () => {
+        const reviews = await loadTrackerReviews();
+        const byId = new Map(reviews.map((item) => [item.id, item]));
+        for (const id of ids) {
+          if (!byId.has(id)) {
+            errors.set(id, "This review item no longer exists.");
+          }
+        }
+        if (action === "dismiss" && errors.size < ids.length) {
+          const updated = Tracker.removeReviewItems(reviews, ids);
+          await saveTrackerReviews(updated);
+          return { reviews: updated };
+        }
+        return { reviews, byId, trackers: action === "approve" ? await loadTrackers() : [] };
+      });
+
+      let queued = 0;
+      let reviews = found.reviews;
+      if (action === "approve") {
+        const byTracker = new Map();
+        for (const id of ids.filter((candidate) => !errors.has(candidate))) {
+          const review = found.byId.get(id);
+          const approved = byTracker.get(review.trackerId) || [];
+          approved.push(review);
+          byTracker.set(review.trackerId, approved);
+        }
+        for (const [trackerId, approved] of byTracker) {
+          const tracker = found.trackers.find((item) => item.id === trackerId);
+          if (!tracker) {
+            for (const review of approved) {
+              errors.set(review.id, "The tracker for this review item no longer exists. Dismiss the item instead.");
+            }
+            continue;
+          }
+          const result = await queueApprovedReviews(tracker, approved);
+          queued += result.queued;
+          for (const [id, error] of result.errors) {
+            errors.set(id, error);
+          }
+        }
+        const finished = ids.filter((id) => !errors.has(id));
+        if (finished.length) {
+          reviews = await queueTrackerMutation(async () => {
+            const updated = Tracker.removeReviewItems(await loadTrackerReviews(), finished);
+            await saveTrackerReviews(updated);
+            return updated;
+          });
         }
       }
-      const reviews = await queueTrackerMutation(async () => {
-        const current = await loadTrackerReviews();
-        const updated = Tracker.removeReviewItems(current, [id]);
-        await saveTrackerReviews(updated);
-        return updated;
-      });
+      if (single && errors.size) {
+        throw new Error(errors.get(ids[0]));
+      }
       return {
         ok: true,
         action,
-        queued: queueResult ? Number(queueResult.queued) || 0 : 0,
-        alreadyDownloaded: !queueResult,
+        queued,
+        alreadyDownloaded: action === "approve" && queued < ids.length - errors.size,
+        failed: Array.from(errors, ([id, error]) => ({ id, error })),
         reviews: reviews.map(trackerReviewPublicSnapshot)
       };
     }

@@ -5,9 +5,9 @@
   // tracker editor, with their permission requests and status.
   function create(deps) {
     const {
-      applySmartFiltersToControls, createTrackerMode, editTrackerId, elements, errorText, folderStatus,
-      hostFromUrl, launchSourceTabId, navigationWorkspaces, persistSettings, requireValidFilenameTemplate,
-      setIncognitoContext, setNotice, showTrackerPhotosOnlyControl, smartFiltersFromControls,
+      applySmartFiltersToControls, createTrackerMode, editTrackerId, elements, errorText, folderSettings,
+      folderStatus, hostFromUrl, launchSourceTabId, navigationWorkspaces, persistSettings,
+      requireValidFilenameTemplate, setIncognitoContext, setNotice, showTrackerPhotosOnlyControl, smartFiltersFromControls,
       smartFiltersToStore, state, trackerFiltersFromControls, updateFilenameTemplateUi,
       updateSmartFilterButton, workspaces
     } = deps;
@@ -15,6 +15,9 @@
     const Core = globalThis.ImageDownloaderCore;
     const Templates = globalThis.ImageDownloaderTemplates;
     const Gallery = globalThis.AnyDownloadGallery;
+    const Sites = globalThis.AnyDownloadSites;
+    // What the form took from the search field for a page without a tracker.
+    let suggestedIncludeText = "";
     let trackerCreatorRevision = 0;
     let trackerCreatorLookup = false;
 
@@ -79,8 +82,34 @@
       }
     }
 
+    // Which files a background check of this page can find: the site's own
+    // collector where trackers can use it, or only what is in the page's HTML.
+    function trackerSiteNote() {
+      const site = state.pageUrl ? Sites.nameForUrl(state.pageUrl) : "";
+      if (!site) {
+        return "";
+      }
+      if (!Sites.trackedListing(state.pageUrl)) {
+        return t("A tracker cannot use the {site} collector on this page. It reads only the page’s HTML, so it finds thumbnails at best and often nothing. To get full-size files, open the page and collect it in the manager.", { site });
+      }
+      const note = t("Checked with the {site} collector: full-size photos and videos from every page that has new files.", { site });
+      const filters = smartFiltersFromControls();
+      return filters.minWidth || filters.minHeight || filters.orientation !== "any"
+        ? `${note} ${t("The list does not say how large files are, so size and orientation filters are ignored here.")}`
+        : note;
+    }
+
+    function updateTrackerSiteNote() {
+      const note = trackerSiteNote();
+      elements["tracker-site-note"].textContent = note;
+      elements["tracker-site-note"].hidden = !note;
+    }
+
     function updateTrackerPaginationFields() {
-      const mode = elements["tracker-pagination-mode-select"].value;
+      // The site's collector finds the pages by itself.
+      const listing = Boolean(state.pageUrl && Sites.trackedListing(state.pageUrl));
+      const mode = listing ? "none" : elements["tracker-pagination-mode-select"].value;
+      elements["tracker-pagination-field"].hidden = listing;
       elements["tracker-max-pages-field"].hidden = mode === "none";
       elements["tracker-next-selector-field"].hidden = mode !== "next-link";
       elements["tracker-url-template-field"].hidden = mode !== "url-template";
@@ -95,13 +124,36 @@
         state.incognito || !state.pageUrl || notifyOnly;
     }
 
+    // The settings the form shows. A background check changes only a tracker's
+    // results, so it must not refill a form someone is editing.
+    function trackerFormKey(tracker) {
+      return tracker
+        ? JSON.stringify([tracker.id, tracker.intervalMinutes, tracker.downloadInitial, tracker.matching,
+          tracker.pagination, tracker.action, tracker.notifications])
+        : "";
+    }
+
+    function suggestIncludeText() {
+      suggestedIncludeText = elements["filter-input"].value.trim();
+      elements["tracker-include-text-input"].value = suggestedIncludeText;
+    }
+
     function populateTrackerControls(tracker) {
       const matching = tracker && tracker.matching || {};
       const pagination = tracker && tracker.pagination || {};
       const notifications = tracker && tracker.notifications || {};
-      elements["tracker-include-text-input"].value = matching.includeText == null
-        ? elements["filter-input"].value.trim()
-        : matching.includeText;
+      if (tracker) {
+        const interval = String(tracker.intervalMinutes || 60);
+        if (Array.from(elements["tracker-interval-select"].options).some((option) => option.value === interval)) {
+          elements["tracker-interval-select"].value = interval;
+        }
+        elements["tracker-download-initial-input"].checked = Boolean(tracker.downloadInitial);
+      }
+      if (matching.includeText == null) {
+        suggestIncludeText();
+      } else {
+        elements["tracker-include-text-input"].value = matching.includeText;
+      }
       elements["tracker-exclude-text-input"].value = matching.excludeText || "";
       elements["tracker-include-patterns-input"].value = Array.isArray(matching.includePatterns)
         ? matching.includePatterns.join("\n")
@@ -163,13 +215,10 @@
       elements["tracker-delete-button"].hidden = !tracker;
       elements["tracker-pause-button"].textContent = tracker && tracker.enabled ? t("Pause") : t("Resume");
       updateTrackerActionFields();
+      updateTrackerPaginationFields();
+      updateTrackerSiteNote();
 
       if (tracker) {
-        const interval = String(tracker.intervalMinutes || 60);
-        if (Array.from(elements["tracker-interval-select"].options).some((option) => option.value === interval)) {
-          elements["tracker-interval-select"].value = interval;
-        }
-        elements["tracker-download-initial-input"].checked = Boolean(tracker.downloadInitial);
         elements["tracker-download-initial-input"].disabled = state.trackerBusy || !available || Boolean(tracker.initialized);
         elements["tracker-status"].classList.toggle("error", Boolean(tracker.lastError));
         if (tracker.lastError) {
@@ -205,7 +254,7 @@
           ? t("Open this page in a regular window to create a background tracker.")
           // The manager shows videos next to its photos; a tracker saved with
           // Photos only does not.
-          : state.smartFilters.photosOnly && state.smartFilters.mediaType === "any" && !editTrackerId && !createTrackerMode
+          : state.smartFilters.mediaType === "any" && !editTrackerId && !createTrackerMode && trackerFiltersFromControls().photosOnly
             ? t("Start tracking to create a baseline. Current matches are skipped unless you opt in above. This tracker will follow photos only: to include videos, edit it on the Trackers tab.")
             : t("Start tracking to create a baseline. Current matches are skipped unless you opt in above.");
       }
@@ -242,6 +291,7 @@
       }
       const nextTracker = response.tracker || null;
       const changedTarget = state.trackerPageUrl !== requestedUrl || state.tracker?.id !== nextTracker?.id;
+      const changedForm = changedTarget || trackerFormKey(state.tracker) !== trackerFormKey(nextTracker);
       state.tracker = nextTracker;
       state.trackerPageUrl = requestedUrl;
       if (createTrackerMode && state.tracker && changedTarget) {
@@ -254,7 +304,12 @@
         updateSmartFilterButton();
         elements["action-detail"].textContent = t("Downloads/{folder}", { folder: state.tracker.folder });
       }
-      if (!createTrackerMode || state.tracker && changedTarget) populateTrackerControls(state.tracker);
+      if (createTrackerMode ? state.tracker && changedTarget : changedForm) {
+        populateTrackerControls(state.tracker);
+      } else if (!createTrackerMode && !state.tracker && elements["tracker-include-text-input"].value === suggestedIncludeText) {
+        // The search may have changed since the form was filled.
+        suggestIncludeText();
+      }
       updateTrackerUi();
     }
 
@@ -314,7 +369,9 @@
         }
         return;
       }
-      const paginationMode = elements["tracker-pagination-mode-select"].value;
+      const paginationMode = Sites.trackedListing(requestedPageUrl)
+        ? "none"
+        : elements["tracker-pagination-mode-select"].value;
       const paginationTemplate = elements["tracker-url-template-input"].value.trim();
       const nextSelector = elements["tracker-next-selector-input"].value.trim();
       if (paginationMode === "next-link" && nextSelector) {
@@ -410,10 +467,9 @@
         }
         state.tracker = response.tracker || null;
         state.trackerPageUrl = state.pageUrl;
-        state.hasStoredFolder = true;
         populateTrackerControls(state.tracker);
         await persistSettings({
-          destinationFolder: folder.value,
+          ...folderSettings(folder.value),
           filenameTemplate: template.value,
           smartFilters: smartFiltersToStore()
         });
@@ -614,7 +670,9 @@
         if (stored.destinationFolder) { elements["folder-input"].value = stored.destinationFolder; state.hasStoredFolder = true; }
         const template = Templates.validate(stored.filenameTemplate);
         if (template.ok) elements["filename-template-input"].value = template.value;
-        applySmartFiltersToControls(stored.smartFilters);
+        // Photos only is always on in the manager's saved filters, where it
+        // keeps videos. In a tracker it skips them, so it is chosen here.
+        applySmartFiltersToControls({ ...stored.smartFilters, photosOnly: false });
       } catch (_error) { /* The form defaults are sufficient when preferences cannot be read. */ }
       elements["tracker-page-input"].addEventListener("input", updateTrackerCreatorUrl);
       elements["tracker-page-retry"].addEventListener("click", () => {
@@ -647,7 +705,7 @@
     return {
       deleteTracker, handleTrackerStorageChanges, initializeTrackerCreator, initializeTrackerEditor,
       refreshTrackerStatus, runTrackerNow, saveTracker, toggleTrackerEnabled, updateTrackerActionFields,
-      updateTrackerPaginationFields, updateTrackerUi
+      updateTrackerPaginationFields, updateTrackerSiteNote, updateTrackerUi
     };
   }
 

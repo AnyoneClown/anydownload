@@ -16,6 +16,8 @@
     let uploadConnections = [];
     let uploadPickerItems = [];
     let uploadPickerBusy = false;
+    // Counts openings, so work left over from a closed dialog changes nothing.
+    let uploadPickerOpening = 0;
 
     // Like setNotice, this also shows errors that Immich and the integration
     // client report in English.
@@ -110,6 +112,7 @@
       elements["upload-destination-summary"].textContent = imagesReady && videosReady
         ? t("{images} and {videos} ready to upload.", { images: imagesReady, videos: videosReady })
         : t("{files} ready to upload.", { files: imagesReady || videosReady });
+      const opening = ++uploadPickerOpening;
       elements["upload-destination-dialog"].showModal();
       elements["upload-destination-dialog"].focus({ preventScroll: true });
       uploadPickerError();
@@ -120,7 +123,9 @@
         uploadClient ||= Integrations.create(browser);
         const account = await uploadClient.status();
         if (!account.signedIn) throw new Error(t("Sign in on the Account page before uploading to Immich."));
-        uploadConnections = await uploadClient.list();
+        const connections = await uploadClient.list();
+        if (opening !== uploadPickerOpening) return;
+        uploadConnections = connections;
         const select = elements["upload-connection-select"];
         select.replaceChildren(...uploadConnections.map((connection) => {
           const option = document.createElement("option");
@@ -141,15 +146,19 @@
         try {
           await refreshUploadAlbumOptions(uploadConnections[0]);
         } catch (error) {
+          if (opening !== uploadPickerOpening) return;
           elements["upload-album-select"].value = "";
           uploadPickerError(t("Albums could not be refreshed. Library upload remains available. ({error})", { error: errorText(error) }));
         }
       } catch (error) {
+        if (opening !== uploadPickerOpening) return;
         uploadConnections = [];
         uploadPickerError(error && error.message ? error.message : String(error));
       } finally {
-        uploadPickerBusy = false;
-        renderUploadPicker();
+        if (opening === uploadPickerOpening) {
+          uploadPickerBusy = false;
+          renderUploadPicker();
+        }
       }
     }
 
@@ -157,6 +166,7 @@
       if (uploadPickerBusy) return;
       const connection = selectedUploadConnection();
       if (!connection) return;
+      const opening = uploadPickerOpening;
       uploadPickerBusy = true;
       uploadPickerError();
       seedUploadAlbums();
@@ -164,11 +174,14 @@
       try {
         await refreshUploadAlbumOptions(connection);
       } catch (error) {
+        if (opening !== uploadPickerOpening) return;
         elements["upload-album-select"].value = "";
         uploadPickerError(t("Albums could not be refreshed. Library upload remains available. ({error})", { error: errorText(error) }));
       } finally {
-        uploadPickerBusy = false;
-        renderUploadPicker();
+        if (opening === uploadPickerOpening) {
+          uploadPickerBusy = false;
+          renderUploadPicker();
+        }
       }
     }
 
@@ -223,6 +236,8 @@
         uploadPickerError(t("Firefox could not request access to the server and source media hosts."));
         return;
       }
+      const opening = uploadPickerOpening;
+      const cancelled = () => opening !== uploadPickerOpening || !elements["upload-destination-dialog"].open;
       const id = createPreviewId();
       const key = `uploadJobRequest:${id}`;
       uploadPickerBusy = true;
@@ -230,6 +245,8 @@
       renderUploadPicker();
       try {
         const access = await uploadAnswer(permission);
+        // Cancel was pressed while Firefox still asked for the access.
+        if (access.here && cancelled()) return;
         if (!access.granted) throw new Error(t("Server and source-media access is required to upload to Immich."));
         if (!access.here) {
           // The background opened the upload in a tab of its own.
@@ -245,10 +262,13 @@
         showWorkspace("upload", `request=${encodeURIComponent(id)}`);
       } catch (error) {
         await browser.storage.session.remove(key).catch(() => undefined);
+        if (cancelled()) return;
         uploadPickerError(error && error.message ? error.message : t("Firefox could not start the upload. Please try again."));
       } finally {
-        uploadPickerBusy = false;
-        renderUploadPicker();
+        if (opening === uploadPickerOpening) {
+          uploadPickerBusy = false;
+          renderUploadPicker();
+        }
       }
     }
 

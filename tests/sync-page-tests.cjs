@@ -52,6 +52,16 @@ async function openPage(options = {}) {
         sendMessage: async message => {
           messages.push(message);
           if (transportError) throw new Error("Access token: do-not-display");
+          if (message.action === "status" && options.gate) {
+            const answer = { ...current };
+            await options.gate;
+            return answer;
+          }
+          if (message.action === "sync" && options.syncResult) {
+            current = { ...current, ...options.syncResult };
+            changeListener({ "cloudSyncStatus:v1": { newValue: {} } }, "local");
+            return { ...current, ok: false };
+          }
           if (message.action === "status" && options.deferStatus && !deferredStatus) {
             deferredStatus = true;
             await new Promise(resolve => { statusResolver = resolve; });
@@ -248,6 +258,30 @@ async function run() {
   await loading.resolveStatus();
   assert.equal(loading.nodes["page-loading"].hidden, true);
   assert.equal(loading.nodes["sync-content"].hidden, false);
+
+  // The sync ends while the answer to an earlier question is on its way.
+  const late = { status: { signedIn: true, consent: true, lastSync: 1000, error: "" } };
+  const lagging = await openPage(late);
+  let release;
+  late.gate = new Promise(resolve => { release = resolve; });
+  await lagging.updateStatus({ syncing: true });
+  await lagging.updateStatus({ syncing: false, lastSync: Date.now() });
+  late.gate = null;
+  release();
+  await flush();
+  assert.equal(lagging.nodes["status-badge"].textContent, "Connected", "A change during a status request is read afterwards");
+  assert.match(lagging.nodes["last-sync"].textContent, /just now/);
+
+  // The same for a change during an action: here the session ended.
+  const expired = await openPage({ status: { signedIn: true, consent: true, accountBound: true, error: "" },
+    syncResult: { signedIn: false, error: "Your cloud session expired. Sign in again." } });
+  expired.nodes["sync-button"].listeners.click();
+  expired.resolvePermission(true);
+  await flush();
+  assert.equal(expired.nodes["error-banner"].textContent, "Your cloud session expired. Sign in again.");
+  assert.equal(expired.nodes["signin-button"].hidden, false, "An expired session offers the sign-in");
+  assert.equal(expired.nodes["signin-button"].disabled, false);
+  assert.equal(expired.nodes["signout-button"].hidden, true);
 
   const recovery = await openPage({ status: { signedIn: true, consent: true, lastSync: Date.now(), error: "" } });
   recovery.setTransportError(true);

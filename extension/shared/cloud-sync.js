@@ -20,7 +20,18 @@
   const MAX_BYTES = 4 * 1024 * 1024;
   const MAX_KEYS = 10004;
   const IGNORE_PREFIX = "ignoredImage:";
+  // Every version of the extension refuses a snapshot above these limits, so
+  // they stay as they are while the list of downloaded files kept on the
+  // device holds more (see AnyDownloadLedger).
+  const MAX_RECORDS = 5000;
+  const MAX_RECORDS_PER_SITE = 500;
+  const LEDGER_LIMITS = Object.freeze({ total: MAX_RECORDS, perSite: MAX_RECORDS_PER_SITE });
   const encoder = new TextEncoder();
+  // One sync reads the same site names many thousand times.
+  const MAX_CACHED_SITES = 2000;
+  const siteCache = new Map();
+  // Snapshots this module built itself; they need no second validation.
+  const checked = new WeakSet();
 
   function object(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value) &&
@@ -42,13 +53,21 @@
   }
 
   function encodedSite(value) {
-    try {
-      const site = decodeURIComponent(value);
-      return site.length <= 300 && Core.siteKeyForUrl(site) === site && encodeURIComponent(site) === value
-        ? site : "";
-    } catch (_error) {
-      return "";
+    let site = siteCache.get(value);
+    if (site === undefined) {
+      try {
+        site = decodeURIComponent(value);
+        site = site.length <= 300 && Core.siteKeyForUrl(site) === site && encodeURIComponent(site) === value
+          ? site : "";
+      } catch (_error) {
+        site = "";
+      }
+      if (siteCache.size >= MAX_CACHED_SITES) {
+        siteCache.clear();
+      }
+      siteCache.set(value, site);
     }
+    return site;
   }
 
   function ignoreSite(key) {
@@ -104,7 +123,7 @@
           const count = (ignoreSites.get(site) || 0) + 1;
           ignoreSites.set(site, count);
           ignores += 1;
-          if (count <= Ledger.MAX_ENTRIES_PER_SITE && ignores <= Ledger.MAX_ENTRIES) {
+          if (count <= MAX_RECORDS_PER_SITE && ignores <= MAX_RECORDS) {
             normalized = value[key];
           }
         }
@@ -115,7 +134,7 @@
           const count = (ledgerSites.get(entry.siteKey) || 0) + 1;
           ledgerSites.set(entry.siteKey, count);
           ledgerEntries += 1;
-          if (count <= Ledger.MAX_ENTRIES_PER_SITE && ledgerEntries <= Ledger.MAX_ENTRIES) {
+          if (count <= MAX_RECORDS_PER_SITE && ledgerEntries <= MAX_RECORDS) {
             normalized = entry;
           }
         }
@@ -128,7 +147,12 @@
       }
       result[key] = normalized;
     }
+    checked.add(result);
     return result;
+  }
+
+  function checkedSnapshot(value) {
+    return checked.has(value) ? value : normalizeSnapshot(value);
   }
 
   function bounded(records) {
@@ -145,15 +169,15 @@
     for (const [key, timestamp] of ignores) {
       const site = ignoreSite(key);
       const count = siteCounts.get(site) || 0;
-      if (site && count < Ledger.MAX_ENTRIES_PER_SITE && total < Ledger.MAX_ENTRIES) {
+      if (site && count < MAX_RECORDS_PER_SITE && total < MAX_RECORDS) {
         result[key] = timestamp;
         siteCounts.set(site, count + 1);
         total += 1;
       }
     }
-    const entries = Object.keys(records).filter((key) => key.startsWith("ledger:")).sort()
+    const entries = Object.keys(records).filter((key) => key.startsWith("ledger:"))
       .map((key) => records[key]);
-    for (const entry of Ledger.hydrate({ entries }).entries) {
+    for (const entry of Ledger.newestEntries(entries, LEDGER_LIMITS)) {
       result[ledgerKey(entry)] = entry;
     }
     return normalizeSnapshot(result);
@@ -172,7 +196,8 @@
         records[key] = timestamp;
       }
     }
-    for (const entry of Ledger.hydrate(stored && stored[Ledger.STORAGE_KEY]).entries) {
+    const ledger = Ledger.hydrate(stored && stored[Ledger.STORAGE_KEY]);
+    for (const entry of Ledger.newestEntries(ledger.entries, LEDGER_LIMITS)) {
       records[ledgerKey(entry)] = entry;
     }
     return bounded(records);
@@ -190,8 +215,11 @@
     return Array.from(keys);
   }
 
-  function toStorage(value) {
-    const records = normalizeSnapshot(value);
+  // `current` is what this device stores now. A snapshot carries only a
+  // site's newest downloaded files; the older ones this device remembers are
+  // kept. Nothing removes a downloaded file from the list except its limits.
+  function toStorage(value, current) {
+    const records = checkedSnapshot(value);
     const stored = {};
     const entries = [];
     for (const [key, record] of Object.entries(records)) {
@@ -201,14 +229,15 @@
         stored[key] = record;
       }
     }
-    stored[Ledger.STORAGE_KEY] = Ledger.hydrate({ entries });
+    const kept = Ledger.hydrate(current && current[Ledger.STORAGE_KEY]).entries;
+    stored[Ledger.STORAGE_KEY] = Ledger.hydrate({ entries: [...entries, ...kept] });
     return stored;
   }
 
   function merge(base, local, remote) {
-    const previous = normalizeSnapshot(base);
-    const current = normalizeSnapshot(local);
-    const incoming = normalizeSnapshot(remote);
+    const previous = checkedSnapshot(base);
+    const current = checkedSnapshot(local);
+    const incoming = checkedSnapshot(remote);
     const result = { ...incoming };
     for (const key of new Set([...Object.keys(previous), ...Object.keys(current)])) {
       if (!equal(previous[key], current[key])) {

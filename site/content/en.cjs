@@ -78,14 +78,14 @@ module.exports = {
 
   access: {
     title: "It works on a page only when you open it there.",
-    lede: "AnyDownload cannot see your tabs until you click it. Collections, history and settings stay in Firefox on your device. Private windows keep their own data and forget it when they close.",
+    lede: "AnyDownload does not read a page until you open it there, unless you let its Sidebar follow your tabs. Collections, history and settings stay in Firefox on your device. Private windows keep their own data and forget it when they close.",
     more: "Read the privacy policy",
     caption: "What AnyDownload asks for, and when",
     head: ["It asks for", "When"],
     rows: [
-      ["The page in front of you", "Each time you open AnyDownload on it. No other tab is read."],
+      ["The page in front of you", "Each time you open AnyDownload on it."],
       ["One more site", "When a feature needs it, such as the server that holds a video stream you chose to download."],
-      ["All websites", "Only if you turn on the video engine or network detection. Both stay off until you do."],
+      ["All websites", "Only if you turn on the video engine, network detection or the Sidebar's auto-follow. All three stay off until you do. With this access, the open Sidebar scans each tab you switch to."],
       ["A Google account", "Only if you turn on sync between your devices. Your files stay on your device either way."]
     ]
   },

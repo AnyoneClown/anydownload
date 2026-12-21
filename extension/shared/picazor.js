@@ -85,12 +85,91 @@
     return `picazor:${route.slug.toLowerCase()}:${where}${route.item ? "" : search}`;
   }
 
+  // Orders of the same files, which are no use to a tracker, and the parts of a
+  // creator's list. Like the list itself, the parts start with the newest file.
+  const SORT_SECTIONS = new Set(["most-liked", "most-viewed", "oldest", "trending-week"]);
+  const NEWEST_FIRST_SECTIONS = new Set(["", "images", "videos"]);
+  // The site's own pages, which have the address of a creator.
+  const SITE_PAGES = new Set([
+    "blog", "categories", "collections", "community-guidelines", "dmca-policy", "donate", "forum", "help", "hot",
+    "privacy-policy", "report-abuse", "search", "shorts", "tags", "terms-of-service", "top", "userposts", "welcome"
+  ]);
+
+  function listingPageUrl(rawUrl, route, page) {
+    const path = [route.locale, route.slug, ...(route.album ? ["albums", route.album] : [route.section])]
+      .filter(Boolean).map(encodeURIComponent).join("/");
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}/${path}${page > 1 ? `/page/${page}` : ""}${parsed.search}`;
+  }
+
+  // Marks that a link from elsewhere adds to an address, without changing what
+  // the page lists.
+  const TRACKING_PARAMETER =
+    /^(?:utm_\w+|fbclid|gclid|dclid|gbraid|wbraid|msclkid|yclid|ttclid|twclid|igsh|igshid|mc_[ce]id|ref|ref_src)$/i;
+
+  function withoutTrackingParameters(rawUrl) {
+    const parsed = new URL(rawUrl);
+    for (const name of Array.from(parsed.searchParams.keys())) {
+      if (TRACKING_PARAMETER.test(name)) {
+        parsed.searchParams.delete(name);
+      }
+    }
+    return parsed.href;
+  }
+
+  // What a tracker of this address checks: the first page of the listing it
+  // belongs to, and whether new files come first there. Null for the page of a
+  // single file, which never gets another one, and for the site's own pages.
+  function trackedListing(rawUrl) {
+    const route = routeForUrl(rawUrl);
+    if (!route || route.item || SITE_PAGES.has(route.slug.toLowerCase())) {
+      return null;
+    }
+    const section = SORT_SECTIONS.has(route.section) ? "" : route.section;
+    const address = withoutTrackingParameters(rawUrl);
+    return {
+      url: listingPageUrl(address, { ...route, section }, 1),
+      newestFirst: !route.album && NEWEST_FIRST_SECTIONS.has(section) && !new URL(address).search
+    };
+  }
+
+  // One page of a listing from its HTML, without any request: its files and
+  // the address of the next page, or "". `listing` is false for something else
+  // the site answered, such as the check page of its protection.
+  async function readListingPage({ url, html }) {
+    const route = routeForUrl(url);
+    if (!route || route.item) {
+      return { listing: false, items: [], nextUrl: "" };
+    }
+    const result = await collectFromPage({ pageUrl: url, pageHtml: String(html || "") });
+    const lastPage = "lastPage" in result ? Number(result.lastPage) || 0 : 0;
+    return {
+      listing: lastPage > 0,
+      items: result.images,
+      nextUrl: route.page < lastPage ? listingPageUrl(url, route, route.page + 1) : ""
+    };
+  }
+
+  // The full-size photo or the video that a thumbnail or poster of the site
+  // stands for, as the collector lists it, or null. Requests nothing.
+  async function fileForThumbnail(thumbnailUrl) {
+    let pageUrl = "";
+    try {
+      pageUrl = new URL("/uploads", thumbnailUrl).href;
+    } catch (_error) {
+      return null;
+    }
+    return (await collectFromPage({ pageUrl, thumbnailUrl })).images[0] || null;
+  }
+
   // Firefox serializes this function for browser.scripting.executeScript().
   // Keep every helper it needs inside the function body.
   //
   // The open page is read as it is; the listing's other pages are fetched
   // from the site, a few at a time, and read as text. Every file becomes its
   // full-size original: the thumbnail's address without its NNNpx_ prefix.
+  // With `pageHtml` only that page is read, and nothing is requested. With
+  // `thumbnailUrl` no page is read: the result is that thumbnail's file.
   async function collectFromPage(rawOptions) {
     "use strict";
 
@@ -110,8 +189,14 @@
       maxConcurrency: boundedInteger(options.maxConcurrency, 4, 1, 6),
       maxDocumentBytes: boundedInteger(options.maxDocumentBytes, 4000000, 16384, 8000000),
       maxPayloadLength: boundedInteger(options.maxPayloadLength, 2000000, 1024, 2000000),
-      requestTimeoutMs: boundedInteger(options.requestTimeoutMs, 15000, 1000, 30000)
+      requestTimeoutMs: boundedInteger(options.requestTimeoutMs, 15000, 1000, 30000),
+      retryDelayMs: boundedInteger(options.retryDelayMs, 2000, 1, 10000)
     };
+    const givenHtml = typeof options.pageHtml === "string" ? options.pageHtml : null;
+    // This many unread pages in a row mean the site refuses the requests.
+    const maxFailuresInRow = 8;
+    const maxPauseMs = 60000;
+    const maxWaitMs = 120000;
     const hostPattern = /^(?:www\.)?picazor\.com$/;
     const localePattern = /^[a-z]{2}(?:-[a-z]{2,4})?$/;
     const slugPattern = /^[a-z0-9][a-z0-9_.-]{0,99}$/i;
@@ -373,6 +458,12 @@
       return last;
     }
 
+    // Whether this is a page of the listing that says it ends before `page`:
+    // files were removed since the page count was read.
+    function endsBefore(html, page) {
+      return /\bdata-page-number\s*=/i.test(html) && lastPageOf(html) < page;
+    }
+
     function metaContent(html, property) {
       for (const match of html.matchAll(/<meta\b[^>]*>/gi)) {
         const attributes = attributesOf(match[0]);
@@ -384,6 +475,9 @@
     }
 
     function documentHtml() {
+      if (givenHtml !== null) {
+        return givenHtml.length <= settings.maxDocumentBytes * 2 ? givenHtml : "";
+      }
       try {
         const element = pageDocument && pageDocument.documentElement;
         const html = element ? String(element.outerHTML || "") : "";
@@ -419,6 +513,13 @@
       return text + decoder.decode();
     }
 
+    // Retry-After holds seconds or a date.
+    function retryAfterOf(response) {
+      const value = response && response.headers && response.headers.get("retry-after") || "";
+      const delay = /^\s*\d+\s*$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+      return delay > 0 ? delay : 0;
+    }
+
     async function fetchPage(url) {
       if (typeof fetch !== "function") {
         throw new Error("fetch is unavailable");
@@ -434,7 +535,10 @@
           signal: controller ? controller.signal : undefined
         });
         if (!response || !response.ok) {
-          throw new Error(`HTTP ${response ? response.status : 0}`);
+          throw Object.assign(new Error(`HTTP ${response ? response.status : 0}`), {
+            gone: Boolean(response) && (response.status === 404 || response.status === 410),
+            retryAfterMs: retryAfterOf(response)
+          });
         }
         const declared = Number(response.headers && response.headers.get("content-length"));
         if (Number.isFinite(declared) && declared > settings.maxDocumentBytes) {
@@ -451,6 +555,8 @@
     let payloadLength = 0;
     let itemLimitReached = false;
     let payloadLimitReached = false;
+    // The page count of the page given as `pageHtml`; 0 when it lists no files.
+    let listedPages = 0;
 
     function recordFor(item) {
       return {
@@ -513,6 +619,11 @@
         pages.set(route.page, currentItems);
       }
       let lastPage = Math.min(settings.maxPages, Math.max(route.page, lastPageOf(current)));
+      if (givenHtml !== null) {
+        currentItems.forEach((item) => addRecord(recordFor(item)));
+        listedPages = currentItems.length || endsBefore(current, route.page) ? lastPageOf(current) : 0;
+        return currentItems.length > 0;
+      }
       if (!currentItems.length && route.page === 1) {
         // Not a page of files (a search, a ranking, a site page).
         return false;
@@ -526,42 +637,113 @@
         }
       };
       publish(currentItems);
+      // Pages beyond the item limit are not asked for.
+      const listed = new Set(currentItems.map((item) => item.url));
 
-      let failed = 0;
-      let next = 1;
-      const takePage = () => {
-        while (next <= lastPage && pages.has(next)) next += 1;
-        return next <= lastPage ? next++ : 0;
-      };
-      async function worker() {
-        for (let page = takePage(); page && !stopRequested(); page = takePage()) {
-          try {
-            const html = await fetchPage(pageUrlFor(page));
-            const items = itemsOf(html);
-            pages.set(page, items);
-            lastPage = Math.min(settings.maxPages, Math.max(lastPage, lastPageOf(html)));
-            publish(items);
-          } catch (_error) {
-            if (!stopRequested()) failed += 1;
+      // Pages that do not exist are asked for once; the other unread ones are
+      // asked for again after a pause.
+      const gone = new Set();
+      let retryAfterMs = 0;
+      async function readPages(concurrency, failuresAllowed) {
+        const asked = new Set();
+        let next = 1;
+        let failuresInRow = 0;
+        const takePage = () => {
+          while (next <= lastPage && (pages.has(next) || gone.has(next) || asked.has(next))) next += 1;
+          if (next > lastPage || listed.size >= settings.maxItems || failuresInRow >= failuresAllowed ||
+            stopRequested()) return 0;
+          asked.add(next);
+          return next;
+        };
+        const worker = async () => {
+          for (let page = takePage(); page; page = takePage()) {
+            try {
+              const html = await fetchPage(pageUrlFor(page));
+              const items = itemsOf(html);
+              if (!items.length && !endsBefore(html, page)) {
+                // A check page of the site's protection answers 200 as well.
+                throw new Error("The page lists no files.");
+              }
+              pages.set(page, items);
+              items.forEach((item) => listed.add(item.url));
+              failuresInRow = 0;
+              lastPage = Math.min(settings.maxPages, Math.max(lastPage, lastPageOf(html)));
+              publish(items);
+            } catch (error) {
+              if (stopRequested()) return;
+              failuresInRow += 1;
+              if (error && error.gone) gone.add(page);
+              retryAfterMs = Math.max(retryAfterMs, error && error.retryAfterMs || 0);
+            }
           }
-        }
+        };
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        return failuresInRow >= failuresAllowed;
       }
-      await Promise.all(Array.from({ length: settings.maxConcurrency }, () => worker()));
+      // Waits before the next pass, unless the user stops the collection or all
+      // pauses together would take longer than maxWaitMs.
+      let waitedMs = 0;
+      async function pause() {
+        const delay = Math.min(maxPauseMs, Math.max(settings.retryDelayMs, retryAfterMs));
+        retryAfterMs = 0;
+        waitedMs += delay;
+        if (waitedMs > maxWaitMs) return false;
+        const resumeAt = Date.now() + delay;
+        while (Date.now() < resumeAt && !stopRequested()) {
+          await new Promise((resolve) => setTimeout(resolve, Math.min(200, Math.max(1, resumeAt - Date.now()))));
+        }
+        return !stopRequested();
+      }
+      const unreadPages = () => {
+        let count = 0;
+        for (let page = 1; page <= lastPage; page += 1) {
+          if (!pages.has(page)) count += 1;
+        }
+        return count;
+      };
+      let refused = await readPages(settings.maxConcurrency, maxFailuresInRow);
+      // A site that limits its visitors answers again after a pause: go on for
+      // as long as a pass reads at least one more page.
+      let progressed = true;
+      while (progressed && listed.size < settings.maxItems && unreadPages() > gone.size && !stopRequested() &&
+        await pause()) {
+        const before = pages.size;
+        refused = await readPages(Math.min(2, settings.maxConcurrency), 3);
+        progressed = pages.size > before;
+      }
+      // The listing got shorter: pages past its new end are not missing.
+      while (lastPage > 1 && gone.has(lastPage)) {
+        gone.delete(lastPage);
+        lastPage -= 1;
+      }
+      if (listed.size >= settings.maxItems && unreadPages()) itemLimitReached = true;
 
       for (const page of Array.from(pages.keys()).sort((a, b) => a - b)) {
         for (const item of pages.get(page)) {
           addRecord(recordFor(item));
         }
       }
-      if (failed) {
-        warnings.add(failed === 1
+      const unread = stopRequested() || listed.size >= settings.maxItems ? 0 : unreadPages();
+      if (unread) {
+        warnings.add(unread === 1
           ? "1 Picazor page could not be read; its files are missing."
-          : `${failed.toLocaleString()} Picazor pages could not be read; their files are missing.`);
+          : `${unread.toLocaleString()} Picazor pages could not be read; their files are missing.`);
+        if (refused) {
+          warnings.add("Picazor stopped answering. Reload the page in its tab, wait until it opens, then open AnyDownload again.");
+        }
       }
       if (lastPage >= settings.maxPages && lastPageOf(current) > settings.maxPages) {
         warnings.add(`Picazor collection stopped at the ${settings.maxPages.toLocaleString()}-page safety limit.`);
       }
       return pages.size > 0;
+    }
+
+    if (typeof options.thumbnailUrl === "string") {
+      const original = originalOf(options.thumbnailUrl);
+      if (original) {
+        addRecord(recordFor(Object.assign(original, { previewUrl: options.thumbnailUrl, alt: "", sourcePostUrl: "" })));
+      }
+      return { handled: found.size > 0, pageUrl, pageTitle, embeddedFrameCount: 0, images: Array.from(found.values()), warnings: [] };
     }
 
     let handled = false;
@@ -584,14 +766,18 @@
       embeddedFrameCount: 0,
       images: Array.from(found.values()),
       warnings: Array.from(warnings).slice(0, 12),
-      stopped: stopRequested()
+      stopped: stopRequested(),
+      ...(givenHtml === null ? {} : { lastPage: listedPages })
     };
   }
 
   const api = Object.freeze({
     collectFromPage,
+    fileForThumbnail,
     isSupportedUrl,
-    routeKeyForUrl
+    readListingPage,
+    routeKeyForUrl,
+    trackedListing
   });
   root.AnyDownloadPicazor = api;
   root.AnyDownloadPicazorCollector = collectFromPage;

@@ -15,13 +15,14 @@
 <ul>
   <li>the media it found on pages you opened it on, and your selections;</li>
   <li>settings, filters, filename templates and ignore rules;</li>
-  <li>the download queue, in two records: one for the downloads that are still running and one for finished batches;</li>
+  <li>the download queue: the downloads that are still running and the finished batches;</li>
   <li>history, statistics and the record of files you already downloaded;</li>
-  <li>trackers, the pages they watch and their review lists.</li>
+  <li>trackers, the pages they watch and their review lists;</li>
+  <li>your recent uploads to Immich, if you use them (see <a href="#immich">below</a>).</li>
 </ul>
 <p>For the current Firefox session only, AnyDownload also keeps a random token that names the session. Firefox numbers its downloads anew in every session, and the token makes sure a download from an earlier session is never shown as one of your current files. It says nothing about you and is deleted when Firefox closes.</p>
-<p>Removing the extension deletes all of it. Data from private windows, their download queue included, is kept apart in Firefox’s session storage. AnyDownload deletes it when the last private window closes (or shortly after, if a private download was still running), and Firefox empties session storage when it quits.</p>
-<p>When AnyDownload scans a page, shows a preview, downloads a file or runs a tracker, Firefox connects to that website and to the servers that hold its media, as it does when you browse. Those sites see what any site sees of a visitor, such as your IP address, under their own policies.</p>
+<p>Removing the extension deletes all of it. Data from private windows, their download queue included, is kept apart in Firefox’s session storage. AnyDownload deletes it when the last private window closes, and Firefox empties session storage when it quits.</p>
+<p>When AnyDownload scans a page, shows a preview, downloads a file or runs a tracker, Firefox connects to that website and to the servers that hold its media, as it does when you browse. Those sites see what any site sees of a visitor, such as your IP address, under their own policies. If a tracked site refuses the tracker’s own request, the tracker reads the page through a tab of that site you have open.</p>
 
 <h2 id="permissions">Permissions</h2>
 <p>AnyDownload asks Firefox for access at the moment a feature needs it, except for www.instagram.com, which it has from installation.</p>
@@ -32,12 +33,13 @@
     <tr><th scope="row">The current tab</th><td>Each time you open AnyDownload on a page, to find the media on that page.</td></tr>
     <tr><th scope="row">www.instagram.com</th><td>From installation, for anonymous story viewing. It is on by default; you can turn it off in Settings or remove the access in Firefox.</td></tr>
     <tr><th scope="row">One site</th><td>When you ask for something on it: the server of a video stream you download, a page you track, your own Immich server.</td></tr>
-    <tr><th scope="row">All websites</th><td>Only after you turn on the video engine or network detection. Both are off by default, and you can turn them off again.</td></tr>
+    <tr><th scope="row">All websites</th><td>Only after you turn on the video engine or network detection, or choose “Enable auto-follow” in the Firefox Sidebar. All three are off by default. You can turn the first two off in Settings and remove the access itself in Firefox.</td></tr>
     <tr><th scope="row">Downloads, notifications, storage, alarms</th><td>To save files, tell you when a batch or a streaming video has finished downloading, keep the data listed above, and run trackers on schedule.</td></tr>
   </tbody>
 </table>
 </div>
 <p><strong>Network detection</strong> notices the addresses of video streams (<code>.m3u8</code> and <code>.mpd</code>) that pages request. It keeps only those addresses, per tab, until Firefox closes. Nothing else about your requests is read or stored, and none of it leaves your device.</p>
+<p><strong>The Sidebar</strong>, while it is open, scans each tab you switch to in its window once AnyDownload has access to all websites, whichever of the three asked for it. It scans the tab again when its page changes. What it finds is kept on your device like the media of any page you open AnyDownload on.</p>
 <p><strong>Anonymous story viewing</strong> runs a small script on instagram.com pages that stops the one request marking a story as seen. It reads nothing else, stores nothing and sends nothing.</p>
 <p><strong>The video engine</strong> runs yt-dlp inside Firefox. It talks only to the site you are on. Nothing is sent to us or to any other service.</p>
 
@@ -54,8 +56,9 @@
 <p>We process this data on the basis of your consent. Pausing sync or signing out stops further uploads from that device, and what is already stored stays until you ask us to delete it. To have your account and its data deleted, write to <a href="mailto:{email}">{email}</a> from the account’s email address. We delete it within 30 days.</p>
 
 <h2 id="immich">Uploads to your own Immich server</h2>
-<p>If you connect an Immich server, AnyDownload stores the server’s address and your API key with your sync account, so the connection works on your other devices. The key is stored encrypted and only your account can retrieve it.</p>
-<p>Photos go from Firefox on your device straight to your Immich server. They never pass through us. Disconnecting a server deletes its saved address and key from our service. It does not revoke the key in Immich, so revoke it there too if you no longer need it.</p>
+<p>If you connect an Immich server, AnyDownload stores the server’s address, your API key and the ID of the album you last uploaded to with your sync account, so the connection works on your other devices. The key is stored encrypted and only your account can retrieve it.</p>
+<p>Photos go from Firefox on your device straight to your Immich server. They never pass through us. Disconnecting a server deletes its saved address, key and album ID from our service. It does not revoke the key in Immich, so revoke it there too if you no longer need it.</p>
+<p>A list of your last 20 uploads stays in Firefox on your device: the server’s address, the file names, the addresses the media came from, the results and the IDs Immich gave the files. It stays there after you sign out. You can remove an upload from the list on the Uploads page, and the oldest finished one is dropped when a new upload needs its place.</p>
 
 <h2 id="website">This website</h2>
 <p>The site is a set of static pages. It sets no cookies, uses no analytics and loads no fonts, scripts or images from other sites.</p>

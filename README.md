@@ -31,10 +31,10 @@ AnyDownload finds the photos and videos on the page you are looking at and saves
 
 - **Full-size images and video files.** It prefers the original when a page shows a thumbnail that links to it. The manager leaves out icons, logos and tracking pixels, and you can filter by type, format, size and orientation.
 - **Streaming video.** It saves HLS (`.m3u8`) and DASH (`.mpd`) streams as one MP4 file with sound, in the quality you choose. An optional video engine runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) inside Firefox for sites that do not show their streams, including YouTube. Streams protected by DRM and live broadcasts are refused.
-- **Bulk downloads.** A queue with pause, resume, automatic retries and history; a folder and filename template of your choice; images as one ZIP archive.
+- **Bulk downloads.** A queue with pause, resume, automatic retries and history; a folder and filename template of your choice; images as one ZIP archive. Files wait while there is no network or a website stops answering.
 - **Whole pages and collections.** **Load entire page** scrolls a page and follows its Load more and Next links. Instagram posts, profiles, stories and highlights, Bunkr albums and files, and Picazor creator pages (full-size originals from every page of the list), have their own collectors.
 - **Anonymous Instagram stories.** Watching a story on instagram.com does not list you among its viewers: AnyDownload stops the one request that marks it as seen. On by default; turn it off in Settings.
-- **Trackers.** Check a page on a schedule and add new media to a review list, get a notification, or download it.
+- **Trackers.** Check a page on a schedule and add new media to a review list, get a notification, or download it. Picazor creators are checked with the site's own collector: new files arrive in full size, videos included.
 - **Minimal access.** It works on a page only when you open it there and asks for access to a site when a feature needs it; the one exception is www.instagram.com, granted at install for anonymous stories. Collections, history and settings stay in Firefox, and private windows keep their data separate.
 
 The interface is in English and Ukrainian.
@@ -70,7 +70,7 @@ To load it in your existing Firefox profile:
 
 Use **All / Images / Videos** above the gallery to narrow the collection. Advanced filters appear as removable chips; filtering preserves your selection, and the footer identifies selected files hidden by filters.
 
-Use **Download** for individual files, or its arrow menu for an image-only ZIP or an Immich upload. Each card's **More** menu offers download and ignore/restore actions. The three main tabs are **Media**, **Downloads**, and **Trackers**; the small buttons at the top right open **Account**, **Integrations** and **Settings**. In **Trackers**, choose **Add tracker** to enter a page URL and set its check interval and action. **Page actions** contains tracking for the current page, **Load entire page** (scrolls the page and follows its Load more and Next links), scan options, and **Clear collection and rescan…**, which resets the saved collection while keeping downloaded files and history. The manager lists photos without the page's icons, logos and tracking pixels, and its summary says how many it left out. When a page has nothing but those, the empty list offers to show them; they stay listed until you close the manager. A tracker has its own **Photos only** setting, which you change when you edit the tracker. On **Downloads**, a finished batch of more than three files is folded into one line until you open it, and streaming videos are listed with their progress.
+Use **Download** for individual files, or its arrow menu for an image-only ZIP or an Immich upload. Each card's **More** menu offers download and ignore/restore actions. The three main tabs are **Media**, **Downloads**, and **Trackers**; the small buttons at the top right open **Account**, **Integrations** and **Settings**. In **Trackers**, choose **Add tracker** to enter a page URL and set its check interval and action. **Page actions** contains tracking for the current page, **Load entire page** (scrolls the page and follows its Load more and Next links), scan options, and **Clear collection and rescan…**, which resets the saved collection while keeping downloaded files and history. The manager lists photos without the page's icons, logos and tracking pixels, and its summary says how many it left out. When a page has nothing but those, the empty list offers to show them; they stay listed until you close the manager. A tracker has its own **Photos only** setting, which you change when you edit the tracker. The tracker form says what a background check can find on websites that have a collector of their own: a Picazor creator, section or album is read page by page as far as the first page without new files; on the others a tracker reads only the page's HTML, so collect those in the manager. On **Downloads**, a finished batch of more than three files is folded into one line until you open it, and streaming videos are listed with their progress.
 
 The same manager opens in the Firefox Sidebar, with a compact list at narrow widths.
 
@@ -92,7 +92,7 @@ A video being downloaded appears on **Downloads** with its progress, an **Open t
 
 - AnyDownload asks for access only to the sites that serve the stream, when you read or download it.
 - Streams protected by DRM and live broadcasts are refused. Streams with a plain AES-128 key from the playlist work.
-- A video can be up to 4 hours and 4 GiB. While it downloads it needs about twice its size in free disk space, and the tab must stay open. In a private window the video is assembled in memory and limited to 512 MiB.
+- A video can be up to 4 hours and 4 GiB. While it downloads it needs about twice its size in free disk space, and the tab must stay open. In a private window the video is assembled in memory and limited to 512 MiB. If the connection drops, the download keeps trying for about a minute and a half before it fails.
 
 ### Network detection
 
@@ -142,7 +142,7 @@ The interface is written in English in the code and follows Firefox's language w
 - `extension/locales/uk.js` is the Ukrainian dictionary: `strings` (keyed by the English text), `plurals` (one / few / many forms keyed by the English plural), `messages` (text matched after the fact, with `{placeholder}` patterns) and `unchanged` (text that is deliberately the same).
 - `extension/_locales/` holds the add-on's name, description and button titles for the add-ons manager.
 
-`npm run i18n` lists text without a translation, translations that no longer match anything, and `t()` calls the extractor cannot read; `npm test` runs the same check. To add a language, copy `extension/locales/uk.js` and `extension/_locales/uk/`, translate them, and load the new dictionary before `shared/i18n.js` in the manifest's background scripts and in every page.
+`npm run i18n` lists text and error messages without a translation, translations that no longer match anything, and `t()` calls the extractor cannot read; `npm test` runs the same check. To add a language, copy `extension/locales/uk.js` and `extension/_locales/uk/`, translate them, and load the new dictionary before `shared/i18n.js` in the manifest's background scripts and in every page.
 
 ## Code structure and performance
 
@@ -152,7 +152,7 @@ The interface is written in English in the code and follows Firefox's language w
 | `extension/locales/`, `extension/_locales/` | Interface dictionaries and the localized add-on name and description. |
 | `extension/background.js` | The event page's entry: it creates the parts in `extension/background/` and registers every listener and the message router while it first runs. |
 | `extension/background/` | The background's parts, each a factory with no listeners of its own: download sources, the ledger and settings, the durable queue and its dashboard, context-menu media, trackers, saved galleries and permission follow-ups. Normal and private work use separate storage contexts. |
-| `extension/popup/` | The media manager (`popup.js`: gallery state, filters, selection, paginated rendering, scans) and its parts: pure helpers (`manager-helpers.js`), ignore rules, stream cards, the preview dialog, the upload picker, Sidebar following and tracker setup. The Sidebar reuses this manager. |
+| `extension/popup/` | The media manager (`popup.js`: gallery state, filters, selection, paginated rendering, scans) and its parts: pure helpers (`manager-helpers.js`), the runs of websites with their own collector (`site-collectors.js`), ignore rules, stream cards, the preview dialog, the upload picker, Sidebar following and tracker setup. The Sidebar reuses this manager. |
 | Other extension page folders | Dedicated interfaces for history, tracking, archive creation, uploads, synchronization and integrations. |
 | `tests/` | Pure model tests and DOM/Firefox API fixtures that exercise page and background behavior. `tests/support/load-background.cjs` and `load-manager.cjs` run the background scripts and the manager page's scripts in their real order. |
 

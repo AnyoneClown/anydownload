@@ -103,9 +103,37 @@ assert.equal(code(() => Streams.validatePlan({
   kind: "hls",
   tracks: [{
     type: "muxed",
-    segments: Array.from({ length: 20 }, (_value, index) => segment(index, { key: { url: `https://k.example/${index}`, iv: "0".repeat(32) } }))
+    segments: Array.from({ length: Streams.LIMITS.MAX_KEYS + 1 }, (_value, index) =>
+      segment(index, { key: { url: `https://k.example/${index}`, iv: "0".repeat(32) } }))
   }]
-})), "too-large", "More than 16 distinct keys are refused");
+})), "too-large", "The number of distinct keys is limited");
+// A new key every few parts is ordinary for a long video.
+assert.equal(Streams.validatePlan({
+  kind: "hls",
+  tracks: [{
+    type: "muxed",
+    segments: Array.from({ length: 400 }, (_value, index) => segment(index, { key: { url: `https://k.example/${index}`, iv: "0".repeat(32) } }))
+  }]
+}).tracks[0].segments.length, 400);
+
+// The signature of an address does not name the stream; the rest of the query does.
+const FILM = "https://cdn.example/film/master.m3u8";
+for (const signed of [
+  `${FILM}?token=abc&expires=1800000000`, `${FILM}?Expires=1&Signature=x~y&Key-Pair-Id=K1`, `${FILM}?hdnts=st=1~exp=2~hmac=3`,
+  `${FILM}?X-Amz-Date=1&X-Amz-Signature=2`, `${FILM}?sig=a%2Bb&e=1800000000`, `${FILM}?_HLS_msn=5&_HLS_part=2`
+]) {
+  assert.equal(Streams.manifestAddress(signed), FILM, signed);
+  assert.equal(Streams.streamKey(signed), Streams.streamKey(FILM), signed);
+}
+for (const other of ["id=1", "e=4", "tokens=2", "v=1&lang=en", "q=a%20b+c"]) {
+  assert.equal(Streams.manifestAddress(`${FILM}?${other}&token=1`), `${FILM}?${other}`, "Everything else in the query may name the video");
+}
+assert.deepEqual(
+  Streams.normalizeCandidates([`${FILM}?id=1&sig=old`, `${FILM}?id=2&sig=old`, "https://cdn.example/b.mpd", `${FILM}?id=1&sig=new`]).map((item) => item.url),
+  [`${FILM}?id=1&sig=new`, `${FILM}?id=2&sig=old`, "https://cdn.example/b.mpd"],
+  "A stream that was signed again is listed once, with its newest address"
+);
+assert.equal(Streams.mediaFor({ items: [{ url: `${FILM}?sig=old`, durationSeconds: 12 }] }, `${FILM}?sig=new`).durationSeconds, 12);
 
 // --- Attribute lists --------------------------------------------------------
 
@@ -146,6 +174,15 @@ assert.equal(Hls.audioForVariant(master, master.variants[0], "DE").name, "Deutsc
 assert.equal(Hls.audioForVariant(master, master.variants[1]), null, "A rendition without a URI is muxed");
 assert.equal(Hls.audioForVariant(master, { audioGroup: "missing" }), null);
 assert.equal(Hls.audioForVariant(master, { audioGroup: "" }), null);
+// A quality that is only sound is its own audio: nothing is added to it.
+const soundOnly = Hls.parsePlaylist([
+  "#EXTM3U",
+  '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",DEFAULT=YES,URI="en.m3u8"',
+  '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2",AUDIO="aud"', "360.m3u8",
+  '#EXT-X-STREAM-INF:BANDWIDTH=96000,AUDIO="aud"', "en.m3u8",
+  '#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS="mp4a.40.5",AUDIO="aud"', "low.m3u8"
+].join("\n"), BASE);
+assert.deepEqual(soundOnly.variants.map((variant) => Boolean(Hls.audioForVariant(soundOnly, variant))), [true, false, false]);
 
 assert.equal(code(() => Hls.parsePlaylist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\njavascript:alert(1)\n", BASE)), "invalid");
 assert.equal(code(() => Hls.parsePlaylist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n", BASE)), "invalid", "A variant without a URI is not playable");
@@ -219,11 +256,11 @@ const fmp4 = Hls.parsePlaylist([
   "#EXT-X-ENDLIST"
 ].join("\n"), BASE);
 assert.equal(fmp4.container, "fmp4");
-assert.deepEqual(fmp4.segments[0].init, { url: "https://cdn.example/video/main.mp4", range: { start: 0, end: 719 } });
+assert.deepEqual(fmp4.segments[0].init, { url: "https://cdn.example/video/main.mp4", range: { start: 0, end: 719 }, key: null });
 assert.deepEqual(fmp4.segments[0].range, { start: 720, end: 1719 });
 assert.deepEqual(fmp4.segments[1].range, { start: 1720, end: 2219 }, "A range without an offset continues the previous one");
 assert.deepEqual(fmp4.segments[2].range, { start: 0, end: 299 }, "An implicit offset restarts for a different resource");
-assert.deepEqual(fmp4.segments[3].init, { url: "https://cdn.example/video/init2.mp4", range: null });
+assert.deepEqual(fmp4.segments[3].init, { url: "https://cdn.example/video/init2.mp4", range: null, key: null });
 assert.equal(fmp4.segments[3].range, null);
 const audioMedia = Hls.parsePlaylist("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\na1.aac\n#EXT-X-ENDLIST\n", BASE);
 assert.equal(audioMedia.container, "unknown");
@@ -254,6 +291,19 @@ assert.deepEqual(aes.segments[1].key, { url: "https://keys.example/k2", iv: "000
 assert.equal(aes.segments[2].key.iv, "00000000000000000000000000000104");
 assert.equal(aes.segments[3].key, null);
 assert.equal(Hls.buildPlan(aes, null).tracks[0].segments[0].key.iv.length, 32);
+
+// A key in front of the initialization section covers it as well, when it
+// names its IV: the section has no sequence number to derive one from.
+const IV = "28591e2bcc54d2ce694122569514c9e9";
+const encryptedInit = Hls.buildPlan(Hls.parsePlaylist([
+  "#EXTM3U",
+  '#EXT-X-MAP:URI="clear.mp4"', "#EXTINF:4,", "0.m4s",
+  `#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x${IV}`, '#EXT-X-MAP:URI="init.mp4"', "#EXTINF:4,", "1.m4s",
+  '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"', '#EXT-X-MAP:URI="init.mp4"', "#EXTINF:4,", "2.m4s",
+  "#EXT-X-ENDLIST"
+].join("\n"), BASE), null).tracks[0].segments;
+assert.deepEqual(encryptedInit.map((item) => item.init.key), [null, { url: "https://cdn.example/video/key.bin", iv: IV }, null]);
+assert.notEqual(encryptedInit[1].init, encryptedInit[2].init, "The same section with and without a key is not the same");
 
 // DRM and unsupported encryption are refused before any segment is planned.
 const keyCases = [
@@ -287,6 +337,23 @@ const withVariables = Hls.parsePlaylist(
 assert.equal(withVariables.segments[0].url, "https://media.example/a.ts");
 assert.equal(code(() => Hls.parsePlaylist("#EXTM3U\n#EXTINF:4,\nhttps://{$missing}/a.ts\n#EXT-X-ENDLIST\n", BASE)), "unsupported");
 assert.equal(code(() => Hls.parsePlaylist('#EXTM3U\n#EXT-X-DEFINE:IMPORT="token"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n', BASE)), "unsupported");
+const variableKey = Hls.parsePlaylist([
+  "#EXTM3U", '#EXT-X-DEFINE:QUERYPARAM="token"', '#EXT-X-DEFINE:NAME="iv",VALUE="0x01"',
+  '#EXT-X-KEY:METHOD=AES-128,URI="k.bin?t={$token}",IV={$iv}', "#EXTINF:4,", "a.ts?t={$token}", "#EXT-X-ENDLIST"
+].join("\n"), "https://cdn.example/v.m3u8?x=1&token=a+b%3D");
+assert.equal(variableKey.segments[0].url, "https://cdn.example/a.ts?t=a+b=", "A value from the playlist's own address");
+assert.deepEqual(variableKey.segments[0].key, { url: "https://cdn.example/k.bin?t=a+b=", iv: "1".padStart(32, "0") }, "Keys may use variables too");
+assert.equal(code(() => Hls.parsePlaylist(
+  '#EXTM3U\n#EXT-X-DEFINE:NAME="k",VALUE="skd:"\n#EXT-X-KEY:METHOD=AES-128,URI="{$k}//key"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n', BASE
+)), "drm", "A variable does not hide a key system");
+assert.equal(code(() => Hls.parsePlaylist('#EXTM3U\n#EXT-X-DEFINE:QUERYPARAM="other"\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n', BASE)), "unsupported");
+
+// A list that says it is complete needs no end mark; plain spaces in file
+// names are read as what they are.
+const complete = Hls.parsePlaylist("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:4,\nmy video 0.ts\n", BASE);
+assert.equal(complete.live, false);
+assert.equal(Hls.buildPlan(complete, null).tracks[0].segments[0].url, "https://cdn.example/video/my%20video%200.ts");
+assert.equal(Hls.parsePlaylist("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXTINF:4,\na.ts\n", BASE).live, true);
 
 // Malformed and hostile input.
 assert.equal(code(() => Hls.parsePlaylist("<html>not a playlist</html>", BASE)), "invalid");
@@ -294,7 +361,10 @@ assert.equal(code(() => Hls.parsePlaylist("", BASE)), "invalid");
 assert.equal(code(() => Hls.parsePlaylist(null, BASE)), "invalid");
 assert.equal(code(() => Hls.parsePlaylist("#EXTM3U\n", BASE)), "invalid");
 assert.equal(code(() => Hls.parsePlaylist("#EXTM3U\n#EXTINF:4,\na.ts\n", "file:///tmp/x.m3u8")), "invalid");
-assert.equal(code(() => Hls.parsePlaylist(`#EXTM3U\n${"#".repeat(3 * 1024 * 1024)}`, BASE)), "too-large");
+assert.equal(code(() => Hls.parsePlaylist(`#EXTM3U\n${"#".repeat(Streams.LIMITS.MAX_PLAYLIST_BYTES)}`, BASE)), "too-large");
+// Long signed addresses make the list of a film several MiB large.
+assert.equal(Hls.parsePlaylist(`#EXTM3U\n${Array.from({ length: 3000 }, (_value, index) =>
+  `#EXTINF:4,\n${index}.ts?sig=${"s".repeat(1000)}`).join("\n")}\n#EXT-X-ENDLIST\n`, BASE).segments.length, 3000);
 assert.equal(code(() => Hls.parsePlaylist(`#EXTM3U\n#EXTINF:4,\n${"a".repeat(30000)}.ts\n`, BASE)), "invalid");
 assert.equal(code(() => Hls.parsePlaylist("#EXTM3U\n#EXTINF:abc,\na.ts\n", BASE)), "invalid");
 assert.equal(code(() => Hls.parsePlaylist("#EXTM3U\n#EXTINF:-4,\na.ts\n", BASE)), "invalid");

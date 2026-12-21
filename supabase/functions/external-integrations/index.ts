@@ -91,6 +91,10 @@ export async function handler(
     const options = { headers, redirect: "error" as const, credentials: "omit" as const, cache: "no-store" as const };
     // Auth's verified get-user operation; never decode an unverified JWT or accept a user ID.
     const auth = await fetcher(`${project}/auth/v1/user`, { ...options, signal: AbortSignal.timeout(15000) });
+    // A busy or failing sign-in service says nothing about the session itself.
+    if (auth.status === 429 || auth.status >= 500) {
+      return respond({ error: "Integration operation failed. Try again." }, 503);
+    }
     if (!auth.ok) return respond({ error: "Sign in to your AnyDownload account." }, 401);
     const user = await auth.json();
     if (typeof user?.id !== "string" || !UUID.test(user.id) || user.is_anonymous === true) {

@@ -409,6 +409,21 @@
     });
   }
 
+  // The menu has no page of its own to say what went wrong. The message names
+  // no file: it may come from a private window.
+  function announceMenuError(tab, error) {
+    showActionFeedback(tab && tab.id, false);
+    if (!browser.notifications || typeof browser.notifications.create !== "function") {
+      return;
+    }
+    Promise.resolve(browser.notifications.create("anydownload-menu-error", {
+      type: "basic",
+      iconUrl: browser.runtime.getURL("icons/image-downloader-illustrated-v2-96.png"),
+      title: "AnyDownload",
+      message: localize(String(error && error.message || error).slice(0, 500))
+    })).catch(() => undefined);
+  }
+
   if (browser.menus && browser.menus.onClicked) {
     browser.menus.onClicked.addListener((info, tab) => {
       if (info.menuItemId === MENU_IDS.open) {
@@ -416,7 +431,7 @@
           showActionFeedback(tab && tab.id, true);
         }).catch((error) => {
           console.error("AnyDownload could not open its media tab.", error);
-          showActionFeedback(tab && tab.id, false);
+          announceMenuError(tab, error);
         });
       }
       if (![MENU_IDS.download, MENU_IDS.preview, MENU_IDS.ignore].includes(info.menuItemId)) {
@@ -424,7 +439,7 @@
       }
       return handleImageMenuClick(info, tab).catch((error) => {
         console.error("AnyDownload media action failed.", error);
-        showActionFeedback(tab && tab.id, false);
+        announceMenuError(tab, error);
       });
     });
   }
@@ -433,27 +448,15 @@
   // windows close. When the last of them closes, what they left here goes:
   // the private queue, completed-download ledger, saved galleries and ignore
   // rules, the private manager tab's record, private streaming jobs and the
-  // streams caught in private tabs. A private batch that has not ended keeps
-  // everything for now; one later look follows.
-  const PRIVATE_CLEANUP_RETRY_MS = 60 * 1000;
-  let privateCleanupRetry = null;
-
-  async function forgetPrivateWindowData(retry) {
+  // streams caught in private tabs. Batches that have not ended go as well:
+  // Firefox drops private downloads with the last window. A background that
+  // was stopped before it could do this does it when it starts again.
+  async function forgetPrivateWindowData() {
     const windows = await browser.windows.getAll();
     if (windows.some((window) => window && window.incognito)) {
       return false;
     }
-    if (!await forgetPrivateQueue()) {
-      if (!retry && privateCleanupRetry === null) {
-        privateCleanupRetry = setTimeout(() => {
-          privateCleanupRetry = null;
-          forgetPrivateWindowData(true).catch((error) => {
-            console.error("AnyDownload could not clear what private windows left.", error);
-          });
-        }, PRIVATE_CLEANUP_RETRY_MS);
-      }
-      return false;
-    }
+    await forgetPrivateQueue();
     const session = browser.storage.session;
     const keys = typeof session.getKeys === "function" ? await session.getKeys() : Object.keys(await session.get(null));
     const privateKeys = keys.filter((key) => key === DownloadLedger.STORAGE_KEY ||
@@ -464,7 +467,7 @@
     }
     const streamJobs = globalThis.AnyDownloadStreamJobStore;
     await Promise.all([
-      streamJobs && typeof streamJobs.clear === "function" ? streamJobs.clear(true) : null,
+      streamJobs && typeof streamJobs.clear === "function" ? streamJobs.clear(true, true) : null,
       globalThis.AnyDownloadStreamCatcher ? globalThis.AnyDownloadStreamCatcher.forgetPrivateTabs() : null
     ]);
     return true;
@@ -472,9 +475,16 @@
 
   if (browser.windows && browser.windows.onRemoved && typeof browser.windows.onRemoved.addListener === "function" &&
     typeof browser.windows.getAll === "function" && browser.storage.session) {
-    browser.windows.onRemoved.addListener(() => forgetPrivateWindowData(false).catch((error) => {
+    const clearPrivateData = () => forgetPrivateWindowData().catch((error) => {
       console.error("AnyDownload could not clear what private windows left.", error);
-    }));
+    });
+    browser.windows.onRemoved.addListener(clearPrivateData);
+    clearPrivateData();
+  }
+
+  if (typeof globalThis.addEventListener === "function") {
+    // Queued files wait while Firefox has no network.
+    globalThis.addEventListener("online", () => resumeStoredQueues());
   }
 
   // Actions the popup hands over before a permission prompt

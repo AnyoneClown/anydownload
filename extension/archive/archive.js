@@ -709,6 +709,7 @@
       processed: 0,
       savedParts: 0,
       total: 0,
+      unsavedImages: [],
       lastBytePaint: 0
     };
 
@@ -772,6 +773,7 @@
       }
     }
 
+    // Answers whether Firefox saved the file.
     async function downloadZipBlob(blob, targetPath, displayName) {
       const row = createDownloadRow(documentObject, elements, displayName, blob.size);
       const objectUrl = URL.createObjectURL(blob);
@@ -813,6 +815,7 @@
             }
           });
           row.item.append(showButton);
+          return true;
         } else {
           state.interruptedDownloads += 1;
           row.status.textContent = terminal.error
@@ -830,6 +833,7 @@
         state.activeObjectUrls.delete(objectUrl);
         URL.revokeObjectURL(objectUrl);
       }
+      return false;
     }
 
     async function finalizePart(entries, partNumber, multipart, baseFilename) {
@@ -843,6 +847,7 @@
       }
       const blob = new Blob(zip.parts, { type: "application/zip" });
       zip.parts.length = 0;
+      const images = entries.filter((entry) => entry.url).map(({ url, name }) => ({ url, filename: name }));
       for (const entry of entries) {
         entry.data = null;
       }
@@ -850,7 +855,9 @@
       const targetPath = requireCore().buildDownloadPath(request.folder, displayName);
       elements["current-item"].textContent = t("Saving {name}", { name: displayName });
       setStatus(t("Saving archive"), t("Waiting for Firefox to finish {name}…", { name: displayName }));
-      await downloadZipBlob(blob, targetPath, displayName);
+      if (!await downloadZipBlob(blob, targetPath, displayName)) {
+        state.unsavedImages.push(...images);
+      }
       throwIfCancelled();
     }
 
@@ -907,9 +914,10 @@
           total: state.total,
           filename: candidate.filename
         });
-        setStatus(t("Fetching original images"), t("Processing image {number} of {total}…", {
-          number: index + 1,
-          total: state.total
+        // Screen readers announce this text, so it changes every 10%, not with
+        // every image; the lines around it show the exact numbers.
+        setStatus(t("Fetching original images"), t("{percent}% of the images processed", {
+          percent: Math.floor(state.processed * 10 / state.total) * 10
         }));
         let fetched;
         try {
@@ -942,7 +950,7 @@
           currentEntries = [];
           currentSize = ZIP_END_RECORD_BYTES;
         }
-        currentEntries.push({ name: candidate.filename, data: fetched.bytes });
+        currentEntries.push({ name: candidate.filename, data: fetched.bytes, url: candidate.url });
         currentSize += contribution;
         state.fetched += 1;
         state.processed += 1;
@@ -1018,7 +1026,7 @@
         request = validateArchiveRequest(payload);
         Object.assign(state, {
           failures: [], fetched: 0, imageBytes: 0, interruptedDownloads: 0,
-          processed: 0, savedParts: 0, total: request.items.length, lastBytePaint: 0
+          processed: 0, savedParts: 0, total: request.items.length, unsavedImages: [], lastBytePaint: 0
         });
         elements["failures-list"].replaceChildren();
         elements["failures-empty"].hidden = false;
@@ -1052,12 +1060,15 @@
           showFatal(error);
         }
       } finally {
-        if (request && !controller.signal.aborted && state.failures.length) {
+        // Images of a ZIP file that Firefox could not save failed as well.
+        const failed = [...state.unsavedImages, ...state.failures];
+        if (request && !controller.signal.aborted && failed.length) {
           retryRequest = {
             folder: request.folder,
             incognito: request.incognito,
-            items: state.failures.map(({ url, filename }) => ({ url, filename }))
+            items: failed.map(({ url, filename }) => ({ url, filename }))
           };
+          elements["failures-empty"].hidden = true;
         }
         request = null;
         elements["retry-failures-button"].hidden = !retryRequest;

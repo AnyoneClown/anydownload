@@ -25,7 +25,7 @@
     const fullImageSources = new WeakMap();
     const telegramPage = /^https:\/\/web\.telegram\.org\/(?:k|a)\//i.test(document.baseURI);
     const warnings = [];
-    const IMAGE_EXTENSION = /\.(?:apng|avif|bmp|gif|ico|jpe?g|jxl|png|svg|tiff?|webp)$/i;
+    const IMAGE_EXTENSION = /\.(?:apng|avif|bmp|gif|hei[cf]|ico|jfif|jpe?g|jxl|png|svg|tiff?|webp)$/i;
     const VIDEO_EXTENSION = /\.(?:m4v|mkv|mov|mp4|ogg|ogv|webm)$/i;
     const VIDEO_MANIFEST_EXTENSION = /\.(?:m3u8|mpd)$/i;
     const LAZY_VIDEO_SOURCE_ATTRIBUTES = [
@@ -310,6 +310,28 @@
       return dimensions;
     }
 
+    function namesMediaFile(value) {
+      const path = String(value).trim().split(/[?#]/, 1)[0];
+      return IMAGE_EXTENSION.test(path) || VIDEO_EXTENSION.test(path);
+    }
+
+    // Pages also keep flags, record IDs and JSON in these attributes.
+    function looksLikeAddress(value) {
+      const text = String(value || "").trim();
+      return !/^[{[]/.test(text) && (namesMediaFile(text) || /^\S*[/?]/.test(text));
+    }
+
+    // The addresses in an element's lazy-loading attributes, by attribute.
+    // data-url also names the page a file belongs to: unless it names a file,
+    // it counts only where the element has no other source.
+    function lazyAddresses(element, attributes, hasSource) {
+      return attributes
+        .map((attribute) => ({ attribute, value: element.getAttribute && element.getAttribute(attribute) }))
+        .filter(({ attribute, value }) => looksLikeAddress(value) &&
+          (attribute !== "data-url" || !hasSource || namesMediaFile(value)))
+        .map(({ value }) => value);
+    }
+
     function fullImageAttributeValues(element) {
       const cached = fullImageSources.get(element);
       if (cached) {
@@ -319,7 +341,7 @@
       if (element.getAttribute) {
         for (const attribute of FULL_IMAGE_ATTRIBUTES) {
           const value = element.getAttribute(attribute);
-          if (value) {
+          if (value && looksLikeAddress(value)) {
             values.push(value);
           }
         }
@@ -478,8 +500,10 @@
         let url = input.slice(urlStart, position);
         let descriptorText = "";
 
-        if (/,+$/.test(url)) {
-          url = url.replace(/,+$/, "");
+        if (url.endsWith(",")) {
+          let end = url.length;
+          while (end > 0 && url[end - 1] === ",") end -= 1;
+          url = url.slice(0, end);
         } else {
           while (position < input.length && isSpace(input[position])) {
             position += 1;
@@ -568,6 +592,15 @@
       return urls;
     }
 
+    // A page about a file has an address that ends in the file's name, too:
+    // MediaWiki's /wiki/File:Photo.jpg, GitHub's and GitLab's /blob/main/photo.png.
+    function isFilePage(parsed) {
+      return /\/(?:[a-z_]|%[0-9a-f]{2})+:[^/]+$/i.test(parsed.pathname) ||
+        /\/-\/blob\//.test(parsed.pathname) ||
+        /(?:^|\.)github\./i.test(parsed.hostname) && /^\/[^/]+\/[^/]+\/blob\//.test(parsed.pathname) &&
+          !parsed.searchParams.has("raw");
+    }
+
     function isClearlyImageLink(anchor, normalizedUrl) {
       if (!normalizedUrl) {
         return false;
@@ -581,6 +614,9 @@
       }
       try {
         const parsed = parsedUrl(normalizedUrl);
+        if (isFilePage(parsed)) {
+          return false;
+        }
         if (IMAGE_EXTENSION.test(parsed.pathname)) {
           return true;
         }
@@ -615,6 +651,9 @@
       }
       try {
         const parsed = parsedUrl(normalizedUrl);
+        if (isFilePage(parsed)) {
+          return false;
+        }
         if (VIDEO_EXTENSION.test(parsed.pathname)) {
           return true;
         }
@@ -654,6 +693,14 @@
           derived.push(original.href);
         }
 
+        // MediaWiki: /thumb/a/ab/Photo.jpg/250px-Photo.jpg is made from /a/ab/Photo.jpg.
+        const wikiThumb = originalPath.match(/^(.*)\/thumb\/([0-9a-f])\/(\2[0-9a-f])\/([^/]+)\/[^/]*\d+px-[^/]+$/);
+        if (wikiThumb && IMAGE_EXTENSION.test(wikiThumb[4])) {
+          const original = new URL(parsed.href);
+          original.pathname = `${wikiThumb[1]}/${wikiThumb[2]}/${wikiThumb[3]}/${wikiThumb[4]}`;
+          derived.push(original.href);
+        }
+
         const isFapelloHost = hostname === "fapello.com" || hostname.endsWith(".fapello.com") ||
           hostname === "fapello.su" || hostname.endsWith(".fapello.su") ||
           hostname === "ahcdn.com" || hostname.endsWith(".ahcdn.com");
@@ -684,6 +731,21 @@
       }
     }
 
+    // The full-size attribute of a wrapper around a whole gallery names one
+    // more picture, such as its cover, not every picture inside. One picture
+    // may still come as two <img>, a blurred one and the real one.
+    const wrapsGallery = new WeakMap();
+    function isGalleryWrapper(wrapper) {
+      if (!wrapsGallery.has(wrapper)) {
+        const gallery = Boolean(wrapper.querySelectorAll) && wrapper.querySelectorAll("img").length > 2;
+        wrapsGallery.set(wrapper, gallery);
+        if (gallery && !targetMedia) {
+          addImage(fullImageAttributeValues(wrapper)[0], { kind: "Full-size image", ...fullImageDimensionHints(wrapper) });
+        }
+      }
+      return wrapsGallery.get(wrapper);
+    }
+
     function resolveImageElement(element) {
       const candidates = new Map();
       const naturalWidth = Math.max(0, Number(element.naturalWidth) || 0);
@@ -692,11 +754,9 @@
       // Skipped blob/data/long sources are counted once, by consider(); the
       // lookups below only compare or reuse already-considered values.
       const currentUrl = normalizeUrl(rawCurrentUrl, "image", false);
-      const lazyValues = LAZY_IMAGE_ATTRIBUTES
-        .map((attribute) => element.getAttribute(attribute))
-        .filter(Boolean);
       const looksLikePlaceholder = /^data:/i.test(String(rawCurrentUrl || "")) &&
         naturalWidth <= 2 && naturalHeight <= 2;
+      const lazyValues = lazyAddresses(element, LAZY_IMAGE_ATTRIBUTES, Boolean(currentUrl) && !looksLikePlaceholder);
       let candidateOrder = 0;
 
       function betterCandidate(left, right) {
@@ -788,19 +848,26 @@
         }
         activeSource = activeSource || sources[0] || null;
         if (activeSource) {
-          considerSrcset(
-            activeSource.getAttribute("srcset") ||
-              activeSource.getAttribute("data-srcset") ||
-              activeSource.getAttribute("data-lazy-srcset"),
-            { kind: "Largest responsive image", priority: 380 }
-          );
+          const sourceSet = activeSource.getAttribute("srcset") ||
+            activeSource.getAttribute("data-srcset") ||
+            activeSource.getAttribute("data-lazy-srcset");
+          // Without a media condition a source is the same picture in another
+          // format, so a larger file in the <img> itself wins.
+          const sourceWidth = (bestSrcsetCandidate(sourceSet) || {}).width;
+          const ownWidth = (bestSrcsetCandidate(element.getAttribute("srcset")) || {}).width;
+          const ownIsLarger = sourceWidth > 0 && ownWidth > sourceWidth && !activeSource.getAttribute("media");
+          considerSrcset(sourceSet, { kind: "Largest responsive image", priority: ownIsLarger ? 340 : 380 });
         }
       }
 
       let ancestor = element;
       for (let depth = 0; ancestor && depth <= 4; depth += 1) {
         let foundExplicitAtDepth = false;
-        for (const rawValue of fullImageAttributeValues(ancestor)) {
+        const explicitValues = fullImageAttributeValues(ancestor);
+        if (depth && explicitValues.length && isGalleryWrapper(ancestor)) {
+          break;
+        }
+        for (const rawValue of explicitValues) {
           const dimensions = fullImageDimensionHints(ancestor);
           if (consider(rawValue, {
             kind: "Full-size image",
@@ -884,6 +951,37 @@
         .filter((child) => String(child.localName || "").toLowerCase() === "source");
       const candidates = [];
       const seenRawUrls = new Set();
+      const sourceUrl = (source) => source.src || (source.getAttribute && source.getAttribute("src")) || "";
+
+      // Players name the quality of each <source>, as size="1080" or
+      // label="1080p".
+      function sourceQuality(source) {
+        for (const attribute of ["size", "res", "data-res", "data-quality", "label"]) {
+          const match = /(?:^|\D)(\d{3,4})(?!\d)/.exec(source.getAttribute && source.getAttribute(attribute) || "");
+          if (match) {
+            return Number(match[1]);
+          }
+        }
+        return 0;
+      }
+
+      // The source to take instead of the playing one, or null: the same video
+      // in the best quality the page names.
+      function betterSource() {
+        const currentUrl = normalizeUrl(element.currentSrc, "video", false);
+        const playing = sources.find((source) => normalizeUrl(sourceUrl(source), "video", false) === currentUrl);
+        if (currentUrl && !playing) {
+          return null;
+        }
+        let best = playing || null;
+        for (const source of sources) {
+          if (sourceQuality(source) > (best ? sourceQuality(best) : 0) &&
+            normalizeVideoUrl(sourceUrl(source), false, source.getAttribute && source.getAttribute("type"))) {
+            best = source;
+          }
+        }
+        return best === playing ? null : best;
+      }
 
       function consider(rawUrl, source, kind) {
         const rawText = typeof rawUrl === "string" ? rawUrl.trim() : "";
@@ -894,27 +992,19 @@
         candidates.push({ rawUrl: rawText, source, kind });
       }
 
+      const better = betterSource();
+      if (better) {
+        consider(sourceUrl(better), better, "Video source");
+      }
       consider(element.currentSrc, null, "Video");
-      consider(element.src || (element.getAttribute && element.getAttribute("src")), element, "Video");
-      for (const attribute of LAZY_VIDEO_SOURCE_ATTRIBUTES) {
-        consider(
-          element.getAttribute && element.getAttribute(attribute),
-          element,
-          "Lazy video"
-        );
+      consider(sourceUrl(element), element, "Video");
+      for (const address of lazyAddresses(element, LAZY_VIDEO_SOURCE_ATTRIBUTES, sources.length > 0)) {
+        consider(address, element, "Lazy video");
       }
       for (const source of sources) {
-        consider(
-          source.src || (source.getAttribute && source.getAttribute("src")),
-          source,
-          "Video source"
-        );
-        for (const attribute of LAZY_VIDEO_SOURCE_ATTRIBUTES) {
-          consider(
-            source.getAttribute && source.getAttribute(attribute),
-            source,
-            "Lazy video source"
-          );
+        consider(sourceUrl(source), source, "Video source");
+        for (const address of lazyAddresses(source, LAZY_VIDEO_SOURCE_ATTRIBUTES, Boolean(sourceUrl(source)))) {
+          consider(address, source, "Lazy video source");
         }
       }
 
@@ -926,7 +1016,7 @@
           const candidateUrl = normalizeUrl(candidate.rawUrl, "video", false);
           for (const source of sources) {
             const sourceValues = [
-              source.src || (source.getAttribute && source.getAttribute("src")),
+              sourceUrl(source),
               ...LAZY_VIDEO_SOURCE_ATTRIBUTES.map((attribute) =>
                 source.getAttribute && source.getAttribute(attribute)
               )
@@ -961,8 +1051,9 @@
           alt: (element.getAttribute && (
             element.getAttribute("aria-label") || element.getAttribute("title")
           )) || "",
-          width: Math.max(0, Number(element.videoWidth) || 0),
-          height: Math.max(0, Number(element.videoHeight) || 0),
+          // The playing file's size does not describe a better one.
+          width: better && candidate.source === better ? 0 : Math.max(0, Number(element.videoWidth) || 0),
+          height: better && candidate.source === better ? 0 : Math.max(0, Number(element.videoHeight) || 0),
           duration: element.duration,
           mimeType: videoMimeType(url, declaredType),
           kind: candidate.kind
@@ -1006,9 +1097,11 @@
             break;
           }
           allElements.push(element);
-          if (element.shadowRoot && !visitedRoots.has(element.shadowRoot)) {
-            visitedRoots.add(element.shadowRoot);
-            roots.push(element.shadowRoot);
+          // Firefox shows an extension closed shadow roots as well.
+          const shadowRoot = element.openOrClosedShadowRoot || element.shadowRoot;
+          if (shadowRoot && !visitedRoots.has(shadowRoot)) {
+            visitedRoots.add(shadowRoot);
+            roots.push(shadowRoot);
           }
         }
       } catch (_error) {
@@ -1081,14 +1174,21 @@
       if (tagName === "a") {
         const rawHref = element.href || (element.getAttribute && element.getAttribute("href"));
         const href = normalizeUrl(rawHref, "video", false);
+        const alt = (element.getAttribute && (
+          element.getAttribute("aria-label") ||
+          element.getAttribute("title") ||
+          element.getAttribute("download")
+        )) || "";
+        // A link around an <img> is resolved with that image below, and one to
+        // a part of this page leads to no file.
+        if (/^https?:/i.test(href) && isClearlyImageLink(element, href) && !element.querySelector("img") &&
+          href !== normalizeUrl(String(settings.pageUrl || document.baseURI), "image", false)) {
+          addImage(rawHref, { kind: "Linked image", alt });
+        }
         if (isClearlyVideoLink(element, href)) {
           addVideo(rawHref, {
             kind: "Linked video",
-            alt: (element.getAttribute && (
-              element.getAttribute("aria-label") ||
-              element.getAttribute("title") ||
-              element.getAttribute("download")
-            )) || "",
+            alt,
             mimeType: videoMimeType(
               href,
               element.getAttribute && element.getAttribute("type")

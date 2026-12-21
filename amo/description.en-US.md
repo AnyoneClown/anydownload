@@ -30,7 +30,7 @@ Open it from the toolbar or the Firefox Sidebar, pick what you want, and choose 
 
 **Privacy and permissions**
 
-- AnyDownload works on a page only when you open it there. It asks for access to a site when a feature needs it, such as the site that serves a video stream, and for access to all websites only if you turn on the video engine. Access to www.instagram.com is granted at install, for anonymous stories.
+- AnyDownload works on a page only when you open it there. It asks for access to a site when a feature needs it, such as the site that serves a video stream, and for access to all websites only if you turn on the video engine, network detection or the Sidebar's auto-follow. With access to all websites, the Sidebar scans each tab you switch to while it is open. Access to www.instagram.com is granted at install, for anonymous stories.
 - Collections, history and settings stay in Firefox on your computer. Private windows keep their data separate and forget it when they close.
 - Syncing settings through an account and uploading to your own Immich server are optional and stay off until you set them up.
 

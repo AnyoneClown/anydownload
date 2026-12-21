@@ -83,12 +83,27 @@ function response(overrides) {
   assert.equal(Catcher.candidatesFor(store, 7).length, 0, "The tab that was quiet the longest is dropped first");
   assert.equal(Catcher.candidatesFor(store, 100 + Catcher.MAX_TABS + 4).length, 1);
 
+  // Several videos of one player address differ only in the query; another
+  // signature is the same video, and a playlist that is requested with
+  // another query every time does not push the rest out.
+  const player = Catcher.normalizeStore(null);
+  for (const [index, query] of ["id=1&sig=a", "id=2&sig=b", "id=1&sig=c"].entries()) {
+    Catcher.record(player, response({ url: `https://api.example/play.m3u8?${query}`, timeStamp: T0 + index }), T0);
+  }
+  assert.deepEqual(Catcher.candidatesFor(player, 7).map((entry) => entry.url),
+    ["https://api.example/play.m3u8?id=1&sig=c", "https://api.example/play.m3u8?id=2&sig=b"]);
+  for (let index = 0; index < Catcher.MAX_PER_TAB * 2; index += 1) {
+    Catcher.record(player, response({ url: `https://live.example/now.m3u8?_=${index}`, timeStamp: T0 + 100 + index }), T0);
+  }
+  assert.equal(Catcher.candidatesFor(player, 7).filter((entry) => entry.url.startsWith("https://api.example/")).length, 2);
+  assert.equal(Catcher.candidatesFor(player, 7).length, Catcher.MAX_PER_TAB);
+
   // Stored data is never trusted.
   const cleaned = Catcher.normalizeStore({
     tabs: {
       7: { incognito: "yes", entries: [
         { url: "https://cdn.example/a.m3u8", kind: "hls", at: T0, firstAt: T0 - 5 },
-        { url: "https://cdn.example/a.m3u8?again=1", kind: "hls", at: T0 + 1 },
+        { url: "https://cdn.example/a.m3u8?token=again", kind: "hls", at: T0 + 1 },
         { url: "javascript:alert(1)", kind: "hls", at: T0 },
         { url: "https://cdn.example/b.mpd", kind: "flash", at: T0 },
         { url: "https://cdn.example/c.mpd", kind: "dash", at: "soon" }

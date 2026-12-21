@@ -12,12 +12,14 @@
   //     tracks: [{
   //       type: "video" | "audio" | "muxed",
   //       container: "ts" | "fmp4" | "webm" | "unknown",
+  //       timeOffset: seconds,                       // where the track's own clock starts
   //       segments: [{
   //         url, range: null | { start, end },        // end is inclusive
   //         duration: seconds,
-  //         init: null | { url, range },             // fMP4/WebM initialization
+  //         init: null | { url, range, key },        // fMP4/WebM initialization
   //         key: null | { url, iv },                 // AES-128: iv is 32 hex digits
-  //         discontinuity: boolean
+  //         discontinuity: boolean,
+  //         optional: boolean                        // the track may end before it
   //       }]
   //     }]
   //   }
@@ -25,21 +27,26 @@
   const MIB = 1024 * 1024;
   const LIMITS = Object.freeze({
     MAX_URL_LENGTH: 16384,
-    MAX_PLAYLIST_BYTES: 2 * MIB,
+    MAX_PLAYLIST_BYTES: 8 * MIB,
     MAX_MANIFEST_BYTES: 4 * MIB,
     MAX_INDEX_BYTES: 4 * MIB,
     MAX_VARIANTS: 64,
     MAX_RENDITIONS: 64,
     MAX_SEGMENTS: 8000,
     MAX_DURATION_SECONDS: 4 * 60 * 60,
-    MAX_KEYS: 16,
+    MAX_KEYS: 1000,
     MAX_SEGMENT_BYTES: 64 * MIB,
+    // Parts of one track held ahead beyond the number of parallel requests.
+    MAX_READ_AHEAD_BYTES: 64 * MIB,
     MAX_OUTPUT_BYTES: 4 * 1024 * MIB,
     MAX_MEMORY_OUTPUT_BYTES: 512 * MIB,
     MAX_TRACKS: 2,
     FETCH_CONCURRENCY: 4,
     FETCH_RETRIES: 3,
-    FETCH_TIMEOUT_MS: 60 * 1000,
+    // Silence after which a request is given up and sent again.
+    FETCH_TIMEOUT_MS: 20 * 1000,
+    // How long a running download keeps asking for one part.
+    FETCH_PATIENCE_MS: 90 * 1000,
     MAX_CANDIDATES: 24,
     MAX_JOB_AGE_MS: 10 * 60 * 1000
   });
@@ -140,6 +147,22 @@
     return { url, range };
   }
 
+  // Tells initialization sections apart: equal ones share a name.
+  function initId(init) {
+    return init
+      ? [init.url, init.range ? `${init.range.start}-${init.range.end}` : "", init.key ? `${init.key.url} ${init.key.iv}` : ""].join("\n")
+      : "";
+  }
+
+  function validateKey(value) {
+    const url = resolveHttpUrl(value.url);
+    const iv = String(value.iv || "").toLowerCase();
+    if (!HEX_IV.test(iv)) {
+      fail("invalid", "An encrypted segment declares an invalid initialization vector.");
+    }
+    return Object.freeze({ url, iv });
+  }
+
   // Re-validates a plan from any producer (parser, another extension context,
   // or session storage) and enforces every size, count and duration limit.
   function validatePlan(plan) {
@@ -150,6 +173,16 @@
       fail("unsupported", "A stream download needs one video track and at most one separate audio track.");
     }
     const keyUrls = new Set();
+    const keyOf = (value) => {
+      const key = value == null ? null : validateKey(value);
+      if (key) {
+        keyUrls.add(key.url);
+        if (keyUrls.size > LIMITS.MAX_KEYS) {
+          fail("too-large", `The stream uses more than ${LIMITS.MAX_KEYS} encryption keys.`);
+        }
+      }
+      return key;
+    };
     let longest = 0;
     const tracks = plan.tracks.map((track) => {
       if (!track || !TRACK_TYPES.has(track.type)) {
@@ -173,39 +206,29 @@
         let init = null;
         if (segment.init != null) {
           const initLocator = validateLocator(segment.init, "A segment initialization section");
-          const initKey = `${initLocator.url}\n${initLocator.range ? `${initLocator.range.start}-${initLocator.range.end}` : ""}`;
+          const candidate = Object.freeze({ ...initLocator, key: keyOf(segment.init.key) });
+          const initKey = initId(candidate);
           init = inits.get(initKey);
           if (!init) {
-            init = Object.freeze(initLocator);
+            init = candidate;
             inits.set(initKey, init);
           }
-        }
-        let key = null;
-        if (segment.key != null) {
-          const keyUrl = resolveHttpUrl(segment.key.url);
-          const iv = String(segment.key.iv || "").toLowerCase();
-          if (!HEX_IV.test(iv)) {
-            fail("invalid", "An encrypted segment declares an invalid initialization vector.");
-          }
-          keyUrls.add(keyUrl);
-          if (keyUrls.size > LIMITS.MAX_KEYS) {
-            fail("too-large", `The stream uses more than ${LIMITS.MAX_KEYS} encryption keys.`);
-          }
-          key = Object.freeze({ url: keyUrl, iv });
         }
         return Object.freeze({
           url: locator.url,
           range: locator.range,
           duration: segmentDuration,
           init,
-          key,
-          discontinuity: Boolean(segment.discontinuity)
+          key: keyOf(segment.key),
+          discontinuity: Boolean(segment.discontinuity),
+          optional: Boolean(segment.optional)
         });
       });
       longest = Math.max(longest, duration);
       return Object.freeze({
         type: track.type,
         container: CONTAINERS.has(track.container) ? track.container : "unknown",
+        timeOffset: Math.max(0, finiteNumber(track.timeOffset, 0)),
         segments: Object.freeze(segments)
       });
     });
@@ -281,10 +304,34 @@
     return { bytes: Math.round(bandwidth * seconds / 8), exact: average > 0 };
   }
 
-  // A short, stable name for a stream address. Job records carry it instead
-  // of the address itself, which often contains an access token.
+  // Query parameters that carry a signature or its expiry date, and the ones
+  // a player adds to ask for the newest state of a live playlist. They change
+  // while the video stays the same; every other parameter may name the video.
+  const SIGNATURE_PARAMETER = /^(?:token|sig|signature|expires|expiry|hdnts|hdnea|hdntl|policy|key-pair-id|x-(?:amz|goog)-[a-z0-9-]+|_hls_[a-z]+)$/i;
+
+  // The address of a manifest without its signature: the same for every
+  // signed copy of one address.
+  function manifestAddress(url) {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (_error) {
+      return String(url || "");
+    }
+    const query = parsed.search.slice(1).split("&").filter((pair) => {
+      const equals = pair.indexOf("=");
+      const name = equals === -1 ? pair : pair.slice(0, equals);
+      // "e" is an expiry date only when it holds one: it can be an episode.
+      return !SIGNATURE_PARAMETER.test(name) && !/^e=\d{10,13}$/i.test(pair);
+    }).join("&");
+    return `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ""}`;
+  }
+
+  // A short, stable name for a stream, the same for every signed copy of its
+  // address. Job records carry it instead of the address itself, which often
+  // contains an access token.
   function streamKey(url) {
-    const text = String(url || "");
+    const text = manifestAddress(url);
     let left = 0x811c9dc5;
     let right = 0x01000193;
     for (let index = 0; index < text.length; index += 1) {
@@ -336,9 +383,10 @@
     return "";
   }
 
-  // Normalizes manifest candidates found on a page into a bounded, unique list.
+  // Normalizes manifest candidates found on a page into a bounded, unique
+  // list. Of several signed copies of one address the last, newest one is kept.
   function normalizeCandidates(values) {
-    const seen = new Set();
+    const seen = new Map();
     const result = [];
     for (const value of Array.isArray(values) ? values : []) {
       const rawUrl = typeof value === "string" ? value : value && value.url;
@@ -350,13 +398,17 @@
       }
       const declared = value && typeof value === "object" ? value.kind : "";
       const kind = declared === "hls" || declared === "dash" ? declared : manifestKind(url, value && value.mimeType);
-      if (!kind || seen.has(url)) {
+      if (!kind) {
         continue;
       }
-      seen.add(url);
-      result.push({ url, kind });
-      if (result.length >= LIMITS.MAX_CANDIDATES) {
-        break;
+      const address = manifestAddress(url);
+      const known = seen.get(address);
+      if (known) {
+        known.url = url;
+      } else if (result.length < LIMITS.MAX_CANDIDATES) {
+        const candidate = { url, kind };
+        seen.set(address, candidate);
+        result.push(candidate);
       }
     }
     return result;
@@ -405,7 +457,9 @@
   // The facts to show for one stream: its own, or else the page's.
   function mediaFor(media, url) {
     const page = normalizeMedia(media);
-    const own = page.items.find((item) => item.url === url) || {};
+    const address = manifestAddress(url);
+    const own = page.items.find((item) => item.url === url) ||
+      page.items.find((item) => manifestAddress(item.url) === address) || {};
     return {
       title: page.title,
       poster: own.poster || page.poster,
@@ -441,7 +495,9 @@
     finiteNumber,
     formatBytes,
     formatDuration,
+    initId,
     isHttpUrl,
+    manifestAddress,
     manifestKind,
     mediaFor,
     normalizeCandidates,

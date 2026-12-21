@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "__MSG_extensionName__",
-  "version": "1.37.0",
+  "version": "1.38.0",
   "description": "__MSG_extensionDescription__",
   "default_locale": "en",
   "permissions": [
@@ -82,7 +82,9 @@
       "shared/fapfolder.js",
       "shared/instagram.js",
       "shared/story-privacy.js",
+      "shared/picazor.js",
       "shared/youtube.js",
+      "shared/sites.js",
       "shared/filters.js",
       "shared/templates.js",
       "shared/tracker.js",

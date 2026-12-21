@@ -82,6 +82,7 @@ const empty = Queue.emptyState(BASE_TIME);
 assert.deepEqual(empty, {
   schemaVersion: 1,
   jobs: [],
+  hosts: {},
   history: [],
   stats: {
     lifetime: {
@@ -441,12 +442,12 @@ assert.equal(
 
 working = Queue.applyDownloadChange(working, 102, {
   state: { current: "interrupted" },
-  error: { current: "NETWORK_FAILED" },
+  error: { current: "SERVER_FORBIDDEN" },
   bytesReceived: { current: 25 },
   totalBytes: { current: 200 }
 }, { now: BASE_TIME + 9 });
 assert.equal(working.jobs[0].tasks[1].status, "interrupted");
-assert.equal(working.jobs[0].tasks[1].error, "NETWORK_FAILED");
+assert.equal(working.jobs[0].tasks[1].error, "SERVER_FORBIDDEN");
 assert.equal(working.stats.lifetime.interrupted, 1);
 assert.equal(working.history.length, 0, "A job with a queued task is not history yet");
 
@@ -596,6 +597,7 @@ const immutableTransitions = [
   () => Queue.cancelTask(immutableMixedQueue, "mixed-in_progress", immutableOptions),
   () => Queue.cancelTasks(immutableMixedQueue, ["mixed-in_progress", "mixed-queued"], immutableOptions),
   () => Queue.interruptTask(immutableMixedQueue, "mixed-in_progress", "Failure", immutableOptions),
+  () => Queue.interruptQueuedTasks(immutableMixedQueue, ["mixed-in_progress", "mixed-queued"], "Failure", immutableOptions),
   () => Queue.retryTask(immutableMixedQueue, "mixed-interrupted", immutableOptions),
   () => Queue.retryFailures(immutableMixedQueue, immutableOptions),
   () => Queue.markLedgerRecorded(immutableMixedQueue, ["mixed-complete"], immutableOptions),
@@ -751,6 +753,17 @@ startFailure = Queue.interruptTask(
 assert.equal(startFailure.jobs[0].tasks[0].status, "interrupted");
 assert.equal(startFailure.stats.lifetime.interrupted, 1);
 assert.match(startFailure.jobs[0].tasks[0].error, /rejected/);
+
+// Many waiting files can end in one step; files already started are left alone.
+{
+  const claimed = Queue.claimNextTasks(enqueue(Queue.emptyState(BASE_TIME), 4).state, { concurrency: 1, now: BASE_TIME + 1 });
+  const ids = claimed.state.jobs[0].tasks.map((task) => task.id);
+  const ended = Queue.interruptQueuedTasks(claimed.state, ids.slice(0, 3), "Expired", { now: BASE_TIME + 2 });
+  assert.deepEqual(ended.jobs[0].tasks.map((task) => task.status), ["starting", "interrupted", "interrupted", "queued"]);
+  assert.equal(ended.jobs[0].tasks[1].error, "Expired");
+  assert.equal(ended.stats.lifetime.interrupted, 2);
+  assert.equal(claimed.state.jobs[0].tasks[1].status, "queued", "The given state is not changed");
+}
 
 const cleared = Queue.clearCompleted(working, { now: BASE_TIME + 18 });
 assert.equal(cleared.removed, 3);
@@ -1040,7 +1053,19 @@ assert.equal(boundedHistory.stats.lifetime.enqueued, 107);
   paused = Queue.applyDownloadSnapshot(paused, {
     id: 7001, state: "interrupted", paused: false, error: "NETWORK_FAILED"
   }, { now: BASE_TIME + 6 });
-  assert.equal(paused.jobs[0].tasks[0].status, "interrupted");
+  // Firefox resumes even what the server cannot continue; that fails at once
+  // and is no failure of the file, which starts anew.
+  assert.equal(paused.jobs[0].tasks[0].status, "queued");
+  assert.equal(paused.jobs[0].tasks[0].downloadId, null);
+  assert.equal(paused.jobs[0].tasks[0].retryAt, 0);
+  assert.equal(paused.stats.lifetime.interrupted, 0);
+  const again = Queue.claimNextTasks(paused, { concurrency: 1, now: BASE_TIME + 7 });
+  paused = Queue.bindDownload(again.state, again.tasks[0].id, 7002, { now: BASE_TIME + 7 });
+  paused = Queue.applyDownloadSnapshot(paused, {
+    id: 7002, state: "interrupted", paused: false, error: "NETWORK_FAILED"
+  }, { now: BASE_TIME + 8 });
+  assert.equal(paused.jobs[0].tasks[0].status, "interrupted", "The second time it is one");
+  assert.equal(paused.stats.lifetime.interrupted, 1);
 }
 
 // Firefox download ids restart every browser session, so a new download can
@@ -1465,6 +1490,120 @@ assert.equal(boundedHistory.stats.lifetime.enqueued, 107);
   let later = Queue.applyDownloadSnapshot(cleared.state, { id: downloadIds.get("task-pending-0"), state: "complete" }, { now: BASE_TIME + 6 });
   later = Queue.cancelTask(later, "task-pending-1", { now: BASE_TIME + 7 });
   assert.deepEqual(later.history.map((item) => item.label), ["pending"]);
+}
+
+// A host whose files keep failing is held as a whole.
+{
+  let clock = BASE_TIME;
+  let downloads = 0;
+  const batch = (count, host) => Array.from({ length: count }, (_, index) => ({
+    url: `https://${host}/${index}.jpg`, filename: `${index}.jpg` }));
+  let state = Queue.enqueueBatch(Queue.emptyState(clock), batch(20, "slow.example"), { now: clock }).state;
+  const start = (concurrency = 2) => {
+    const claimed = Queue.claimNextTasks(state, { concurrency, now: clock });
+    state = claimed.state;
+    return claimed.tasks.map((task) => {
+      downloads += 1;
+      state = Queue.bindDownload(state, task.id, downloads, { now: clock, session: "session-1" });
+      return { id: downloads, taskId: task.id, url: task.url };
+    });
+  };
+  const end = (id, error) => {
+    state = Queue.applyDownloadSnapshot(state, error
+      ? { id, state: "interrupted", paused: false, error } : { id, state: "complete" }, { now: clock, autoRetry: true });
+  };
+  const counts = () => {
+    const summary = Queue.progressSummary(state, "", { now: clock });
+    return [summary.interrupted, summary.complete, summary.queued];
+  };
+
+  const [first, second] = start();
+  end(first.id, "SERVER_FAILED");
+  end(second.id, "NETWORK_TIMEOUT");
+  const [third, running] = start();
+  end(third.id, "SERVER_FAILED");
+  assert.equal(state.hosts["https://slow.example"].until, clock + 30000);
+  assert.deepEqual(start(), [], "The third file in a row holds the host");
+  end(running.id, "SERVER_FAILED");
+  assert.equal(state.hosts["https://slow.example"].until, clock + 30000, "Files that were already running do not prolong the wait");
+  assert.deepEqual(counts(), [0, 0, 20]);
+  assert.equal(Queue.nextRetryAt(state, { now: clock }), clock + 30000);
+
+  // Another host is not held.
+  state = Queue.enqueueBatch(state, batch(1, "fast.example"), { now: clock }).state;
+  const [other] = start();
+  assert.equal(other.url, "https://fast.example/0.jpg");
+  end(other.id, "");
+
+  // New files of the held host are tried at once.
+  const held = state;
+  state = Queue.enqueueBatch(state, batch(1, "slow.example"), { now: clock }).state;
+  assert.equal(start().length, 2);
+  state = held;
+
+  // The waits double up to five minutes. They survive storage, and one file
+  // is tried after each, always one that has not failed.
+  const waits = [];
+  for (let round = 0; round < 6; round += 1) {
+    state = Queue.hydrate(JSON.parse(JSON.stringify(state)), { now: clock });
+    const next = Queue.nextRetryAt(state, { now: clock });
+    waits.push((next - clock) / 1000);
+    clock = next;
+    const probes = start();
+    assert.equal(probes.length, 1, "One file decides");
+    assert.equal(probes[0].url, `https://slow.example/${4 + round}.jpg`);
+    assert.equal(Queue.nextRetryAt(state, { now: clock }), clock + Math.min(300, waits[round]) * 1000,
+      "If it takes longer than the wait, another file is tried");
+    end(probes[0].id, "SERVER_FAILED");
+    assert.equal(counts()[0], round < 5 ? 0 : 1);
+  }
+  assert.deepEqual(waits, [30, 60, 120, 240, 300, 300]);
+
+  // The waits are used up: every file is tried once more and fails for itself.
+  const free = start();
+  assert.equal(free.length, 2);
+  const beforeSuccess = state;
+  end(free[0].id, "SERVER_FAILED");
+  end(free[1].id, "NETWORK_FAILED");
+  assert.equal(counts()[0], 3);
+  // One that comes through ends all of it.
+  state = beforeSuccess;
+  end(free[0].id, "");
+  assert.deepEqual(state.hosts, {});
+  end(free[1].id, "NETWORK_FAILED");
+  assert.equal(counts()[0], 1);
+
+  // The last files of a host with nothing else to protect are retried and
+  // fail as ever; so does one broken file, however often it is tried.
+  state = Queue.enqueueBatch(Queue.emptyState(clock), batch(3, "broken.example"), { now: clock }).state;
+  for (let round = 0; round < 3; round += 1) {
+    for (const file of start(3)) {
+      end(file.id, "SERVER_FAILED");
+    }
+    clock += 30001;
+  }
+  assert.deepEqual(counts(), [3, 0, 0]);
+  assert.deepEqual(start(3), []);
+  assert.deepEqual(state.hosts, {}, "A host without waiting files is forgotten");
+  assert.deepEqual(Queue.hydrate({ schemaVersion: 1, jobs: [], hosts: {
+    "https://a.example": { failures: 99, holds: 99, until: "x", probe: "<b>" }, __proto__: { x: 1 }, "javascript:": {}, "https://b.example": 4
+  } }, { now: clock }).hosts, { "https://a.example": { failures: 3, holds: 7, until: 0, probe: "b" } });
+}
+
+// A file whose download is gone starts anew; a paused one when it is resumed.
+{
+  let state = Queue.enqueueBatch(Queue.emptyState(BASE_TIME), ["https://a.example/1.jpg", "https://a.example/2.jpg"], { now: BASE_TIME }).state;
+  const claimed = Queue.claimNextTasks(state, { concurrency: 2, now: BASE_TIME });
+  state = claimed.state;
+  claimed.tasks.forEach((task, index) => {
+    state = Queue.bindDownload(state, task.id, index + 1, { now: BASE_TIME, session: "session-1" });
+  });
+  const ids = claimed.tasks.map((task) => task.id);
+  state = Queue.setTaskPaused(state, ids[0], true, { now: BASE_TIME });
+  const released = Queue.releaseDownloads(state, ids, { now: BASE_TIME });
+  assert.deepEqual(released.jobs[0].tasks.map((task) => [task.status, task.downloadId, task.downloadSession, task.attempt]),
+    [["paused", null, "", 1], ["queued", null, "", 1]]);
+  assert.deepEqual(state.jobs[0].tasks.map((task) => task.downloadId), [1, 2], "The earlier state is not edited");
 }
 
 console.log("All durable download queue/history checks passed.");

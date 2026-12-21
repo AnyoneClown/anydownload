@@ -274,6 +274,71 @@ async function loadHistoryPage({ snapshot, tabs, windows, extension, downloads, 
 
 const SEARCH_DELAY_MS = 200;
 
+async function exerciseErrorsAndLateAnswers() {
+  const windowApis = { tabs: { getCurrent: async () => ({ incognito: false }) }, windows: {}, downloads: {} };
+  const flush = async () => { for (let index = 0; index < 6; index += 1) await new Promise(setImmediate); };
+  const job = (revision, status, counts) => ({ id: "j1", label: "Batch", folder: "x", status, createdAt: 1700000000000, historyOnly: false, revision,
+    counts: { total: 1, complete: 0, failed: 0, cancelled: 0, pending: 0, ...counts },
+    tasks: [{ id: "t1", filename: "a.jpg", status, bytesReceived: 0, totalBytes: 0 }] });
+
+  const failed = { ok: true, revision: "R1", snapshot: emptySnapshot({ summary: { total: 1, failed: 1 }, jobs: [job("a", "failed", { failed: 1 })] }) };
+  let unreachable = false;
+  const page = await loadHistoryPage({ ...windowApis, respond: (message) => {
+    if (message.type === "DOWNLOAD_QUEUE_ACTION") return { ok: false, error: "The queue is full." };
+    if (unreachable) throw new Error("The background did not answer.");
+    return failed;
+  } });
+  const banner = page.document.getElementById("error-banner");
+  await page.document.getElementById("retry-failed-button").dispatch("click");
+  assert.equal(banner.textContent, "The queue is full.");
+  await page.runTimers(4000);
+  assert.equal(banner.hidden, false, "A background poll keeps the error of an action");
+  assert.equal(banner.textContent, "The queue is full.");
+  await page.document.getElementById("refresh-button").dispatch("click");
+  assert.equal(banner.hidden, true, "A manual refresh clears it");
+  unreachable = true;
+  await page.runTimers(4000);
+  assert.equal(banner.textContent, "The background did not answer.");
+  unreachable = false;
+  await page.runTimers(4000);
+  assert.equal(banner.hidden, true, "The next successful poll takes back a poll's own error");
+
+  // The answer to a poll arrives after the user paused the queue.
+  const queue = (revision, jobRevision, status) => ({ ok: true, revision,
+    snapshot: emptySnapshot({ summary: { total: 1, [status === "paused" ? "paused" : "active"]: 1 }, jobs: [job(jobRevision, status, { pending: 1 })] }) });
+  for (const late of [{ ok: true, unchanged: true, revision: "R1" }, queue("R2", "b", "in_progress")]) {
+    let state = queue("R1", "a", "in_progress");
+    let held = null;
+    const busy = await loadHistoryPage({ ...windowApis, respond: async (message) => {
+      if (message.type === "DOWNLOAD_QUEUE_ACTION") {
+        state = queue("R3", "c", "paused");
+        return state;
+      }
+      if (held) {
+        await held;
+        return late;
+      }
+      return state;
+    } });
+    const get = (id) => busy.document.getElementById(id);
+    let release;
+    held = new Promise((resolve) => { release = resolve; });
+    const poll = busy.runTimers(1000);
+    await flush();
+    await get("pause-all-button").dispatch("click");
+    held = null;
+    release();
+    await poll;
+    await flush();
+    assert.equal(get("error-banner").hidden, true, "A late answer to an earlier poll is no error");
+    assert.equal(get("resume-all-button").hidden, false, "A late answer does not bring back the state before the action");
+    assert.equal(get("pause-all-button").hidden, true);
+    await busy.runTimers(1000);
+    assert.equal(get("resume-all-button").hidden, false, "Polling goes on");
+    assert.ok(busy.timers.size > 0);
+  }
+}
+
 async function exercisePrivateContextAndStats() {
   let windowLookupCount = 0;
   const snapshot = emptySnapshot({
@@ -1224,7 +1289,7 @@ async function exerciseStreamingDownloads() {
   // Started from the media manager: the background page downloads it.
   const background = StreamJobs.normalizeJob({
     ...base, id: "background-job-0001", title: "A talk", state: "downloading", bytes: 1048576, partsDone: 1, partsTotal: 10,
-    createdAt: now - 60000, updatedAt: now
+    waiting: true, createdAt: now - 60000, updatedAt: now
   });
   const saved = StreamJobs.normalizeJob({
     ...base, id: "saved-job-0001", state: "complete", filename: "A lecture 720p.mp4", bytes: 5242880,
@@ -1267,6 +1332,7 @@ async function exerciseStreamingDownloads() {
   assert.deepEqual(text(runningCard, "status-pill in_progress"), ["Downloading"]);
   assert.deepEqual(text(runningCard, "job-count"), ["37%"], "Progress is a share of the video, not a number of parts");
   assert.deepEqual(text(runningCard, "job-left"), ["0:08 left"]);
+  assert.deepEqual(text(backgroundCard, "job-left"), ["Waiting for the network…"]);
   assert.deepEqual(text(runningCard, "job-duration"), ["0:36 / 1:36"]);
   assert.deepEqual(text(runningCard, "job-size"), ["27.1 MiB received"]);
   assert.deepEqual(text(runningCard, "history-note"), ["Keep the Streaming video tab open until the video is saved."]);
@@ -1352,6 +1418,7 @@ Promise.resolve()
   .then(exercisePagedFileLists)
   .then(exerciseStreamChangeWithUnchangedQueue)
   .then(exerciseDownloadsApiFailures)
+  .then(exerciseErrorsAndLateAnswers)
   .then(exerciseFileFiltersAndLiveFocus)
   .then(exerciseAutomaticRetryRows)
   .then(exerciseDownloadSettingsPanel)

@@ -22,6 +22,15 @@
   const AUTO_RETRY_LIMIT = 2;
   const AUTO_RETRY_DELAYS_MS = Object.freeze([5000, 30000]);
   const MAX_AUTO_RETRY_DELAY_MS = 30000;
+  // A host that fails this many different files in a row, while none comes
+  // through, is down or limits requests: its other files wait instead of
+  // failing one by one. After each wait one file is tried. The waits double
+  // from half a minute to five minutes; when the last one ends the same way,
+  // every remaining file is tried once and fails on its own answer.
+  const HOST_HOLD_FAILURES = 3;
+  const HOST_HOLD_DELAY_MS = 30000;
+  const MAX_HOST_HOLD_DELAY_MS = 300000;
+  const HOST_HOLD_LIMIT = 6;
   const COMPLETION_NOTICE_MIN_TASKS = 2;
   // Interruptions that a later attempt can plausibly fix. User cancellation,
   // file and disk errors and permanent server answers are never retried.
@@ -188,6 +197,7 @@
     return markNormalizedState({
       schemaVersion: SCHEMA_VERSION,
       jobs: [],
+      hosts: {},
       history: [],
       stats: {
         lifetime: emptyCounter(),
@@ -267,7 +277,22 @@
     return typeof value === "string" && TRANSIENT_ERRORS.has(value);
   }
 
-  function retryDelayRemaining(task, input) {
+  // The origin a file is downloaded from; empty for data: and blob: addresses.
+  function taskHost(task) {
+    const origin = /^https?:\/\/[^/]+/.exec(String(read(task, "url", "")));
+    return origin ? origin[0] : "";
+  }
+
+  function hostHoldActive(hold) {
+    return Boolean(hold) && hold.holds > 0 && hold.holds <= HOST_HOLD_LIMIT;
+  }
+
+  function hostHoldDelay(hold) {
+    return Math.min(MAX_HOST_HOLD_DELAY_MS, HOST_HOLD_DELAY_MS * 2 ** (hold.holds - 1));
+  }
+
+  // With `state`, a hold on the task's host counts too (see HOST_HOLD_FAILURES).
+  function retryDelayRemaining(task, input, state) {
     // Milliseconds a queued task still has to wait for its automatic retry.
     // A retry time further away than the longest delay can only come from a
     // clock change or damaged data, so it counts as due instead of stranding
@@ -275,12 +300,74 @@
     if (read(task, "status", "") !== "queued") {
       return 0;
     }
+    const now = resolveNow(input);
     const retryAt = finiteInteger(read(task, "retryAt", 0), 0, Number.MAX_SAFE_INTEGER);
-    if (!retryAt) {
-      return 0;
+    const own = retryAt - now;
+    const hold = state && state.hosts ? state.hosts[taskHost(task)] : null;
+    const host = hostHoldActive(hold) ? hold.until - now : 0;
+    return Math.max(
+      own > 0 && own <= MAX_AUTO_RETRY_DELAY_MS ? own : 0,
+      host > 0 && host <= MAX_HOST_HOLD_DELAY_MS ? host : 0
+    );
+  }
+
+  // A file of this host that waits and has not been tried since it was queued.
+  // Only such files make a hold worthwhile.
+  function hostHasUntriedTask(state, host) {
+    return state.jobs.some((job) => job.tasks.some((task) =>
+      task.status === "queued" && !task.retryAt && taskHost(task) === host));
+  }
+
+  function liftHostHold(state, task) {
+    const host = taskHost(task);
+    if (state.hosts[host]) {
+      state.hosts = { ...state.hosts };
+      delete state.hosts[host];
     }
-    const remaining = retryAt - resolveNow(input);
-    return remaining > 0 && remaining <= MAX_AUTO_RETRY_DELAY_MS ? remaining : 0;
+  }
+
+  // Counts a transient failure against the file's host. Answers "wait" when the
+  // file waits with the others of a held host, "fail" when the waits of that
+  // host are used up, and "" when the file's own retries decide.
+  function noteHostFailure(state, task, now) {
+    const host = taskHost(task);
+    if (!host) {
+      return "";
+    }
+    const hold = { failures: 0, holds: 0, until: 0, probe: "", ...state.hosts[host] };
+    if (hold.holds > HOST_HOLD_LIMIT) {
+      return "fail";
+    }
+    // Retries of one broken file say nothing about its host.
+    hold.failures += task.autoRetries ? 0 : 1;
+    const held = hold.failures >= HOST_HOLD_FAILURES;
+    if (held && !hostHasUntriedTask(state, host)) {
+      liftHostHold(state, task);
+      return "";
+    }
+    // Files that were already running when the hold began do not prolong it.
+    if (held && (!hold.holds || hold.probe === task.id)) {
+      hold.holds += 1;
+      hold.probe = "";
+      hold.until = now + hostHoldDelay(hold);
+    }
+    state.hosts = { ...state.hosts, [host]: hold };
+    return hold.holds > HOST_HOLD_LIMIT ? "fail" : held ? "wait" : "";
+  }
+
+  function normalizeHosts(value) {
+    const hosts = {};
+    for (const [host, hold] of isRecord(value) ? Object.entries(value).slice(0, MAX_STORED_JOBS) : []) {
+      if (/^https?:\/\/./.test(host) && isRecord(hold)) {
+        hosts[host] = {
+          failures: finiteInteger(read(hold, "failures", 0), 0, HOST_HOLD_FAILURES),
+          holds: finiteInteger(read(hold, "holds", 0), 0, HOST_HOLD_LIMIT + 1),
+          until: finiteInteger(read(hold, "until", 0), 0, Number.MAX_SAFE_INTEGER),
+          probe: safeId(read(hold, "probe", ""))
+        };
+      }
+    }
+    return hosts;
   }
 
   function normalizeTask(value, jobId, fallbackNow, usedTaskIds, recoverInFlight, now) {
@@ -340,6 +427,7 @@
       recordedAttempt,
       autoRetries: finiteInteger(read(value, "autoRetries", 0), 0, AUTO_RETRY_LIMIT),
       retryAt,
+      ...(read(value, "resumed", false) === true && downloadId !== null ? { resumed: true } : {}),
       needsReconciliation: Boolean(read(value, "needsReconciliation", false)) &&
         TERMINAL_STATUSES.has(status) && downloadId !== null,
       bytesReceived: totalBytes > 0 ? Math.min(bytesReceived, totalBytes) : bytesReceived,
@@ -576,7 +664,9 @@
     } else {
       stats = rebuildStats(jobs, currentDay);
     }
-    return markNormalizedState({ schemaVersion: SCHEMA_VERSION, jobs, history, stats });
+    return markNormalizedState({
+      schemaVersion: SCHEMA_VERSION, jobs, hosts: normalizeHosts(read(rawState, "hosts", null)), history, stats
+    });
   }
 
   function cloneNormalizedState(state, now, selectTask) {
@@ -597,6 +687,8 @@
         }
         return tasks === job.tasks ? job : { ...job, tasks };
       }),
+      // Replaced, never edited in place, so states can share it.
+      hosts: state.hosts,
       history: state.history.map((item) => ({ ...item })),
       stats: {
         lifetime: { ...state.stats.lifetime },
@@ -736,6 +828,8 @@
       updatedAt: now,
       completedAt: 0
     }));
+    // New files are tried at once, not after the wait of an earlier batch.
+    tasks.forEach((task) => liftHostHold(state, task));
     state.jobs.push({
       id: jobId,
       label: boundedString(read(options, "label", "Download"), MAX_LABEL_LENGTH, "Download"),
@@ -845,27 +939,48 @@
       }
     }
     let available = Math.max(0, requested - active);
-    let toClone = available;
-    // A task that waits for its automatic retry stays queued but is not due.
-    const claimable = (task) => task.status === "queued" && !retryDelayRemaining(task, now);
-    const state = cloneState(source, now, (task) => {
-      if (toClone && claimable(task)) {
-        toClone -= 1;
-        return true;
+    // A task that waits for its automatic retry, or whose host is held, stays
+    // queued but is not due.
+    let hosts = source.hosts;
+    for (const host of Object.keys(hosts)) {
+      if (!source.jobs.some((job) => job.tasks.some((task) =>
+        !TERMINAL_STATUSES.has(task.status) && taskHost(task) === host))) {
+        hosts = { ...hosts };
+        delete hosts[host];
       }
-      return false;
-    });
-    const tasks = [];
-    for (const job of state.jobs) {
-      if (!available) {
-        break;
-      }
-      let jobChanged = false;
+    }
+    const holding = Object.keys(hosts).length > 0;
+    const claimed = new Set();
+    for (const job of source.jobs) {
       for (const task of job.tasks) {
         if (!available) {
           break;
         }
-        if (!claimable(task)) {
+        if (task.status !== "queued" || retryDelayRemaining(task, now, holding ? { hosts } : null)) {
+          continue;
+        }
+        const host = holding ? taskHost(task) : "";
+        const hold = hosts[host];
+        if (hostHoldActive(hold)) {
+          // The wait is over: one file decides, one that has not failed yet if
+          // there is any. The others wait on; if this file takes longer than
+          // the wait, one more starts.
+          if (task.retryAt && hostHasUntriedTask(source, host)) {
+            continue;
+          }
+          hosts = { ...hosts, [host]: { ...hold, probe: task.id, until: now + hostHoldDelay(hold) } };
+        }
+        claimed.add(task.id);
+        available -= 1;
+      }
+    }
+    const state = cloneState(source, now, (task) => claimed.has(task.id));
+    state.hosts = hosts;
+    const tasks = [];
+    for (const job of state.jobs) {
+      let jobChanged = false;
+      for (const task of claimed.size ? job.tasks : []) {
+        if (!claimed.has(task.id)) {
           continue;
         }
         task.status = "starting";
@@ -884,7 +999,6 @@
           saveAs: job.saveAs,
           attempt: task.attempt
         });
-        available -= 1;
       }
       if (jobChanged) {
         job.status = deriveJobStatus(job.tasks);
@@ -936,6 +1050,31 @@
     found.task.needsReconciliation = false;
     found.task.updatedAt = now;
     refreshJob(state, found.job, now);
+    return state;
+  }
+
+  // Detaches files from downloads that Firefox cannot go on with, so their next
+  // start is a new download. A paused file stays paused; the others are queued.
+  function releaseDownloads(inputState, taskIds, options) {
+    const now = resolveNow(read(options, "now", undefined));
+    const ids = new Set(taskIds);
+    const selected = (task) => ids.has(task.id) && task.downloadId !== null && !TERMINAL_STATUSES.has(task.status);
+    const state = cloneState(inputState, now, selected);
+    for (const job of state.jobs) {
+      const tasks = job.tasks.filter(selected);
+      for (const task of tasks) {
+        task.status = task.status === "paused" ? "paused" : "queued";
+        task.downloadId = null;
+        task.downloadSession = "";
+        task.bytesReceived = 0;
+        task.totalBytes = 0;
+        delete task.resumed;
+        task.updatedAt = now;
+      }
+      if (tasks.length) {
+        refreshJob(state, job, now);
+      }
+    }
     return state;
   }
 
@@ -1095,21 +1234,21 @@
     return true;
   }
 
-  function scheduleAutomaticRetry(task, now) {
-    if (
-      task.status !== "interrupted"
-      || task.autoRetries >= AUTO_RETRY_LIMIT
-      || !isTransientError(task.error)
-    ) {
+  function scheduleAutomaticRetry(state, task, now) {
+    if (task.status !== "interrupted" || !isTransientError(task.error)) {
       return false;
     }
+    const hold = noteHostFailure(state, task, now);
     const reason = task.error;
     const used = task.autoRetries;
-    if (!resetTaskForRetry(task, now)) {
+    if (hold === "fail" || (!hold && used >= AUTO_RETRY_LIMIT) || !resetTaskForRetry(task, now)) {
       return false;
     }
-    task.autoRetries = used + 1;
-    task.retryAt = now + AUTO_RETRY_DELAYS_MS[Math.min(used, AUTO_RETRY_DELAYS_MS.length - 1)];
+    // Waiting for its host uses up none of the file's own retries.
+    task.autoRetries = hold ? used : used + 1;
+    task.retryAt = hold
+      ? now
+      : now + AUTO_RETRY_DELAYS_MS[Math.min(used, AUTO_RETRY_DELAYS_MS.length - 1)];
     // Keep the reason visible while the task waits; claiming it clears it.
     task.error = reason;
     return true;
@@ -1138,6 +1277,16 @@
     task.error = pausedInFirefox
       ? task.error
       : boundedString(read(snapshot, "error", task.error), MAX_ERROR_LENGTH, task.error);
+    if (snapshotState === "interrupted" && task.resumed && isTransientError(task.error)) {
+      // Firefox also resumes a file whose server cannot go on from the middle
+      // (after a pause or when the computer wakes up), and that fails at once.
+      // The file starts anew, which is no failure of its own.
+      const used = task.autoRetries;
+      if (resetTaskForRetry(task, now)) {
+        task.autoRetries = used;
+        return true;
+      }
+    }
     if (snapshotState === "complete") {
       task.status = "complete";
       if (task.totalBytes > 0) {
@@ -1150,7 +1299,15 @@
     } else if (pausedValue === true) {
       task.status = "paused";
     } else if (pausedValue === false || snapshotState === "in_progress") {
+      if (task.status === "paused") {
+        task.resumed = true;
+      }
       task.status = "in_progress";
+    }
+    if (task.status === "complete" || (task.status === "interrupted" &&
+      task.error.startsWith("SERVER_") && !isTransientError(task.error))) {
+      // The host answers, so nothing has to wait for it.
+      liftHostHold(state, task);
     }
     task.needsReconciliation = TERMINAL_STATUSES.has(task.status) && !reconciled;
     task.updatedAt = now;
@@ -1159,7 +1316,7 @@
       // The failed attempt is already counted. A transient interruption puts
       // the task back in the queue with a persisted retry time instead of
       // leaving a failure the user has to retry by hand.
-      scheduleAutomaticRetry(task, now);
+      scheduleAutomaticRetry(state, task, now);
     }
     return true;
   }
@@ -1359,6 +1516,14 @@
     });
   }
 
+  function resumeTask(state, task) {
+    task.status = task.downloadId === null ? "queued" : "in_progress";
+    if (task.downloadId !== null) {
+      task.resumed = true;
+    }
+    liftHostHold(state, task);
+  }
+
   function setTaskPaused(inputState, taskId, paused, options) {
     const now = resolveNow(read(options, "now", undefined));
     const safeTaskId = safeId(taskId);
@@ -1370,7 +1535,7 @@
     if (paused && ["queued", "starting", "in_progress"].includes(found.task.status)) {
       found.task.status = "paused";
     } else if (!paused && found.task.status === "paused") {
-      found.task.status = found.task.downloadId === null ? "queued" : "in_progress";
+      resumeTask(state, found.task);
     }
     found.task.updatedAt = now;
     refreshJob(state, found.job, now);
@@ -1395,7 +1560,7 @@
         if (paused && ["queued", "starting", "in_progress"].includes(task.status)) {
           task.status = "paused";
         } else if (!paused && task.status === "paused") {
-          task.status = task.downloadId === null ? "queued" : "in_progress";
+          resumeTask(state, task);
         } else {
           continue;
         }
@@ -1485,6 +1650,32 @@
     return state;
   }
 
+  // Ends every waiting task whose id is in `taskIds` with the same error, in
+  // one step however many there are.
+  function interruptQueuedTasks(inputState, taskIds, error, options) {
+    const now = resolveNow(read(options, "now", undefined));
+    const ids = new Set(taskIds);
+    const selected = (task) => ids.has(task.id) && task.status === "queued";
+    const state = cloneState(inputState, now, selected);
+    const message = boundedString(error, MAX_ERROR_LENGTH, "Download failed to start.");
+    for (const job of state.jobs) {
+      const tasks = job.tasks.filter(selected);
+      for (const task of tasks) {
+        task.status = "interrupted";
+        task.retryAt = 0;
+        task.needsReconciliation = false;
+        task.error = message;
+        task.updatedAt = now;
+        task.completedAt = now;
+        recordOutcome(state, task, now);
+      }
+      if (tasks.length) {
+        refreshJob(state, job, now);
+      }
+    }
+    return state;
+  }
+
   function resetTaskForRetry(task, now) {
     // Attempt numbers are the idempotency key used by recordOutcome. Once the
     // bounded counter is exhausted, refusing another retry is safer than
@@ -1500,6 +1691,7 @@
     task.autoRetries = 0;
     task.retryAt = 0;
     task.needsReconciliation = false;
+    delete task.resumed;
     task.bytesReceived = 0;
     task.totalBytes = 0;
     task.error = "";
@@ -1531,6 +1723,7 @@
         if (!resetTaskForRetry(task, now)) {
           continue;
         }
+        liftHostHold(state, task);
         retried += 1;
         jobRetried += 1;
       }
@@ -1550,6 +1743,9 @@
     const state = cloneState(inputState, now, (task) => task.id === safeTaskId);
     const found = locateTask(state, safeTaskId);
     const includeCancelled = read(options, "includeCancelled", false) === true;
+    if (found) {
+      liftHostHold(state, found.task);
+    }
     if (found && found.task.status === "queued" && found.task.retryAt > 0) {
       // "Retry now" for a task that waits for its automatic retry: only the
       // delay is dropped, the attempt and the retry budget stay as they are.
@@ -1625,12 +1821,13 @@
       ? inputState
       : hydrate(inputState, { now, recoverInFlight: false });
     let earliest = 0;
+    const holding = Object.keys(state.hosts).length > 0;
     for (const job of state.jobs) {
       if (TERMINAL_STATUSES.has(job.status)) {
         continue;
       }
       for (const task of job.tasks) {
-        const remaining = retryDelayRemaining(task, now);
+        const remaining = retryDelayRemaining(task, now, holding ? state : null);
         if (remaining && (!earliest || now + remaining < earliest)) {
           earliest = now + remaining;
         }
@@ -1771,6 +1968,7 @@
     enqueueBatch,
     claimNextTasks,
     bindDownload,
+    releaseDownloads,
     applyDownloadChange,
     applyDownloadSnapshot,
     applyDownloadSnapshots,
@@ -1780,6 +1978,7 @@
     cancelTask,
     cancelTasks,
     interruptTask,
+    interruptQueuedTasks,
     retryTask,
     retryFailures,
     clearCompleted,

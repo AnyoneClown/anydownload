@@ -7,6 +7,8 @@
   let busy = false;
   let activeAction = "";
   let refreshing = false;
+  // The status changed while an answer or an action was on its way.
+  let refreshPending = false;
   let loaded = false;
   let loadFailed = false;
   let waitingPermission = false;
@@ -92,7 +94,8 @@
   }
 
   async function refresh(initial = false) {
-    if (busy || refreshing) return;
+    if (busy || refreshing) { refreshPending = true; return; }
+    refreshPending = false;
     refreshing = true;
     elements["refresh-button"].disabled = true;
     elements["refresh-button"].setAttribute("aria-busy", "true");
@@ -115,6 +118,7 @@
       elements["sync-card"].hidden = false;
       elements["sync-content"].hidden = false;
       render();
+      if (refreshPending && !busy) await refresh();
     }
   }
 
@@ -170,6 +174,7 @@
       waitingPermission = false;
       activeAction = "";
       render();
+      if (refreshPending) await refresh();
     }
   }
 
@@ -189,9 +194,6 @@
     }
     elements["refresh-button"].addEventListener("click", () => refresh());
     elements["auto-button"].addEventListener("click", () => act(status.autoSync === false ? "resume" : "pause"));
-    ready = true;
-    await refresh(true);
-    render();
     globalThis.addEventListener("focus", () => refresh());
     // Every status change is written to storage, so the page does not poll the
     // background; the timer only keeps "N min ago" current.
@@ -205,6 +207,9 @@
         area === "session" && Object.keys(changes).some((key) => key.startsWith("cloudLogin"))) refresh();
     });
     for (const event of [browser.permissions.onAdded, browser.permissions.onRemoved]) event?.addListener(() => refresh());
+    ready = true;
+    await refresh(true);
+    render();
   }
 
   document.addEventListener("DOMContentLoaded", () => {

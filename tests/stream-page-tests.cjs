@@ -102,13 +102,13 @@ const plan = Streams.validatePlan({
     type: "muxed",
     segments: [
       { url: "https://a.cdn.example/1.m4s", range: null, duration: 2, init: { url: "https://init.example/i.mp4", range: null }, key: { url: "https://keys.example/k", iv: "0".repeat(32) } },
-      { url: "https://b.cdn.example/2.m4s", range: null, duration: 2, init: { url: "https://init.example/i.mp4", range: null }, key: null }
+      { url: "https://b.cdn.example/2.m4s", range: null, duration: 2, init: { url: "https://init.example/i.mp4", range: null, key: { url: "https://init-keys.example/k", iv: "0".repeat(32) } }, key: null }
     ]
   }]
 });
 assert.deepEqual(
   StreamPage.planUrls(plan).sort(),
-  ["https://a.cdn.example/", "https://b.cdn.example/", "https://init.example/", "https://keys.example/"]
+  ["https://a.cdn.example/", "https://b.cdn.example/", "https://init-keys.example/", "https://init.example/", "https://keys.example/"]
 );
 
 // --- File names --------------------------------------------------------------------
@@ -372,6 +372,61 @@ function fakeFetcher(files) {
     items: [{ url: "https://site.example/video/master.m3u8", poster: "", durationSeconds: 0, width: 0, height: 0 }]
   }, "A video without a poster has none: the page's address is not a picture");
   assert.deepEqual(detected.media, { title: "", poster: "", durationSeconds: 0, items: [] }, "A document that cannot be asked keeps the streams it found");
+
+  // --- The page's list of videos -------------------------------------------------------
+
+  // A page signs the addresses of its streams again and again: the list
+  // behind a quality is recognised all the same, and another scan renews the
+  // address of a known video instead of listing it twice.
+  function fakeNode() {
+    const node = {
+      dataset: {}, listeners: {}, hidden: false, disabled: false, value: "", textContent: "", className: "",
+      append() {}, prepend() {}, replaceChildren() {}, remove() {}, setAttribute() {}, removeAttribute() {}, hasAttribute: () => true,
+      addEventListener: (name, listener) => { node.listeners[name] = listener; }
+    };
+    return node;
+  }
+  const FILM = "https://cdn.example/film";
+  const nodes = new Map();
+  const readAddresses = [];
+  const signedList = (token) => [{ url: `${FILM}/master.m3u8?token=${token}`, kind: "hls" }, { url: `${FILM}/high.m3u8?token=p${token}`, kind: "hls" }];
+  const listPage = await StreamPage.initializeStreamPage({
+    browser: {
+      storage: { session: {
+        get: async (key) => ({ [key]: { createdAt: Date.now(), incognito: false, tabId: 5, pageUrl: "https://site.example/watch", candidates: signedList(1) } }),
+        remove: async () => undefined
+      } },
+      permissions: { contains: async () => true },
+      scripting: { executeScript: async () => [{ result: { topFrame: true, pageUrl: "https://site.example/watch", candidates: signedList(2) } }] }
+    },
+    document: {
+      title: "Streaming video",
+      createElement: fakeNode,
+      getElementById: (id) => nodes.get(id) || nodes.set(id, fakeNode()).get(id)
+    },
+    location: { href: "moz-extension://id/stream/stream.html?job=11111111-2222-3333" },
+    navigator: {},
+    window: {
+      fetch: async (url) => {
+        readAddresses.push(url);
+        return new Response(url.includes("master")
+          ? "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nhigh.m3u8?token=server\n"
+          : "#EXTM3U\n#EXTINF:4,\ns1.ts\n#EXT-X-ENDLIST\n");
+      }
+    }
+  });
+  const listed = () => listPage.state.sources.map((source) => [source.url, source.state, source.covered]);
+  assert.deepEqual(listed(), [[`${FILM}/master.m3u8?token=1`, "ready", false], [`${FILM}/high.m3u8?token=p1`, "ready", true]]);
+  readAddresses.length = 0;
+  await nodes.get("rescan-button").listeners.click();
+  // The list of qualities, its best quality and that quality on its own.
+  for (let turn = 0; turn < 400 && (readAddresses.length < 3 || listPage.state.sources.some((source) => source.state !== "ready")); turn += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  assert.deepEqual(listed(), [[`${FILM}/master.m3u8?token=2`, "ready", false], [`${FILM}/high.m3u8?token=p2`, "ready", true]]);
+  assert.equal(readAddresses.includes(`${FILM}/master.m3u8?token=2`), true, "The new address is read: the old one may have expired");
+  assert.equal(listPage.addSource({ url: `${FILM}/master.m3u8?token=2`, kind: "hls" }), null, "Nothing new is not read again");
+  assert.equal(listPage.addSource({ url: `${FILM}/master.m3u8?token=3`, kind: "hls", manual: true }).manual, true, "A pasted address is taken as it is");
 
   // --- Scratch file cleanup ----------------------------------------------------------
 

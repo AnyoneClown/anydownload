@@ -7,14 +7,29 @@
   const MAX_HTTP_URL_LENGTH = 16384;
   const MAX_DATA_URL_LENGTH = 500000;
   const RESERVED_WINDOWS_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
-  const UNSAFE_FILENAME_CHARACTERS = /[\u0000-\u001f\u007f<>:"/\\|?*]/g;
-  const BIDI_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/g;
+  const UNSAFE_FILENAME_CHARACTERS = /[\u0000-\u001f\u007f-\u009f<>:"/\\|?*]/g;
+  // Firefox refuses a download whose name has an invisible character, such as
+  // the joiner inside many emoji, or half of a surrogate pair.
+  const INVISIBLE_CHARACTERS = /[\p{Cf}\p{Cs}]/gu;
+  // It refuses files and folders that end like a shortcut, too. A home
+  // server is often called something.local.
+  const REFUSED_EXTENSION = /\.(lnk|local|scf|url|desktop)$/i;
+  const MAX_FILENAME_LENGTH = 100;
+  // Most file systems allow 255 bytes in a name; 100 CJK characters take 300.
+  // The rest is for what Firefox adds: "(1)" to a name that is taken, and
+  // ".part" while the file is downloaded.
+  const MAX_FILENAME_BYTES = 240;
+  // An archive is named after its folder, with "-part-001.zip" added.
+  const MAX_FOLDER_NAME_BYTES = 220;
   const IMAGE_EXTENSIONS = new Set([
     "apng",
     "avif",
     "bmp",
     "gif",
+    "heic",
+    "heif",
     "ico",
+    "jfif",
     "jpeg",
     "jpg",
     "jxl",
@@ -39,7 +54,10 @@
     "image/avif": "avif",
     "image/bmp": "bmp",
     "image/gif": "gif",
+    "image/heic": "heic",
+    "image/heif": "heif",
     "image/jpeg": "jpg",
+    "image/jxl": "jxl",
     "image/png": "png",
     "image/svg+xml": "svg",
     "image/tiff": "tiff",
@@ -81,9 +99,39 @@
     return truncated;
   }
 
+  function utf8Length(value) {
+    let bytes = 0;
+    for (const character of value) {
+      const point = character.codePointAt(0);
+      bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+    }
+    return bytes;
+  }
+
+  // Shortens `stem` so that it and `tail` fit in one name, by length and by
+  // UTF-8 bytes, without splitting a character.
+  function fitStem(stem, tail, maximumBytes) {
+    let fitted = truncateWithoutSplittingSurrogate(stem, Math.max(1, MAX_FILENAME_LENGTH - tail.length));
+    const budget = (maximumBytes || MAX_FILENAME_BYTES) - utf8Length(tail);
+    // A UTF-16 code unit takes at most 3 bytes.
+    if (fitted.length * 3 > budget && utf8Length(fitted) > budget) {
+      let bytes = 0;
+      let end = 0;
+      for (const character of fitted) {
+        bytes += utf8Length(character);
+        if (bytes > budget) {
+          break;
+        }
+        end += character.length;
+      }
+      fitted = fitted.slice(0, end);
+    }
+    return fitted;
+  }
+
   function cleanPathSegment(value) {
     let safe = normalizeText(value)
-      .replace(BIDI_CONTROLS, "")
+      .replace(INVISIBLE_CHARACTERS, "")
       .replace(UNSAFE_FILENAME_CHARACTERS, "_")
       .replace(/\s+/g, " ")
       .trim()
@@ -97,8 +145,9 @@
   }
 
   function sanitizePathSegment(value, fallback) {
-    const safe = truncateWithoutSplittingSurrogate(cleanPathSegment(value), 100)
-      .replace(/[. ]+$/g, "");
+    const safe = fitStem(cleanPathSegment(value), "", MAX_FOLDER_NAME_BYTES)
+      .replace(/[. ]+$/g, "")
+      .replace(REFUSED_EXTENSION, "_$1");
     return safe || fallback || "";
   }
 
@@ -206,11 +255,8 @@
       ? safe.slice(-(extensionName.length + 1))
       : "";
     const stem = extension ? safe.slice(0, -extension.length) : safe;
-    const maximumStemLength = Math.max(1, 100 - extension.length);
-    const truncatedStem = truncateWithoutSplittingSurrogate(stem, maximumStemLength)
-      .replace(/[. ]+$/g, "");
-    const candidate = `${truncatedStem || "image"}${extension}`;
-    return truncateWithoutSplittingSurrogate(candidate, 100).replace(/[. ]+$/g, "") || "image";
+    const truncatedStem = fitStem(stem, extension).replace(/[. ]+$/g, "");
+    return `${truncatedStem || "image"}${extension}`.replace(REFUSED_EXTENSION, "_$1");
   }
 
   function filenameForMedia(url, index, mediaType) {
@@ -280,9 +326,8 @@
 
     do {
       const suffixText = `-${suffix}`;
-      const maximumStemLength = Math.max(1, 100 - suffixText.length - extension.length);
       candidate = sanitizeFilename(
-        `${truncateWithoutSplittingSurrogate(stem, maximumStemLength)}${suffixText}${extension}`,
+        `${fitStem(stem, `${suffixText}${extension}`)}${suffixText}${extension}`,
         `image${suffixText}${extension}`
       );
       suffix += 1;
@@ -406,14 +451,18 @@
     DEFAULT_FOLDER,
     MAX_BATCH_SIZE,
     MAX_BATCH_TOTAL_URL_LENGTH,
+    MAX_FILENAME_BYTES,
+    MAX_FILENAME_LENGTH,
     buildDownloadPath,
     filenameForImage,
     filenameForMedia,
+    fitStem,
     ignoreKeyForUrl,
     sanitizeFilename,
     sanitizePathSegment,
     siteKeyForUrl,
     uniquifyFilename,
+    utf8Length,
     validateDownloadUrl,
     validateMediaUrl,
     validateFolderPath,

@@ -59,7 +59,7 @@ function harness({ privateWindow = false, href = "moz-extension://test/upload/up
       return Object.fromEntries(keys.filter(item => Object.hasOwn(data, item)).map(item => [item, clone(data[item])]));
     },
     async set(values) { calls.push(["set", Object.keys(values)]); Object.assign(data, clone(values)); },
-    async remove(key) { delete data[key]; }
+    async remove(keys) { for (const key of [].concat(keys)) delete data[key]; }
   });
   const browser = {
     extension: { inIncognitoContext: privateWindow },
@@ -139,6 +139,144 @@ async function accountChangeChecks() {
   assert.equal(reads, 1, "Signing out refreshes the page");
   await emit(account, { ...account, consent: false });
   assert.equal(reads, 2, "Withdrawn consent refreshes the page");
+}
+
+const flush = async () => { for (let turn = 0; turn < 30; turn++) await new Promise(setImmediate); };
+const manyItems = count => Array.from({ length: count }, (_value, index) =>
+  ({ url: `https://images.example/photo-${index}.png`, filename: `photo-${index}.png` }));
+
+// The list below the upload is current as soon as the upload ends.
+async function recentUploadsChecks() {
+  let h = harness();
+  let page = await h.start();
+  await page.begin(false);
+  const removeButton = () => h.elements["history-list"].children[0].children[2];
+  assert.equal(removeButton().disabled, false, "The record of a finished upload can be removed at once");
+  removeButton().listeners.click();
+  await flush();
+  assert.equal(h.elements["history-list"].children.length, 0);
+  assert.equal(h.local[Page.INDEX_KEY].jobs.length, 0);
+  assert.equal(Object.keys(h.local).some(key => key.startsWith("externalUploads:job")), false);
+
+  h = harness();
+  h.session["uploadJobRequest:request-123"].items = manyItems(2);
+  page = await h.start();
+  const uploadAsset = h.provider.uploadAsset;
+  const withCredential = h.client.withCredential;
+  let signal;
+  h.client.withCredential = async (...args) => {
+    const result = await withCredential(...args);
+    if (signal.aborted) throw new Error("The connection changed or was cancelled.");
+    return result;
+  };
+  h.provider.uploadAsset = async (...args) => {
+    signal = args[2].signal;
+    h.elements["cancel-button"].listeners.click();
+    return uploadAsset(...args);
+  };
+  await page.begin(false);
+  assert.equal(page.job.status, "cancelled");
+  assert.equal(h.elements["history-list"].children.length, 1, "A cancelled upload is listed without leaving the page");
+}
+
+// A link that no longer leads to anything leaves the rest of the page working.
+async function openingChecks() {
+  const done = harness();
+  await (await done.start()).begin(false);
+  const banner = h => h.elements["error-banner"].hidden ? "" : h.elements["error-banner"].textContent;
+  for (const [query, reason] of [["request=used-already", /request expired or is invalid/], ["job=removed-upload", /unavailable for the signed-in account/]]) {
+    const h = harness({ stored: done.local, href: `moz-extension://test/upload/upload.html?${query}` });
+    const page = await h.start();
+    assert.match(banner(h), reason);
+    assert.equal(h.elements["history-list"].children.length, 1, "Recent uploads are shown");
+    assert.equal(h.elements["album-select"].children[0].textContent, "Library — no album");
+    await page.refresh();
+    assert.match(banner(h), reason, "Coming back to the page keeps the real reason");
+    h.elements["history-list"].children[0].children[2].listeners.click();
+    await flush();
+    await page.refresh();
+    assert.equal(banner(h), "", "The link is not tried again");
+    h.elements["local-files"].files = [new File([png], "saved-photo.png", { type: "image/png", lastModified: 12345 })];
+    h.elements["local-files"].listeners.change();
+    assert.equal(h.elements["start-button"].disabled, false);
+    await page.begin(false);
+    assert.equal(page.job.status, "complete");
+  }
+
+  // Another tab holds the upload: this page takes it over when it is free.
+  const id = done.local[Page.INDEX_KEY].jobs[0].id;
+  const h = harness({ stored: done.local, href: `moz-extension://test/upload/upload.html?job=${id}` });
+  h.held.add(`upload:${id}`);
+  const page = await h.start();
+  assert.match(banner(h), /active in another tab/);
+  assert.equal(h.elements["history-list"].children.length, 1);
+  h.held.delete(`upload:${id}`);
+  await page.refresh();
+  assert.equal(banner(h), "");
+  assert.equal(page.job.id, id);
+}
+
+// The server refuses the key: the other files are neither read nor sent.
+async function stoppedUploadChecks() {
+  const h = harness();
+  h.session["uploadJobRequest:request-123"].items = manyItems(3);
+  const page = await h.start();
+  const uploadAsset = h.provider.uploadAsset;
+  h.provider.uploadAsset = async () => { throw new Immich.ImmichError("invalid_key"); };
+  await page.begin(false);
+  assert.equal(h.elements["error-banner"].textContent, Immich.errorMessage("invalid_key"), "The page says why the upload stopped");
+  assert.equal(h.calls.filter(call => call[0] === "fetch").length, 1);
+  assert.deepEqual(page.job.items.map(item => item.uploadStatus), ["failed", "pending", "pending"]);
+  assert.equal(h.elements["retry-button"].disabled, false);
+  h.provider.uploadAsset = uploadAsset;
+  await page.begin(true);
+  assert.equal(page.job.status, "complete", "The same upload continues after the key is replaced");
+
+  // A saved public http:// address is refused before any request.
+  const insecure = harness();
+  insecure.client.list = async () => [{ ...connection, serverUrl: "http://photos.example.com" }];
+  const open = await insecure.start();
+  await open.begin(false);
+  assert.match(insecure.elements["error-banner"].textContent, /^Use an https:\/\/ address/);
+  insecure.elements["error-banner"].textContent = "";
+  insecure.elements["albums-button"].listeners.click();
+  assert.match(insecure.elements["error-banner"].textContent, /^Use an https:\/\/ address/);
+}
+
+// A step of a large upload saves the changed item, not the whole upload.
+async function checkpointChecks() {
+  const COUNT = 60;
+  const h = harness();
+  h.session["uploadJobRequest:request-123"].items = manyItems(COUNT);
+  let page = await h.start();
+  const uploadAsset = h.provider.uploadAsset;
+  let interrupted;
+  h.provider.uploadAsset = async (credential, value, options) => {
+    const [job] = await page.store.list(OWNER);
+    const index = Number(/\d+/.exec(value.filename)[0]);
+    assert.equal(job.items[index].uploadStatus, "uploading", "The step is saved before the request is sent");
+    assert.equal(job.items.filter(item => item.assetId).length, index, "Every earlier result is saved too");
+    if (index === 30) interrupted = clone(h.local);
+    return uploadAsset(credential, value, options);
+  };
+  h.calls.length = 0;
+  await page.begin(false);
+  assert.equal(page.job.status, "complete");
+  const writes = h.calls.filter(call => call[0] === "set").map(call => call[1]);
+  assert.ok(writes.length >= 2 * COUNT);
+  const full = writes.filter(keys => keys.includes(jobKey(page.job.id))).length;
+  assert.ok(full <= 7, `The whole upload was written ${full} times`);
+  assert.equal(h.local[`${Page.RESULTS_KEY_PREFIX}${page.job.id}`], undefined, "Nothing is left besides the finished upload");
+  assert.equal(h.local[jobKey(page.job.id)].items.every(item => item.assetId === ASSET), true);
+
+  // Firefox closed during the 31st file.
+  const reopened = harness({ stored: interrupted, href: `moz-extension://test/upload/upload.html?job=${page.job.id}` });
+  page = await reopened.start();
+  assert.equal(page.job.status, "interrupted");
+  assert.deepEqual([page.job.items[29].uploadStatus, page.job.items[30].uploadStatus, page.job.items[31].uploadStatus], ["complete", "uncertain", "pending"]);
+  await page.begin(true);
+  assert.equal(page.job.status, "complete");
+  assert.equal(reopened.calls.filter(call => call[0] === "upload").length, COUNT - 30, "Confirmed files are not sent again");
 }
 
 async function ukrainianChecks() {
@@ -287,7 +425,7 @@ async function ukrainianChecks() {
   let rejectAssetCheckpoint = true;
   h.browser.storage.local.set = async values => {
     if (rejectAssetCheckpoint && Object.entries(values).some(([key, entry]) =>
-      key.startsWith(Page.JOB_KEY_PREFIX) && entry.items[0].assetId)) {
+      key.startsWith(Page.RESULTS_KEY_PREFIX) && Object.values(entry)[0].assetId)) {
       rejectAssetCheckpoint = false;
       throw new Error("Disk unavailable");
     }
@@ -295,7 +433,7 @@ async function ukrainianChecks() {
   };
   await page.begin(false);
   assert.equal(page.job.items[0].assetId, ASSET, "Confirmed asset survives a failed checkpoint in memory");
-  assert.equal(h.local[jobKey(page.job.id)].items[0].assetId, null);
+  assert.equal((await page.store.get(page.job.id, OWNER)).items[0].assetId, null);
   await page.begin(true);
   assert.equal(page.job.status, "complete");
   assert.equal(h.calls.filter(call => call[0] === "upload").length, 1, "Checkpoint retry saves the known asset instead of uploading it again");
@@ -423,12 +561,27 @@ async function ukrainianChecks() {
   assert.deepEqual((await page.store.list(OWNER))[0], oldJob);
 
   const fullStore = Page.createStore(h.browser, h.locks);
-  for (let index = 0; index < 19; index++) await fullStore.save({ ...oldJob, id: `history-${index}` });
-  await assert.rejects(fullStore.save({ ...oldJob, id: "one-too-many" }), /history is full/);
+  const day = (index) => new Date(Date.parse(oldJob.createdAt) - (index + 1) * 86400000).toISOString();
+  for (let index = 0; index < 18; index++) await fullStore.save({ ...oldJob, id: `history-${index}`, status: "partial", createdAt: day(index) });
+  await fullStore.save({ ...oldJob, id: "finished-oldest", createdAt: day(30) });
   assert.equal(h.local[Page.INDEX_KEY].jobs.length, 20);
+  await fullStore.save({ ...oldJob, id: "one-more", status: "queued" });
+  const savedIds = () => h.local[Page.INDEX_KEY].jobs.map(entry => entry.id);
+  assert.equal(savedIds().length, 20);
+  assert.equal(savedIds().includes("finished-oldest"), false, "The oldest finished upload makes room for a new one");
+  assert.equal(h.local[jobKey("finished-oldest")], undefined);
+  assert.ok(savedIds().includes(oldJob.id), "A newer finished upload stays");
+  await fullStore.save({ ...oldJob, id: "another-one", status: "queued" });
+  assert.equal(savedIds().includes(oldJob.id), false);
+  await assert.rejects(fullStore.save({ ...oldJob, id: "one-too-many" }), /history is full/, "Unfinished uploads are never dropped");
+  assert.equal(savedIds().length, 20);
   assert.throws(() => Page.validateRequest({ createdAt: Date.now(), incognito: true, items: sourceItems }), /invalid/);
   assert.throws(() => Page.validateRequest({ createdAt: 0, incognito: false, items: sourceItems }), /expired/);
   await accountChangeChecks();
+  await recentUploadsChecks();
+  await openingChecks();
+  await stoppedUploadChecks();
+  await checkpointChecks();
   await ukrainianChecks();
   console.log("Upload Progress tests passed: permissions, separate ledger, local files, album-only retry, interruption, cancellation, account isolation, bounded history.");
   require("./support/finished.cjs")();

@@ -4,9 +4,10 @@
   // The streaming videos the page plays, as cards above the collection
   // (popup/stream-cards.js), and opening the Streaming video page.
   function create(deps) {
-    const { elements, setNotice, siteCollectorName, state, updateMediaTypeTabs } = deps;
+    const { elements, setNotice, state, updateMediaTypeTabs } = deps;
     const { t, tn } = globalScope.AnyDownloadI18n;
     const Core = globalThis.ImageDownloaderCore;
+    const Sites = globalThis.AnyDownloadSites;
 
     // A video that is played as a stream has no file the collection could list.
     // When the page (or network detection) reveals such a stream, a card above
@@ -78,7 +79,7 @@
     async function refreshStreamStrip() {
       const launcher = globalThis.AnyDownloadStreamLauncher;
       const tabId = state.sourceTabId;
-      if (!launcher || !Number.isInteger(tabId) || !/^https?:/i.test(state.pageUrl) || siteCollectorName(state.pageUrl)) {
+      if (!launcher || !Number.isInteger(tabId) || !/^https?:/i.test(state.pageUrl) || Sites.nameForUrl(state.pageUrl)) {
         if (state.streams.length) clearStreamStrip();
         return;
       }

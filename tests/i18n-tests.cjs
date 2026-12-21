@@ -174,6 +174,34 @@ assert.equal(english.childNodes[0].childNodes[0].nodeValue, "Download selected")
 assert.equal(Extract.collapse("  a \n  b "), I18n.collapse("  a \n  b "));
 assert.deepEqual(Array.from(Extract.placeholders("{a} and {b2} but not {3} or { c }")), ["a", "b2"]);
 
+// Error texts of the modules that keep them in English need an entry too.
+{
+  const found = { messages: new Map() };
+  Extract.extractMessages([
+    'fail("invalid", "The playlist is empty.");',
+    'throw new Streams.StreamError("too-large", `The stream declares an ${label} larger than ${LIMITS.MAX[kind]} bytes.`);',
+    'throw new Error(status === 401 ? "Sign in again." : status === "a (b" // it\'s a comment "not a text"',
+    '  ? `HTTP ${status}` : detail || "The request failed.");',
+    'return { ok: false, error: `Kept ${count} item${count === 1 ? "" : "s"} there.` };',
+    'fail("invalid", describe(value, "not shown anywhere")); noteProblem("not an error text"); const text = `GraphQL error: ${"in a text"}`;',
+    'throw new Error(value.replace(/["\'] of/g, " ") || "The value is wrong.");',
+    'throw new TypeError("Items must be an array.");'
+  ].join("\n"), "shared/sample.js", found);
+  assert.deepEqual([...found.messages], [
+    ["The playlist is empty.", "shared/sample.js:1"],
+    ["The stream declares an 7 larger than 7 bytes.", "shared/sample.js:2"],
+    ["Sign in again.", "shared/sample.js:3"],
+    ["The request failed.", "shared/sample.js:3"],
+    ["Kept 7 item there.", "shared/sample.js:5"],
+    ["Kept 7 items there.", "shared/sample.js:5"],
+    ["The value is wrong.", "shared/sample.js:7"]
+  ], "Internal errors, nested calls, comments and other strings are left out");
+  const covered = { strings: new Map(), plurals: new Map(), messages: found.messages, problems: [] };
+  const messages = { "The stream declares an {label} larger than {size} bytes.": "Завеликий {label}: понад {size} Б." };
+  assert.deepEqual(Extract.check({ messages }, covered, { complete: false }).filter((problem) => /stream|playlist/.test(problem)),
+    ['shared/sample.js:1: no message translation for "The playlist is empty."']);
+}
+
 // Every dictionary must cover all interface text, and nothing else.
 const dictionaries = Extract.loadLocales();
 const extracted = Extract.extract();
@@ -181,6 +209,12 @@ assert.deepEqual(extracted.problems, [], "Every t() and tn() call uses plain str
 for (const [name, dictionary] of Object.entries(dictionaries)) {
   const problems = Extract.check(dictionary, extracted, { complete: true });
   assert.deepEqual(problems, [], `The ${name} dictionary matches the interface text`);
+  const translated = I18n.create({ language: name, locales: dictionaries });
+  for (const text of ["The review inbox is full.", "Firefox could not start this download.",
+    "The manifest is not well-formed XML: a tag is not closed.", "The manifest declares an invalid segment duration.",
+    "Part 12 of the stream could not be read as video (the server sent no data)."]) {
+    assert.doesNotMatch(translated.localize(text).replace("Firefox", ""), /[a-z]{3}/, `No English is left of ${text}`);
+  }
   const manifestMessages = path.join(root, "extension", "_locales", name, "messages.json");
   assert.ok(fs.existsSync(manifestMessages), `${name} has manifest messages in _locales`);
 }

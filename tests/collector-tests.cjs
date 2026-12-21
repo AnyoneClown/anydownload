@@ -1131,4 +1131,132 @@ withFakePage([element("img", { src: "/current.jpg" })], () => {
   assert.ok(result.warnings.includes("1 very large embedded image was skipped."), result.warnings.join("\n"));
 }
 
+// Pages keep flags, record IDs and JSON in the attributes that may hold a
+// full-size address. Only a value that can be an address replaces the photo.
+{
+  for (const value of ["true", "1", "12345", "photo-title", "{\"id\": \"a/b\"}", "Sunset over the bay"]) {
+    assert.deepEqual(urls(scan([element("img", { src: "/photo.jpg", "data-full": value, "data-original": value })])),
+      ["https://gallery.test/photo.jpg"], `data-full="${value}" is not an address`);
+    assert.deepEqual(urls(scan([element("img", { src: "/photo.jpg", "data-src": value })])),
+      ["https://gallery.test/photo.jpg"], `data-src="${value}" is not an address`);
+    assert.deepEqual(urls(scan([element("video", { src: "/clip.mp4", "data-src": value })])),
+      ["https://gallery.test/clip.mp4"], `a video's data-src="${value}" is not an address`);
+  }
+  for (const [value, expected] of [
+    ["/full/photo", "https://gallery.test/full/photo"],
+    ["full photo.jpg", "https://gallery.test/albums/full%20photo.jpg"],
+    ["full.php?id=5", "https://gallery.test/albums/full.php?id=5"]
+  ]) {
+    assert.deepEqual(urls(scan([element("img", { src: "/photo.jpg", "data-full": value })])), [expected]);
+  }
+  // data-url often names the page a photo belongs to.
+  assert.deepEqual(urls(scan([element("img", { src: "/photo.jpg", "data-url": "/posts/42" })])),
+    ["https://gallery.test/photo.jpg"]);
+  assert.deepEqual(urls(scan([element("img", { "data-url": "/media/42" })])), ["https://gallery.test/media/42"]);
+}
+
+// A link to a page about a file ends in the file's name as well.
+{
+  for (const page of [
+    "https://en.wikipedia.org/wiki/File:Photo.jpg",
+    "https://uk.wikipedia.org/wiki/%D0%A4%D0%B0%D0%B9%D0%BB:Photo.jpg",
+    "https://github.com/owner/project/blob/main/photo.png",
+    "https://gitlab.com/group/project/-/blob/main/photo.png"
+  ]) {
+    const thumbnail = element("img", { src: "/thumb.jpg" });
+    assert.deepEqual(urls(scan([element("a", { href: page }, {}, [thumbnail])])), ["https://gallery.test/thumb.jpg"],
+      `${page} is a page, not a picture`);
+    assert.deepEqual(urls(scan([element("a", { href: page.replace(/(?:jpg|png)$/, "mp4") })])), []);
+  }
+  for (const file of [
+    "https://github.com/owner/project/blob/main/photo.png?raw=true",
+    "https://cdn.test/2020-01-01T10:20:30.jpg"
+  ]) {
+    assert.deepEqual(urls(scan([element("a", { href: file }, {}, [element("img", { src: "/thumb.jpg" })])])), [file]);
+  }
+  // MediaWiki's thumbnails name the file they are made from.
+  assert.deepEqual(urls(scan([element("img", {
+    src: "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Photo.jpg/250px-Photo.jpg"
+  })])), ["https://upload.wikimedia.org/wikipedia/commons/a/ab/Photo.jpg"]);
+}
+
+// The full-size attribute of a wrapper belongs to the one picture inside. On a
+// wrapper around a gallery it is one more picture, and each photo stays itself.
+{
+  const photos = (count) => Array.from({ length: count }, (_unused, index) => element("img", { src: `/g/${index}.jpg` }));
+  assert.deepEqual(urls(scan([element("div", { "data-full": "/cover.jpg" }, {}, photos(4))])), [
+    "https://gallery.test/cover.jpg", "https://gallery.test/g/0.jpg", "https://gallery.test/g/1.jpg",
+    "https://gallery.test/g/2.jpg", "https://gallery.test/g/3.jpg"
+  ]);
+  assert.deepEqual(urls(scan([element("div", { "data-full": "/full.jpg" }, {}, photos(2))])),
+    ["https://gallery.test/full.jpg"], "a blurred copy and the photo itself are one picture");
+}
+
+// A plain link to an image file is listed; links that lead elsewhere are not.
+{
+  const result = scan([
+    element("a", { href: "/files/one.jpg", title: "First photo" }),
+    element("a", { href: "/files/two.heic" }),
+    element("a", { href: "/files/page.html" }),
+    element("a", { href: `${PAGE_URL}#top` }),
+    element("a", { href: "/files/three.jpg" }, {}, [element("img", { src: "/thumb/three.jpg" })])
+  ]);
+  assert.deepEqual(urls(result), [
+    "https://gallery.test/files/one.jpg", "https://gallery.test/files/two.heic", "https://gallery.test/files/three.jpg"
+  ]);
+  assert.deepEqual(Array.from(result.images[0].kinds), ["Linked image"]);
+  assert.equal(result.images[0].alt, "First photo");
+  const photoPage = "https://gallery.test/view/photo.jpg";
+  assert.deepEqual(urls(scan([element("a", { href: `${photoPage}#comments` })], {}, photoPage)), [],
+    "a link to a part of this page is not a picture");
+}
+
+// A srcset that ends in thousands of commas is read in linear time.
+{
+  const startedAt = Date.now();
+  const result = scan([element("img", { src: "/photo.jpg", srcset: `/large.jpg${",".repeat(60000)}x 2x` })]);
+  assert.equal(result.images.length, 1);
+  assert.ok(Date.now() - startedAt < 1000, `The srcset took ${Date.now() - startedAt} ms`);
+}
+
+// A <source> in another format may offer smaller files than the <img> itself.
+{
+  const picture = (sourceAttributes) => scan([element("picture", {}, {}, [
+    element("source", { srcset: "/a-640.webp 640w", type: "image/webp", ...sourceAttributes }),
+    element("img", { src: "/a-320.jpg", srcset: "/a-320.jpg 320w, /a-2000.jpg 2000w" }, { currentSrc: "/a-640.webp" })
+  ])]);
+  assert.deepEqual(urls(picture({})), ["https://gallery.test/a-2000.jpg"]);
+  assert.deepEqual(urls(picture({ media: "(min-width: 1px)" })), ["https://gallery.test/a-640.webp"],
+    "a source with a media condition can be another picture");
+  assert.deepEqual(urls(picture({ srcset: "/a-2400.webp 2400w" })), ["https://gallery.test/a-2400.webp"]);
+}
+
+// Firefox shows an extension the closed shadow roots, too.
+{
+  const host = element("photo-card");
+  host.openOrClosedShadowRoot = element("shadow-root", {}, {}, [element("img", { src: "/closed.jpg" })]);
+  const open = element("div", {}, { shadowRoot: element("shadow-root", {}, {}, [element("img", { src: "/open.jpg" })]) });
+  assert.deepEqual(urls(scan([host, open])), ["https://gallery.test/closed.jpg", "https://gallery.test/open.jpg"]);
+}
+
+// Players name the quality of each <source>: the best one is taken, whichever
+// one plays, and its size is not the playing file's.
+{
+  const player = (properties, best = {}) => scan([element("video", {}, { videoWidth: 640, videoHeight: 360, ...properties }, [
+    element("source", { src: "/v-360.mp4", size: "360", type: "video/mp4" }),
+    element("source", { src: "/v-1080.mp4", label: "1080p", type: "video/mp4", ...best })
+  ])]);
+  const upgraded = player({ currentSrc: "/v-360.mp4" });
+  assert.deepEqual(urls(upgraded), ["https://gallery.test/v-1080.mp4"]);
+  assert.equal(upgraded.images[0].width, 0);
+  assert.deepEqual(urls(player({})), ["https://gallery.test/v-1080.mp4"]);
+  const playing = player({ currentSrc: "/v-1080.mp4", videoWidth: 1920, videoHeight: 1080 });
+  assert.deepEqual(urls(playing), ["https://gallery.test/v-1080.mp4"]);
+  assert.equal(playing.images[0].width, 1920);
+  assert.deepEqual(urls(player({ currentSrc: "/ad.mp4" })), ["https://gallery.test/ad.mp4"],
+    "a file that none of the sources names is what the page plays");
+  assert.deepEqual(urls(player({ currentSrc: "/v-360.mp4" }, { src: "/v.m3u8" })), ["https://gallery.test/v-360.mp4"],
+    "a stream is no file to take instead");
+}
+
 console.log("All collector fixture checks passed.");

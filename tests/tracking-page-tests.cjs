@@ -130,6 +130,7 @@ class Element {
   replaceChildren(...children) { this.children = []; this.append(...children); }
   setAttribute(name, value) { this.attributes[name] = value; }
   getAttribute(name) { return this.attributes[name]; }
+  removeAttribute(name) { delete this.attributes[name]; }
   addEventListener(name, listener) { this.listeners[name] = listener; }
   focus() { if (!this.disabled) this.document.activeElement = this; }
   closest(selector) {
@@ -211,9 +212,11 @@ async function loadDashboard({ incognito = false, failures = new Set(), changeTr
               storedTrackers[0].lastError = "Page check failed during review.";
               storageListener({ "mediaTrackers:v1": {} }, "local");
             }
-            if (failures.has(message.id)) return { ok: false, error: "Download queue is full." };
-            storedReviews = storedReviews.filter((item) => item.id !== message.id);
-            return { ok: true, reviews: structuredClone(storedReviews), queued: message.action === "approve" ? 1 : 0 };
+            if (failures.has("message")) return { ok: false, error: "Storage is unavailable." };
+            const failed = message.ids.filter((id) => failures.has(id)).map((id) => ({ id, error: "Download queue is full." }));
+            storedReviews = storedReviews.filter((item) => !message.ids.includes(item.id) || failures.has(item.id));
+            return { ok: true, reviews: structuredClone(storedReviews), failed,
+              queued: message.action === "approve" ? message.ids.length - failed.length : 0 };
           }
           if (message.type === "SET_TRACKER_ENABLED") {
             storedTrackers = storedTrackers.map((tracker) => tracker.id === message.id ? { ...tracker, enabled: message.enabled } : tracker);
@@ -280,11 +283,17 @@ async function testDashboardActions() {
   assert.equal(get("review-review-one-select").checked, true);
   assert.equal(get("review-review-three-select").checked, true);
   await get("download-selected-button").dispatch("click");
-  assert.deepEqual(page.messages.filter((message) => message.type === "TRACKER_REVIEW_ACTION").map((message) => message.id), ["review-one", "review-two", "review-three"]);
+  assert.deepEqual(page.messages.filter((message) => message.type === "TRACKER_REVIEW_ACTION"),
+    [{ type: "TRACKER_REVIEW_ACTION", action: "approve", ids: ["review-one", "review-two", "review-three"] }],
+    "A bulk action is one message to the background");
   assert.equal(get("review-list").children.length, 1, "A failed bulk item stays in review");
   assert.equal(get("review-review-three-select").checked, true, "A failed bulk item stays selected for retry");
   assert.match(get("review-status").textContent, /2 added to Downloads/);
-  assert.match(get("error-banner").textContent, /queue is full/);
+  assert.match(get("error-banner").textContent, /1 item could not be downloaded\. three\.jpg: Download queue is full\./);
+  failures.add("message");
+  await get("download-selected-button").dispatch("click");
+  assert.equal(get("review-list").children.length, 1, "An action that failed as a whole leaves the inbox as it was");
+  assert.match(get("error-banner").textContent, /1 item could not be downloaded\. three\.jpg: Storage is unavailable\./);
   failures.clear();
   await get("dismiss-selected-button").dispatch("click");
   assert.equal(get("review-list").children.length, 0);
@@ -339,6 +348,48 @@ async function testStorageRefreshDuringBulkReview() {
   assert.match(get("tracker-tracker-active").className, /has-error/);
   assert.match(get("error-banner").textContent, /queue is full/, "Background refresh must preserve partial-failure feedback");
   assert.equal(get("review-review-three-select").checked, true, "Refresh must preserve the failed item's selection");
+}
+
+// A tracker that finished a check, a paused tracker or a bulk action must not
+// draw the inbox again: every preview would be requested once more.
+async function testReviewCardsAreKept() {
+  const page = await loadDashboard();
+  const get = (id) => page.document.getElementById(id);
+  const list = get("review-list");
+  const filter = get("review-tracker-filter");
+  const cards = list.children.slice();
+  const options = filter.children.slice();
+  const kept = (elements, before) => elements.length === before.length && elements.every((element, index) => element === before[index]);
+  let images = 0;
+  const createElement = page.document.createElement;
+  page.document.createElement = (name) => {
+    images += name === "img" ? 1 : 0;
+    return createElement(name);
+  };
+  page.storageListener({ "mediaTrackers:v1": {} }, "local");
+  assert.equal(get("review-review-one-download").disabled, true, "Kept cards follow the state of the page");
+  await new Promise(setImmediate);
+  assert.equal(get("review-review-one-download").disabled, false);
+  await get("tracker-tracker-active-toggle").dispatch("click");
+  assert.ok(kept(list.children, cards), "A tracker change keeps the review cards");
+  assert.ok(kept(filter.children, options), "A tracker change keeps the options of the tracker filter");
+  assert.equal(images, 0);
+
+  await page.updateReviews([
+    { id: "review-one", trackerId: "tracker-active", filename: "one.jpg", url: "https://example.test/one.jpg?token=new", mediaType: "image" },
+    { id: "review-two", trackerId: "tracker-paused", filename: "two.mp4", url: "https://video.test/two.mp4", mediaType: "video" }
+  ]);
+  assert.equal(images, 1, "Only a changed item loads its preview again");
+  assert.notEqual(list.children[0], cards[0]);
+  assert.equal(list.children[1], cards[1]);
+  assert.equal(filter.children[1].textContent, "Summer gallery (1)", "The filter follows the counts");
+
+  get("review-review-two-download").focus();
+  page.storageListener({ "mediaTrackers:v1": {} }, "local");
+  assert.equal(page.document.activeElement, list.children[1], "The card keeps the focus while its button is off");
+  await new Promise(setImmediate);
+  assert.equal(page.document.activeElement, get("review-review-two-download"));
+  assert.equal(list.children[1].getAttribute("data-focus-control"), undefined, "A restored focus leaves no mark on a kept card");
 }
 
 async function testCompactManagerDataAndDetails() {
@@ -574,7 +625,7 @@ async function testUkrainianText() {
   assert.equal(privatePage.elements.get("empty-title").textContent, "Трекери недоступні в приватних вікнах.");
 }
 
-testDashboardActions().then(testStorageRefreshDuringBulkReview).then(testCompactManagerDataAndDetails)
+testDashboardActions().then(testStorageRefreshDuringBulkReview).then(testReviewCardsAreKept).then(testCompactManagerDataAndDetails)
   .then(testEmptyAndLoadFailureStates).then(testUsefulTrackerStateActions).then(testBulkActionFocus)
   .then(testUkrainianText)
   .then(() => console.log("Tracking dashboard model and UI tests passed.")).then(require("./support/finished.cjs")).catch((error) => {

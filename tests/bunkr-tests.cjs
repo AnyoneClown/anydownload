@@ -200,7 +200,7 @@ function bunkrFetch(log, overrides = {}) {
       fetch: bunkrFetch([], {
         sign: (signedPath) => signedPath.includes("clip") ? response(503, "busy", "text/plain") : null
       })
-    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB" }));
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB", retryDelayMs: 1 }));
     assert.deepEqual(result.images.map((image) => image.filename), ["first.jpg", "last.png"]);
     assert.ok(result.warnings.includes("1 Bunkr file could not be resolved to the full-size original."));
   }
@@ -232,7 +232,7 @@ function bunkrFetch(log, overrides = {}) {
     const result = await withGlobals({
       document: fakeDocument({ scripts: [albumScript] }),
       fetch: bunkrFetch([], { api: () => endless() })
-    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB", maxDocumentBytes: 16384, maxConcurrency: 1 }));
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB", maxDocumentBytes: 16384, maxConcurrency: 1, retryDelayMs: 1 }));
     assert.deepEqual(result.images, []);
     assert.equal(cancelled, true, "An oversized answer is cancelled");
     assert.ok(pulled < 40, `An oversized answer stops being read at its limit (${pulled} chunks read)`);
@@ -312,6 +312,110 @@ function bunkrFetch(log, overrides = {}) {
     assert.equal(result.stopped, true);
     assert.equal(result.images.length, 1);
     assert.equal(globalThis[key], undefined, "The progress slot is released");
+  }
+
+  // The signing service limits its visitors. What it refused is asked for again
+  // after a pause, for as long as it answers; a file it does not have, once.
+  {
+    const files = (count) => `window.albumFiles = [${Array.from({ length: count }, (_unused, index) =>
+      albumEntry(index + 1, `f${index}`, `f${index}.jpg`, `Slug${index}`, "image/jpeg", "Image")).join(",")}];`;
+    const collect = async (count, sign, options = {}) => {
+      const signed = [];
+      const waits = [];
+      let now = Date.now();
+      const result = await withGlobals({
+        document: fakeDocument({ scripts: [files(count)] }),
+        Date: class extends Date { static now() { return now; } },
+        // Pauses pass at once; only their length is counted.
+        setTimeout: (callback, delay) => {
+          if (delay > 200) return 0;
+          waits.push(delay);
+          now += delay;
+          queueMicrotask(callback);
+          return 0;
+        },
+        clearTimeout: () => undefined,
+        fetch: async (url, init) => {
+          const target = new URL(String(url));
+          if (target.pathname !== "/sign") {
+            const { id } = JSON.parse(init.body);
+            return response(200, { mediafiles: "https://mlk-b.cdn.cr", path: `/storage/media/f${id - 1}.jpg` });
+          }
+          const name = target.searchParams.get("path").split("/").pop();
+          signed.push(name);
+          return sign(name, signed.length, now) || response(200, { token: "79271aa0626f7230c02f733bacfabf61", ex: 1796676423 });
+        }
+      }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB", ...options }));
+      return { result, signed, waitedMs: waits.reduce((sum, delay) => sum + delay, 0) };
+    };
+    const refusal = (retryAfter) => ({
+      ...response(429, "slow down", "text/plain"),
+      headers: { get: (name) => name.toLowerCase() === "retry-after" ? retryAfter : null }
+    });
+
+    const burst = await collect(100, (_name, request) => request > 40 && request <= 70 ? response(429, "slow down") : null);
+    assert.equal(burst.result.images.length, 100, "Files refused in a burst are asked for again");
+    assert.deepEqual(burst.result.warnings, []);
+
+    const blocked = await collect(700, (_name, request) => request > 200 ? response(429, "slow down") : null);
+    assert.equal(blocked.result.images.length, 200);
+    assert.ok(blocked.signed.length < 240, `${blocked.signed.length} requests to a service that refuses them`);
+    assert.deepEqual(blocked.result.warnings, ["500 Bunkr files could not be resolved to the full-size original."]);
+
+    // Twenty dead files at the start do not end the album.
+    const dead = await collect(60, (name) => Number(name.match(/\d+/)[0]) < 20 ? response(404, "gone") : null);
+    assert.equal(dead.result.images.length, 40);
+    assert.equal(dead.signed.length, 60, "A missing file is asked for once");
+    assert.equal(dead.waitedMs, 0);
+
+    // The service names how long to wait, in seconds or as a date.
+    let refusedUntil = 0;
+    const patient = (retryAfter) => (_name, request, now) => {
+      if (request === 10) refusedUntil = now + 30000;
+      return now < refusedUntil ? refusal(retryAfter(now)) : null;
+    };
+    const seconds = await collect(40, patient(() => "30"));
+    assert.equal(seconds.result.images.length, 40);
+    assert.equal(seconds.waitedMs, 30000);
+    const date = await collect(40, patient((now) => new Date(now + 31000).toUTCString()));
+    assert.equal(date.result.images.length, 40);
+    assert.ok(date.waitedMs >= 30000 && date.waitedMs <= 31000, `${date.waitedMs} ms`);
+
+    // One file per pass is progress, but the pauses have a limit together.
+    const slow = await collect(200, (_name, request) => request % 13 ? refusal("50") : null);
+    assert.ok(slow.waitedMs <= 120000, `${slow.waitedMs} ms of pauses`);
+  }
+
+  // Stop works during a pause.
+  {
+    const key = "anydownloadProgressABCDEFGHIJKLMNOP";
+    const startedAt = Date.now();
+    const result = await withGlobals({
+      document: fakeDocument({ scripts: [albumScript] }),
+      fetch: bunkrFetch([], {
+        sign: (signedPath) => {
+          if (!signedPath.includes("clip")) return null;
+          setTimeout(() => globalThis[key] && globalThis[key].stop(), 20);
+          return response(503, "busy", "text/plain");
+        }
+      })
+    }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB", progressKey: key, retryDelayMs: 10000 }));
+    assert.equal(result.stopped, true);
+    assert.equal(result.images.length, 2);
+    assert.ok(Date.now() - startedAt < 3000, "Stop ends a pause");
+  }
+
+  // A value of another kind does not cut the album's list short, and a list
+  // that cannot be read to its end is reported.
+  {
+    const collect = (script) => withGlobals({ document: fakeDocument({ scripts: [script] }), fetch: bunkrFetch([]) },
+      () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB" }));
+    const withNull = await collect(albumScript.replace("size:  224391 ", "size:  null , hidden: false"));
+    assert.equal(withNull.images.length, 3);
+    assert.deepEqual(withNull.warnings, ["1 Bunkr file is neither a photo nor a video and was skipped."]);
+    const cut = await collect(albumScript.replace(/(SlugLast",\s+type: )"image\/png"/, "$1new Thing()"));
+    assert.equal(cut.images.length, 2);
+    assert.ok(cut.warnings.includes("Bunkr's list of this album could not be read to its end; some files may be missing."));
   }
 
   console.log("Bunkr tests passed.");

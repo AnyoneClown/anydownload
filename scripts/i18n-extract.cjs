@@ -11,8 +11,11 @@
 // Sources of text:
 //   t("...") and tn(count, "...", "...") calls in extension/**/*.js
 //   text and title/aria-label/placeholder/alt attributes in extension/**/*.html
+//   error texts of the modules in MESSAGE_FILES, which stay English there and
+//   are translated with localize() where a page shows them
 const fs = require("node:fs");
 const path = require("node:path");
+const I18n = require("../extension/shared/i18n.js");
 
 const root = path.resolve(__dirname, "..");
 const extensionDirectory = path.join(root, "extension");
@@ -23,6 +26,39 @@ const ATTRIBUTES = ["title", "aria-label", "placeholder", "alt"];
 const MESSAGE_PROBE_LENGTH = 24;
 // Longest literal text of a message that may be assembled from single words.
 const MESSAGE_ASSEMBLED_LENGTH = 40;
+const MESSAGE_FILES = /^(?:background|shared|stream)\/|^(?:background|engine\/(?:engine-page|formats))\.js$/;
+// fail("code", "text"), new StreamError("code", "text"), new Error("text") and { error: "text" }
+const MESSAGE_START = /(?<![\w$])(?:(?:fail|StreamError)\(\s*"[a-z-]+",\s*|(?:Type|Range)?Error\(\s*|(?<=[{,]\s*)error:\s*)/g;
+const SKIPPED_SOURCE = /\/\/.*|(?<=[(,=:[!&|?{};]\s*)\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/[\\\n])+\//y;
+// Error texts nobody using the extension sees: mistakes in a call between its
+// own modules, and errors caught again where they are thrown. 7 stands for a
+// value filled in.
+const INTERNAL_MESSAGES = new Set([
+  "7 must be a Uint8Array or ArrayBuffer.",
+  "7 must be an attached ArrayBuffer.",
+  "A FapFolder post response exceeded its size limit.",
+  "A fetch implementation is required.",
+  "Bunkr did not name the file's storage location.",
+  "Bunkr did not sign the file's address.",
+  "ImageDownloaderTemplates requires ImageDownloaderCore.",
+  "Items must be an array.",
+  "NetworkError when attempting to fetch resource.",
+  "No poster",
+  "Streaming video requires a Firefox extension page.",
+  "The combined FapFolder post response limit was reached.",
+  "The page lists no files.",
+  "The response exceeded its size limit.",
+  "The sandbox did not answer in time.",
+  "The sandbox did not start.",
+  "Unknown engine request.",
+  "Unsupported message.",
+  "ZIP entries must be an array.",
+  "ZIP entry 7 must be an object.",
+  "ZIP options must be an object.",
+  "fetch is unavailable",
+  "options.date must be a valid Date.",
+  "options.usedNames must be a Set or set-like object."
+]);
 const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " " };
 
 function collapse(text) {
@@ -120,9 +156,85 @@ function skipArgument(source, index) {
   return -1;
 }
 
+// Every text a string literal can produce, and where it ends. A choice between
+// two literals inside a template gives a text for each; any other ${value}
+// becomes a number, which a {placeholder} of the dictionary matches.
+function readTexts(source, index) {
+  const literal = readLiteral(source, index);
+  if (!literal || !literal.interpolated) {
+    return literal && { texts: [literal.value], end: literal.end };
+  }
+  let texts = [""];
+  let cursor = index + 1;
+  while (cursor < source.length && source[cursor] !== "`") {
+    let values;
+    if (source.startsWith("${", cursor)) {
+      const end = expressionEnd(source, cursor + 2);
+      const choice = /\?\s*("[^"]*")\s*:\s*("[^"]*")\s*$/.exec(source.slice(cursor + 2, end));
+      values = choice ? choice.slice(1).map((value) => JSON.parse(value)) : ["7"];
+      cursor = end;
+    } else {
+      cursor += source[cursor] === "\\" ? 1 : 0;
+      values = [source[cursor]];
+    }
+    texts = texts.flatMap((text) => values.map((value) => text + value));
+    cursor += 1;
+  }
+  return { texts, end: cursor + 1 };
+}
+
+// Where an expression ends: its top-level comma, semicolon or closing bracket.
+// `onText` receives the texts of every literal outside nested brackets.
+function expressionEnd(source, index, onText) {
+  let depth = 0;
+  let cursor = index;
+  while (cursor < source.length) {
+    const character = source[cursor];
+    const literal = /["'`]/.test(character) ? readTexts(source, cursor) : null;
+    if (literal) {
+      if (!depth && onText) {
+        literal.texts.forEach(onText);
+      }
+      cursor = literal.end;
+      continue;
+    }
+    // Quotes inside a comment or a regular expression start no literal.
+    SKIPPED_SOURCE.lastIndex = cursor;
+    if (character === "/" && SKIPPED_SOURCE.test(source)) {
+      cursor = SKIPPED_SOURCE.lastIndex;
+      continue;
+    }
+    if ("([{".includes(character)) {
+      depth += 1;
+    } else if (")]}".includes(character)) {
+      if (!depth) {
+        return cursor;
+      }
+      depth -= 1;
+    } else if (!depth && /[,;]/.test(character)) {
+      return cursor;
+    }
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function extractMessages(source, relative, result) {
+  for (const match of source.matchAll(MESSAGE_START)) {
+    expressionEnd(source, match.index + match[0].length, (text) => {
+      if (/[A-Za-z]{2} [A-Za-z]/.test(text) && !INTERNAL_MESSAGES.has(text) && !result.messages.has(text)) {
+        result.messages.set(text, `${relative}:${lineOf(source, match.index)}`);
+      }
+    });
+  }
+}
+
 function extractScript(file, result) {
   const source = fs.readFileSync(file, "utf8");
   const relative = path.relative(root, file);
+  if (MESSAGE_FILES.test(path.relative(extensionDirectory, file).split(path.sep).join("/"))) {
+    extractMessages(source, relative, result);
+  }
   const call = /(?<![\w$.])(?:I18n\.)?(tn|t)\(/g;
   for (let match = call.exec(source); match; match = call.exec(source)) {
     // A mention inside a comment line is not a call.
@@ -200,7 +312,7 @@ function extractPage(file, result) {
 }
 
 function extract(filters) {
-  const result = { strings: new Map(), plurals: new Map(), problems: [] };
+  const result = { strings: new Map(), plurals: new Map(), messages: new Map(), problems: [] };
   const wanted = (file) => !filters || !filters.length ||
     filters.some((filter) => path.relative(extensionDirectory, file).split(path.sep).join("/").includes(filter));
   for (const file of listFiles(extensionDirectory, ".js").filter(wanted)) {
@@ -240,6 +352,12 @@ function check(dictionary, extracted, options) {
   for (const [plural, details] of extracted.plurals) {
     if (!own(plurals, plural)) {
       problems.push(`${details.where}: no plural forms for ${JSON.stringify(plural)}`);
+    }
+  }
+  const { localize } = I18n.create({ language: "xx", locales: { xx: { strings, messages } } });
+  for (const [text, where] of extracted.messages || []) {
+    if (localize(text) === text) {
+      problems.push(`${where}: no message translation for ${JSON.stringify(text)}`);
     }
   }
   const checkPlaceholders = (kind, source, translation) => {
@@ -375,4 +493,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { extract, check, loadLocales, collapse, placeholders };
+module.exports = { extract, extractMessages, check, loadLocales, collapse, placeholders };

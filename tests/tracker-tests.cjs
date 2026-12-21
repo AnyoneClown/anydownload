@@ -285,4 +285,54 @@ assert.equal(recorded.length, Tracker.MAX_SEEN);
 assert.equal(recorded[0], newest);
 assert.ok(!recorded.includes(oldest[oldest.length - 1]));
 
+// Flags, record IDs and JSON in lazy-loading attributes are no addresses, and
+// a link to a page about a file is no file.
+assert.deepEqual(Tracker.extractMediaFromDocument(new DocumentFixture([
+  new NodeFixture("img", { "data-full": "true", "data-original": "42", "data-src": "{\"id\": 1}", src: "/photo.jpg" }),
+  new NodeFixture("img", { "data-src": "/lazy/photo", src: "/blank.gif" }),
+  new NodeFixture("img", { "data-src": "image.php?id=5" }),
+  new NodeFixture("a", { href: "https://en.wikipedia.org/wiki/File:Photo.jpg" }),
+  new NodeFixture("a", { href: "https://github.com/owner/project/blob/main/photo.png" }),
+  new NodeFixture("a", { href: "/files/photo.heic" })
+]), "https://example.test/gallery/").map((item) => item.url), [
+  "https://example.test/photo.jpg",
+  "https://example.test/lazy/photo",
+  "https://example.test/gallery/image.php?id=5",
+  "https://example.test/files/photo.heic"
+]);
+
+// A slider's arrow, <a class="next" href="#">, does not hide the next page.
+{
+  const pages = {
+    "a[rel~='next']": new NodeFixture("a", { href: "#" }),
+    ".pagination a.next": new NodeFixture("a", { href: "/gallery?page=2" })
+  };
+  const documentObject = { querySelector: (selector) => pages[selector] || null };
+  assert.equal(Tracker.extractNextPageUrl(documentObject, "https://example.test/gallery", ""),
+    "https://example.test/gallery?page=2");
+}
+
+// Thousands of commas in a srcset are read in linear time.
+{
+  const startedAt = Date.now();
+  Tracker.extractMediaFromDocument(new DocumentFixture(Array.from({ length: 40 }, () =>
+    new NodeFixture("img", { srcset: `/a.jpg${",".repeat(16000)}x, /b.jpg 2x`, src: "/a.jpg" })
+  )), "https://example.test/gallery");
+  assert.ok(Date.now() - startedAt < 1000, `The srcsets took ${Date.now() - startedAt} ms`);
+}
+
+// A page is read in the encoding it declares: byte order mark, header, meta.
+{
+  const cyrillic = Uint8Array.from([0xd4, 0xee, 0xf2, 0xee]);
+  const word = "\u0424\u043e\u0442\u043e";
+  const page = (head) => new Uint8Array([...Buffer.from(head), ...cyrillic]);
+  assert.equal(Tracker.decodeHtml(cyrillic, "text/html; charset=windows-1251"), word);
+  assert.ok(Tracker.decodeHtml(page('<meta charset="windows-1251">'), "text/html").endsWith(word));
+  assert.ok(Tracker.decodeHtml(page('<meta http-equiv="Content-Type" content="text/html; charset=windows-1251">'), "")
+    .endsWith(word));
+  assert.equal(Tracker.decodeHtml(Buffer.from(`\ufeff${word}`), "text/html; charset=windows-1251"), word);
+  assert.equal(Tracker.decodeHtml(Buffer.from(word), "text/html; charset=no-such-encoding"), word);
+  assert.equal(Tracker.decodeHtml(Buffer.from(word), ""), word);
+}
+
 console.log("Tracker model tests passed.");

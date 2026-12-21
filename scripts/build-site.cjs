@@ -26,7 +26,7 @@ const EMAIL = "anydownload@anyoneclown.com";
 // does not: then set that page's date to the day of the change, and its hash
 // to the one the test prints.
 const LEGAL = Object.freeze({
-  privacy: Object.freeze({ updated: "2026-12-14", sha256: "fb78b22129c3c243117e287df8d0aa71dfaaea17051f0fde86a892092321b9a5" }),
+  privacy: Object.freeze({ updated: "2026-12-21", sha256: "4200f4e4aed652c921ecc0a25e8e3d3a2793d0874acd2e94bdd2e45ec6f89088" }),
   terms: Object.freeze({ updated: "2026-12-05", sha256: "a41a2c282dea4a609a5e810aafe6a206f3fd52a52530335c1926db5daaf23732" })
 });
 const UPDATED = Object.values(LEGAL).map((entry) => entry.updated).sort().at(-1);

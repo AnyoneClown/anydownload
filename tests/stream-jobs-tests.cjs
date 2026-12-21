@@ -61,10 +61,14 @@ function job(overrides) {
   assert.equal(hostile.error, "");
   assert.equal("extra" in hostile, false);
 
-  const done = StreamJobs.normalizeJob(job({ state: "complete", downloadId: 9, finishedAt: T0 + 5000, error: "none" }));
+  const done = StreamJobs.normalizeJob(job({ state: "complete", downloadId: 9, finishedAt: T0 + 5000, error: "This file has no sound.", waiting: true }));
   assert.equal(done.downloadId, 9);
   assert.equal(done.tabId, null, "A finished job has no tab to open");
-  assert.equal(done.error, "");
+  assert.equal(done.error, "This file has no sound.", "A saved video keeps what its file lacks");
+  assert.equal(done.waiting, false);
+  assert.equal(clean.waiting, false);
+  assert.equal(StreamJobs.normalizeJob(job({ waiting: true })).waiting, true, "A running job may be waiting for the network");
+  assert.equal(StreamJobs.normalizeJob(job({ waiting: "yes" })).waiting, false);
   assert.equal(StreamJobs.normalizeJob(job({ state: "failed", error: "The network failed." })).error, "The network failed.");
   assert.equal(StreamJobs.normalizeJob(job({ state: "cancelled" })).finishedAt, T0 + 1000, "A final state always has an end time");
 
@@ -166,6 +170,10 @@ async function exerciseStore() {
   assert.equal((await send({ action: "list", incognito: true })).jobs.length, 1, "Private history is cleared by a private window");
   await send({ action: "clear", incognito: true });
   assert.deepEqual((await send({ action: "list", incognito: true })).jobs, []);
+  // With the last private window even a running private job is forgotten.
+  await send({ action: "update", job: job({ id: "56565656-3434-5656-7878-909090909090-1", incognito: true }) });
+  await store.clear(true, true);
+  assert.deepEqual(JSON.parse(browser.areas.session.get(StreamJobs.SESSION_KEY)).map((candidate) => candidate.id), [runningId]);
 
   // History is bounded.
   for (let index = 0; index < StreamJobs.MAX_HISTORY_JOBS + 5; index += 1) {

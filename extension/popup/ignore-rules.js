@@ -132,6 +132,9 @@
     }
 
     function isImageIgnored(image) {
+      if (!state.ignoredKeys.size) {
+        return false;
+      }
       const key = ignoredKey(image);
       return Boolean(key && state.ignoredKeys.has(key));
     }

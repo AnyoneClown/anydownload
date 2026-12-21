@@ -6,6 +6,10 @@
   const STORE_KEY = "externalUploads:v1";
   const INDEX_KEY = "externalUploads:index:v2";
   const JOB_KEY_PREFIX = "externalUploads:job:v2:";
+  // A running upload saves after every step. A step writes only the items that
+  // changed since the whole job was written, and the job again after this many.
+  const RESULTS_KEY_PREFIX = "externalUploads:results:v2:";
+  const MAX_SEPARATE_RESULTS = 25;
   const MAX_JOBS = 20;
   const MAX_BYTES = 4 * 1024 * 1024;
   const ID = /^[a-z0-9-]{8,80}$/i;
@@ -13,11 +17,23 @@
 
   function createStore(browser, locks) {
     const keyFor = (id) => `${JOB_KEY_PREFIX}${id}`;
+    const resultsKeyFor = (id) => `${RESULTS_KEY_PREFIX}${id}`;
     const invalid = () => new Error(t("Saved upload records are invalid."));
     const full = () => new Error(t("Upload history is full. Remove an old upload record before starting another."));
     const bytesFor = (job) => new TextEncoder().encode(JSON.stringify(job)).length;
     let initialized = false;
     let initializing = null;
+    // The job last written in full, the item results saved after it, and the
+    // jobs that have such results in storage.
+    let savedId = "";
+    let results = {};
+    const separate = new Set();
+
+    function withResults(job, saved) {
+      if (!saved) return job;
+      separate.add(job.id);
+      return { ...job, items: job.items.map((item) => ({ ...item, ...saved[item.id] })) };
+    }
 
     function entryFor(job) {
       if (!job || typeof job.id !== "string" || !ID.test(job.id) ||
@@ -89,11 +105,11 @@
       await ensureMigrated();
       const entries = (await readIndex()).jobs.filter((entry) => entry.ownerId === ownerId);
       if (!entries.length) return [];
-      const values = await browser.storage.local.get(entries.map((entry) => keyFor(entry.id)));
+      const values = await browser.storage.local.get(entries.flatMap((entry) => [keyFor(entry.id), resultsKeyFor(entry.id)]));
       return entries.map((entry) => {
         const job = values[keyFor(entry.id)];
         if (!job || job.id !== entry.id || job.ownerId !== ownerId) throw invalid();
-        return job;
+        return withResults(job, values[resultsKeyFor(entry.id)]);
       });
     }
 
@@ -105,9 +121,10 @@
     async function get(id, ownerId) {
       await ensureMigrated();
       if (!(await readIndex()).jobs.some((entry) => entry.id === id && entry.ownerId === ownerId)) return null;
-      const job = (await browser.storage.local.get(keyFor(id)))[keyFor(id)];
+      const values = await browser.storage.local.get([keyFor(id), resultsKeyFor(id)]);
+      const job = values[keyFor(id)];
       if (!job || job.id !== id || job.ownerId !== ownerId) throw invalid();
-      return job;
+      return withResults(job, values[resultsKeyFor(id)]);
     }
 
     async function save(job) {
@@ -117,12 +134,39 @@
         const index = await readIndex();
         const previous = index.jobs.find((item) => item.id === entry.id);
         if (previous && previous.ownerId !== entry.ownerId) throw invalid();
-        const jobs = previous
+        let jobs = previous
           ? index.jobs.map((item) => item.id === entry.id ? entry : item)
           : [...index.jobs, entry];
-        if (jobs.length > MAX_JOBS || jobs.reduce((sum, item) => sum + item.bytes, 0) > MAX_BYTES) throw full();
-        await browser.storage.local.set({ [keyFor(entry.id)]: job, [INDEX_KEY]: { schemaVersion: 2, jobs } });
+        // The oldest finished uploads make room. An unfinished one can still be
+        // retried, so only the user removes it.
+        const finished = jobs.filter((item) => item.status === "complete" && item.id !== entry.id)
+          .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+        const dropped = [];
+        while (jobs.length > MAX_JOBS || jobs.reduce((sum, item) => sum + item.bytes, 0) > MAX_BYTES) {
+          const oldest = finished.pop();
+          if (!oldest) throw full();
+          jobs = jobs.filter((item) => item !== oldest);
+          dropped.push(oldest.id);
+        }
+        // The full job replaces its separate results in the same write.
+        const replaced = separate.has(entry.id) ? { [resultsKeyFor(entry.id)]: null } : {};
+        await browser.storage.local.set({ [keyFor(entry.id)]: job, [INDEX_KEY]: { schemaVersion: 2, jobs }, ...replaced });
+        separate.delete(entry.id);
+        savedId = entry.id;
+        results = {};
+        const unused = [...Object.keys(replaced), ...dropped.flatMap((id) => [keyFor(id), resultsKeyFor(id)])];
+        if (unused.length) await browser.storage.local.remove(unused).catch(() => undefined);
       });
+    }
+
+    async function saveItem(job, item) {
+      if (savedId !== job.id || !Object.hasOwn(results, item.id) && Object.keys(results).length >= MAX_SEPARATE_RESULTS) {
+        return save(job);
+      }
+      results = { ...results, [item.id]: { uploadStatus: item.uploadStatus, albumStatus: item.albumStatus,
+        assetId: item.assetId, duplicate: item.duplicate, errorCode: item.errorCode } };
+      separate.add(job.id);
+      await browser.storage.local.set({ [resultsKeyFor(job.id)]: results });
     }
 
     async function remove(id, ownerId) {
@@ -133,11 +177,11 @@
         await browser.storage.local.set({ [INDEX_KEY]: {
           schemaVersion: 2, jobs: index.jobs.filter((entry) => entry.id !== id)
         } });
-        await browser.storage.local.remove(keyFor(id));
+        await browser.storage.local.remove([keyFor(id), resultsKeyFor(id)]);
       });
     }
     return {
-      list, summaries, get, save, remove
+      list, summaries, get, save, saveItem, remove
     };
   }
 
@@ -193,6 +237,8 @@
     let destinationId = "";
     let destinationJobId = null;
     let inputRestored = false;
+    // Another tab holds the upload this page was opened for.
+    let inputHeld = false;
     let restoring = null;
     let requestedConnectionId = "";
     let requestedAlbumId = null;
@@ -366,7 +412,6 @@
             await store.remove(saved.id, account.ownerId);
             if (job?.id === saved.id) { job = null; items = []; files = []; }
           });
-          await history();
         }));
         row.append(link, status, remove);
         return row;
@@ -435,7 +480,14 @@
           elements["connection-select"].append(option);
         }
         if (connections.some((connection) => connection.id === previous)) elements["connection-select"].value = previous;
-        await restoreInput();
+        try {
+          await restoreInput();
+          if (inputHeld) { inputHeld = false; error(); }
+        } catch (failure) {
+          // The page works without it: recent uploads and a new selection.
+          inputHeld = !inputRestored;
+          error(localize(failure.message));
+        }
         if (generation !== refreshGeneration) return;
         if (job && !connections.some((connection) => connection.id === job.connectionId && connection.serverUrl === job.serverUrl)) {
           client.cancel();
@@ -455,7 +507,10 @@
       error(); render();
       try { await callback(actionController.signal); }
       catch (failure) { error(localize(failure.message) || t("The upload could not finish. Retry unfinished steps.")); }
-      finally { busy = false; actionController = null; render(); }
+      finally {
+        busy = false; actionController = null; render();
+        await history().catch(() => undefined);
+      }
     }
 
     async function restoreInput() {
@@ -484,7 +539,7 @@
         } else if (jobId) {
           if (!ID.test(jobId)) throw new Error(t("Invalid saved upload."));
           await locks.request(`upload:${jobId}`, { ifAvailable: true }, async (lock) => {
-            if (!lock) throw new Error(t("This upload is active in another tab. Use that tab to control it."));
+            if (!lock) throw Object.assign(new Error(t("This upload is active in another tab. Use that tab to control it.")), { held: true });
             const saved = await store.get(jobId, ownerId);
             if (!current()) return;
             if (!saved) throw new Error(t("This upload is unavailable for the signed-in account."));
@@ -498,7 +553,12 @@
         }
         if (current()) inputRestored = true;
       })();
-      try { await restoring; } finally { restoring = null; }
+      try { await restoring; }
+      catch (failure) {
+        // Asking again helps only while another tab holds the upload.
+        if (current() && !failure.held) inputRestored = true;
+        throw failure;
+      } finally { restoring = null; }
     }
 
     function permissions(connection, requestedItems, existingOnly = false) {
@@ -510,6 +570,11 @@
       if (existingOnly) return browser.permissions.contains({ origins: [...origins] });
       // Invoked directly by the click handler, before awaiting anything.
       return browser.permissions.request({ origins: [...origins] });
+    }
+
+    function permissionError(failure) {
+      // An address that is refused before any request names its own reason.
+      error(failure.code ? localize(failure.message) : t("Firefox could not request access to the server and media hosts."));
     }
 
     async function fetchImage(item, signal) {
@@ -535,7 +600,7 @@
       const requestedItems = retry ? job.items : structuredClone(items);
       let permission;
       try { permission = permissions(connection, requestedItems, existingPermissionOnly); }
-      catch (_failure) { error(t("Firefox could not request access to the server and media hosts.")); return; }
+      catch (failure) { permissionError(failure); return; }
       return act(async (actionSignal) => {
         if (!await permission) throw new Error(existingPermissionOnly
           ? t("Media access changed before the upload started. Return to Media and choose Upload selected again.")
@@ -590,13 +655,12 @@
             elements["progress-heading"].focus?.({ preventScroll: true });
             await Uploads.run(runningJob, { credential, signal: combined, provider, fetchImage,
               onChange: async (changed, changedItem, durable) => {
-                if (durable !== false) await store.save(changed);
+                if (durable !== false) await (changedItem ? store.saveItem(changed, changedItem) : store.save(changed));
                 if (epoch === currentEpoch) { job = changed; render(changedItem?.id); }
               }
             });
           });
         });
-        if (epoch === currentEpoch) await history();
       });
     }
 
@@ -605,7 +669,9 @@
       if (busy) return;
       const connection = selectedConnection();
       if (!connection) return;
-      const permission = permissions(connection, []);
+      let permission;
+      try { permission = permissions(connection, []); }
+      catch (failure) { permissionError(failure); return; }
       act(async (actionSignal) => {
         if (!await permission) throw new Error(t("Grant access to the Immich server to list albums."));
         actionSignal.throwIfAborted();
@@ -632,6 +698,8 @@
       if (busy) return;
       files = [...elements["local-files"].files];
       if (files.length > 500) { files = []; error(t("Choose at most 500 images and videos.")); }
+      // A new selection replaces what the page was opened with.
+      if (!job) inputRestored = true;
       if (!job) items = files.map((file) => ({ source: "file", filename: file.name, size: file.size,
         lastModified: file.lastModified,
         mediaType: /^video\//i.test(file.type) || /\.(?:m4v|mkv|mov|mp4|ogg|ogv|webm)$/i.test(file.name) ? "video" : "image" }));
@@ -662,7 +730,7 @@
     return { store, begin, refresh, get job() { return job; } };
   }
 
-  const api = { initialize, createStore, validateRequest, STORE_KEY, INDEX_KEY, JOB_KEY_PREFIX };
+  const api = { initialize, createStore, validateRequest, STORE_KEY, INDEX_KEY, JOB_KEY_PREFIX, RESULTS_KEY_PREFIX };
   if (typeof module === "object" && module.exports) module.exports = api;
   else root.AnyDownloadUploadPage = api;
   if (root.document && root.browser) root.document.addEventListener("DOMContentLoaded", () => {

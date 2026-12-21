@@ -825,6 +825,31 @@ assert.equal(indexedPlan.durationSeconds, 5);
 assert.deepEqual(indexedPlan.tracks.map((track) => track.segments.length), [3, 1]);
 assert.deepEqual(indexedPlan.tracks[0].segments[2].range, { start: 3905, end: 5404 });
 
+// The media clock of a track may start anywhere; the plan says where, for
+// every kind of segment list.
+const offsetTracks = Dash.parseMpd(mpd(`<Period>
+  <AdaptationSet contentType="video" mimeType="video/mp4">
+    <Representation id="template" bandwidth="3"><SegmentTemplate timescale="1000" presentationTimeOffset="2500" duration="10000" media="$Number$.m4s"/></Representation>
+    <Representation id="list" bandwidth="2"><SegmentList duration="30" presentationTimeOffset="7"><SegmentURL media="a.m4s"/></SegmentList></Representation>
+    <Representation id="base" bandwidth="1"><BaseURL>v.mp4</BaseURL><SegmentBase timescale="90000" presentationTimeOffset="180000" indexRange="837-904"/></Representation>
+  </AdaptationSet>
+</Period>`), MANIFEST_URL);
+assert.deepEqual(offsetTracks.video.map((entry) => entry.track.timeOffset), [2.5, 7, 2]);
+assert.equal(Dash.resolveIndexedTrack(offsetTracks.video[2].track, sidxV0).timeOffset, 2);
+assert.equal(Dash.buildPlan(offsetTracks, "template", null).tracks[0].timeOffset, 2.5);
+assert.equal(ffmpegPlan.tracks[0].timeOffset, 0);
+
+// The number of parts of equal length follows from the length of the whole
+// presentation; a track may be shorter, so its last ones may not exist.
+const optionalParts = (template) => videoSegments(template, "type=\"static\" mediaPresentationDuration=\"PT60S\"")
+  .map((segment) => (segment.optional ? "?" : ".")).join("");
+assert.equal(optionalParts('<SegmentTemplate duration="4" media="$Number$.m4s"/>'), ".......????????");
+assert.equal(optionalParts('<SegmentTemplate duration="40" media="$Number$.m4s"/>'), ".?");
+assert.equal(optionalParts('<SegmentTemplate duration="60" media="$Number$.m4s"/>'), ".", "The first part is never optional");
+assert.equal(optionalParts('<SegmentTemplate duration="4" endNumber="5" media="$Number$.m4s"/>'), ".....", "Their number was given");
+assert.equal(optionalParts('<SegmentTemplate media="$Number$.m4s"><SegmentTimeline><S d="4" r="14"/></SegmentTimeline></SegmentTemplate>'),
+  "...............", "Every part was listed");
+
 const indexedTrack = {
   type: "video",
   container: "fmp4",
@@ -1165,8 +1190,27 @@ assert.deepEqual(mixed.video.map((entry) => entry.id), [
   "ts", "by-codecs", "by-component"
 ]);
 assert.deepEqual(mixed.audio.map((entry) => entry.id), [
-  "ec3", "opus", "aac-128", "aac-96", "aac-64", "audio-in-video-mime", "by-sampling-rate"
-]);
+  "aac-128", "aac-96", "aac-64", "ec3", "opus", "audio-in-video-mime", "by-sampling-rate"
+], "The language the manifest names first comes first, each in its best quality");
+
+// The soundtrack a player would pick is first: not a dub, a commentary or a
+// description for blind viewers, however many bits those have.
+const audioSet = (id, bandwidth, attributes, ...roles) => `<AdaptationSet contentType="audio" mimeType="audio/mp4" ${attributes}>${
+  roles.map((role) => `<Role schemeIdUri="urn:mpeg:dash:role:2011" value="${role}"/>`).join("")
+}<SegmentTemplate duration="4" media="${id}-$Number$.m4s"/><Representation id="${id}" bandwidth="${bandwidth}" codecs="mp4a.40.2"/></AdaptationSet>`;
+const audioOrder = (...sets) => Dash.parseMpd(mpd(`<Period>${sets.join("")}</Period>`), MANIFEST_URL).audio.map((entry) => entry.id);
+assert.deepEqual(audioOrder(
+  audioSet("commentary", 196000, "lang=\"en\"", "commentary"),
+  audioSet("described", 256000, "lang=\"en\"", "main", "description"),
+  audioSet("dub", 192000, "lang=\"es\"", "dub"),
+  audioSet("main-low", 64000, "lang=\"en\"", "main"),
+  audioSet("main", 128000, "lang=\"en\"", "main"),
+  audioSet("other-language", 256000, "lang=\"fr\"")
+), ["main", "main-low", "other-language", "dub", "described", "commentary"]);
+assert.deepEqual(audioOrder(
+  audioSet("first", 128000, "lang=\"en\""),
+  audioSet("preferred", 64000, "lang=\"fr\" selectionPriority=\"5\"")
+), ["preferred", "first"]);
 const byId = (id) => mixed.video.concat(mixed.audio).find((entry) => entry.id === id);
 assert.equal(byId("2160-webm").track.container, "webm");
 assert.equal(byId("2160-webm").language, "");

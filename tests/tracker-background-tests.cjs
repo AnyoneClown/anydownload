@@ -4,6 +4,7 @@ const assert = require("assert").strict;
 const { loadBackground } = require("./support/load-background.cjs");
 const Tracker = require("../extension/shared/tracker.js");
 const DownloadLedger = require("../extension/shared/download-ledger.js");
+const DownloadQueue = require("../extension/shared/download-queue.js");
 const I18n = require("../extension/shared/i18n.js");
 
 // Writes through set() are reported to storage.onChanged listeners, as in Firefox.
@@ -551,6 +552,63 @@ function errorResponse(url, status, retryAfter) {
   assert.equal(dismissed.queued, 0);
   assert.equal(dismissed.reviews.length, 0);
 
+  // Selected items are approved in one message: one batch per tracker and one
+  // write of the inbox, with every file named as a single approval names it.
+  const reviewItem = (name, trackerId = notifyTracker.tracker.id) => ({
+    trackerId,
+    fingerprint: Tracker.mediaFingerprint({ url: `https://example.test/media/${name}.jpg` }),
+    url: `https://example.test/media/${name}.jpg`,
+    filename: `0001-${name}.jpg`,
+    sourceFilename: `${name}.jpg`,
+    mediaType: "image",
+    detectedAt: Date.now(),
+    pageTitle: "Review gallery",
+    pageUrl: trackedUrl
+  });
+  const storeReviews = async (items) => {
+    await local.set({ [Tracker.REVIEW_STORAGE_KEY]: Tracker.normalizeReviewItems(items) });
+    return local.data[Tracker.REVIEW_STORAGE_KEY].map((item) => item.id);
+  };
+  const queueJobs = () => ["downloadQueueState:v1", "downloadQueueHistory:v1"]
+    .flatMap((key) => local.data[key] ? local.data[key].jobs : []);
+  let reviewWrites = 0;
+  storageListeners.push((changes) => { reviewWrites += Tracker.REVIEW_STORAGE_KEY in changes ? 1 : 0; });
+  const bulkIds = await storeReviews([
+    reviewItem("bulk-one"), reviewItem("bulk-two"), reviewItem("bulk-three"), reviewItem("bulk-orphan", "tracker-gone")
+  ]);
+  const jobsBeforeBulk = new Set(queueJobs().map((job) => job.id));
+  reviewWrites = 0;
+  const bulk = await runtimeMessage({ type: "TRACKER_REVIEW_ACTION", action: "approve", ids: [...bulkIds, "tracker-gone:missing"] });
+  assert.equal(bulk.ok, true);
+  assert.equal(bulk.queued, 3);
+  assert.equal(reviewWrites, 1, "A bulk approval writes the review inbox once");
+  const bulkJobs = queueJobs().filter((job) => !jobsBeforeBulk.has(job.id));
+  assert.equal(bulkJobs.length, 1, "A bulk approval makes one batch per tracker");
+  assert.equal(bulkJobs[0].folder, "Tracked/review");
+  assert.equal(bulkJobs[0].source, trackedUrl);
+  assert.deepEqual(Array.from(bulkJobs[0].tasks, (task) => task.filename).sort(),
+    ["0001-bulk-one.jpg", "0001-bulk-three.jpg", "0001-bulk-two.jpg"]);
+  assert.deepEqual(Array.from(bulk.reviews, (item) => item.trackerId), ["tracker-gone"], "What could not be queued stays in the inbox");
+  assert.deepEqual(Object.fromEntries(Array.from(bulk.failed, ({ id, error }) => [id, error])), {
+    [bulk.reviews[0].id]: "The tracker for this review item no longer exists. Dismiss the item instead.",
+    "tracker-gone:missing": "This review item no longer exists."
+  });
+  const repeatedIds = await storeReviews([reviewItem("bulk-one"), reviewItem("bulk-two")]);
+  const repeated = await runtimeMessage({ type: "TRACKER_REVIEW_ACTION", action: "approve", ids: repeatedIds });
+  assert.deepEqual([repeated.queued, repeated.alreadyDownloaded, repeated.failed.length, repeated.reviews.length], [0, true, 0, 0],
+    "Files already in Downloads leave the inbox without a second download");
+  const dismissIds = await storeReviews([reviewItem("bulk-four"), reviewItem("bulk-five"), reviewItem("bulk-six")]);
+  reviewWrites = 0;
+  const bulkDismissed = await runtimeMessage({ type: "TRACKER_REVIEW_ACTION", action: "dismiss", ids: dismissIds.slice(0, 2) });
+  assert.deepEqual([bulkDismissed.queued, bulkDismissed.failed.length], [0, 0]);
+  assert.deepEqual(Array.from(bulkDismissed.reviews, (item) => item.id), [dismissIds[2]]);
+  assert.equal(reviewWrites, 1, "A bulk dismissal writes the review inbox once");
+  for (const ids of [[], Array.from({ length: Tracker.MAX_REVIEW_ITEMS + 1 }, (_unused, index) => `item-${index}`)]) {
+    const invalid = await runtimeMessage({ type: "TRACKER_REVIEW_ACTION", action: "dismiss", ids });
+    assert.equal(invalid.error, "The review action is invalid.");
+  }
+  await storeReviews([]);
+
   const autoTracker = await runtimeMessage({
     type: "UPSERT_TRACKER",
     tracker: {
@@ -662,6 +720,112 @@ function errorResponse(url, status, retryAfter) {
   assert.ok(restartWake.includes(Tracker.STORAGE_KEY));
   assert.deepEqual(Array.from(alarms.keys()).filter((name) => name.startsWith(Tracker.ALARM_PREFIX)).sort(), scheduled,
     "With no tracker alarm left, the schedule is rebuilt");
+
+  // A queue with room for one more file takes one approved item. The others
+  // stay in the inbox.
+  let fullQueue = DownloadQueue.emptyState();
+  while (fullQueue.jobs.reduce((total, job) => total + job.tasks.length, 0) < DownloadQueue.MAX_STORED_TASKS - 1) {
+    const waiting = DownloadQueue.MAX_STORED_TASKS - 1 - fullQueue.jobs.reduce((total, job) => total + job.tasks.length, 0);
+    fullQueue = DownloadQueue.enqueueBatch(fullQueue, Array.from({ length: Math.min(waiting, DownloadQueue.MAX_BATCH_SIZE) },
+      (_unused, index) => ({ url: `https://example.test/f/${fullQueue.jobs.length}-${index}`, filename: `${index}.jpg` })), { folder: "Busy" }).state;
+  }
+  delete local.data["downloadQueueHistory:v1"];
+  local.data["downloadQueueState:v1"] = fullQueue;
+  startBackground(browser);
+  await new Promise((resolve) => setImmediate(resolve));
+  const crowdedIds = await storeReviews([reviewItem("last-one"), reviewItem("last-two"), reviewItem("last-three")]);
+  const crowded = await runtimeMessage({ type: "TRACKER_REVIEW_ACTION", action: "approve", ids: crowdedIds });
+  assert.equal(crowded.queued, 1);
+  assert.deepEqual(Array.from(crowded.reviews, (item) => item.id), crowdedIds.slice(1), "Items the queue did not take stay in the inbox");
+  assert.deepEqual(Array.from(crowded.failed, ({ id, error }) => [id, error]),
+    crowdedIds.slice(1).map((id) => [id, "Queue capacity reached."]));
+  const refused = await runtimeMessage({ type: "TRACKER_REVIEW_ACTION", action: "approve", id: crowdedIds[1] });
+  assert.equal(refused.error, "Queue capacity reached.", "A single approval that failed is still an error");
+
+  // --- Failures of the network, and trackers that change while they run ---
+  for (const key of Object.keys(local.data)) {
+    delete local.data[key];
+  }
+  alarms.clear();
+  const keepAlives = [];
+  const navigator = { onLine: true };
+  startBackground(browser, {
+    navigator,
+    setInterval: (callback, delay) => keepAlives.push(delay),
+    clearInterval: () => keepAlives.pop()
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  pageHtml = "<!doctype html><title>Flaky gallery</title><img src='/media/a.jpg' alt='a'>";
+  const flaky = await runtimeMessage({ type: "UPSERT_TRACKER", tracker: {
+    url: trackedUrl, pageTitle: "Flaky gallery", folder: "Tracked/flaky", intervalMinutes: 1440, filters: {}, action: "download",
+    notifications: { newMatches: true, errors: true }, filenameTemplate: "{filename}", downloadInitial: false
+  } });
+  const flakyId = flaky.tracker.id;
+  const stored = () => local.data[Tracker.STORAGE_KEY].find((tracker) => tracker.id === flakyId);
+  const runByAlarm = async () => {
+    stored().nextRunAt = 0;
+    await alarmListener({ name: `${Tracker.ALARM_PREFIX}${flakyId}` });
+    return Math.round((stored().nextRunAt - Date.now()) / 60000);
+  };
+
+  // A daily tracker that found no network is not put off for a day, and a
+  // single such failure is not announced.
+  notificationRequests.length = 0;
+  fetchOverrides.set(trackedUrl, () => { throw new TypeError("NetworkError when attempting to fetch resource."); });
+  assert.equal(await runByAlarm(), 5);
+  assert.equal(notificationRequests.length, 0);
+  assert.equal(await runByAlarm(), 10);
+  assert.equal(notificationRequests.length, 1, "The second failure in a row is announced");
+  assert.equal(await runByAlarm(), 20);
+  assert.equal(notificationRequests.length, 1);
+  fetchOverrides.set(trackedUrl, errorResponse(trackedUrl, 503));
+  assert.equal(await runByAlarm(), 40);
+  fetchOverrides.set(trackedUrl, errorResponse(trackedUrl, 404));
+  assert.equal(await runByAlarm(), 1440, "A page that is gone waits for the next ordinary check");
+
+  // Another failure after one that was not announced is.
+  stored().consecutiveErrors = 0;
+  notificationRequests.length = 0;
+  fetchOverrides.set(trackedUrl, errorResponse(trackedUrl, 503));
+  await runByAlarm();
+  fetchOverrides.set(trackedUrl, errorResponse(trackedUrl, 404));
+  await runByAlarm();
+  await runByAlarm();
+  assert.deepEqual(notificationRequests.map(({ details }) => /HTTP 404/.test(details.message)), [true]);
+
+  // Without a network nothing is fetched, and that is no failure of the page.
+  navigator.onLine = false;
+  const errorsBefore = stored().consecutiveErrors;
+  const fetchesBefore = fetchRequests.length;
+  assert.equal(await runByAlarm(), 5);
+  assert.equal(fetchRequests.length, fetchesBefore);
+  assert.equal(stored().consecutiveErrors, errorsBefore);
+  navigator.onLine = true;
+
+  // While its page is read, Firefox must not stop the background, and the
+  // tracker may be turned off or deleted: then nothing is downloaded for it.
+  pageHtml += "<img src='/media/b.jpg' alt='b'>";
+  const downloadsBefore = downloadRequests.length;
+  fetchOverrides.set(trackedUrl, async () => {
+    assert.deepEqual(keepAlives.filter((delay) => delay === 20000), [20000], "A check keeps the background awake");
+    await runtimeMessage({ type: "SET_TRACKER_ENABLED", id: flakyId, enabled: false });
+    return htmlResponse(trackedUrl, pageHtml);
+  });
+  await runByAlarm();
+  assert.equal(keepAlives.length, 0);
+  assert.equal(downloadRequests.length, downloadsBefore);
+  assert.equal(stored().enabled, false);
+  await runtimeMessage({ type: "SET_TRACKER_ENABLED", id: flakyId, enabled: true });
+  stored().action = "review";
+  fetchOverrides.set(trackedUrl, async () => {
+    await runtimeMessage({ type: "DELETE_TRACKER", id: flakyId });
+    return htmlResponse(trackedUrl, pageHtml);
+  });
+  const deletedRun = await runtimeMessage({ type: "RUN_TRACKER", id: flakyId });
+  assert.deepEqual([deletedRun.ok, deletedRun.tracker], [true, null]);
+  assert.equal((local.data[Tracker.REVIEW_STORAGE_KEY] || []).length, 0, "A deleted tracker leaves nothing to review");
+  assert.equal(downloadRequests.length, downloadsBefore);
+  fetchOverrides.clear();
 
   console.log("Background tracker integration tests passed.");
   require("./support/finished.cjs")();

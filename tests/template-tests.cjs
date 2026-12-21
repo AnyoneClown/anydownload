@@ -235,6 +235,13 @@ assert.equal(
   Templates.render("{name}-{width}x{height}", { filename: "photo.avif", width: -1, height: NaN }),
   "photo-unknownxunknown.avif"
 );
+assert.equal(Templates.render("{index}-{name}", { filename: "photo.heic" }), "0001-photo.heic");
+assert.equal(Templates.render("{name}-small", { filename: "photo.jfif" }), "photo-small.jpg");
+assert.equal(
+  Templates.render("{name}-small", { filename: "photo.jfif", mimeType: "image/png" }),
+  "photo-small.png",
+  "The whole written extension is replaced"
+);
 
 const usedNames = new Set();
 assert.equal(Templates.render("{name}", { filename: "Photo.jpg" }, { usedNames }), "Photo.jpg");
@@ -411,7 +418,7 @@ assert.doesNotMatch(
 assert.match(emojiBoundary, /\.jpg$/);
 
 // A long name loses text from the page title and the original name first, so
-// fixed tokens such as {index} survive; names stay within 255 UTF-8 bytes.
+// fixed tokens such as {index} survive; names stay within 240 UTF-8 bytes.
 {
   const utf8 = (value) => Buffer.byteLength(value, "utf8");
   const loneSurrogate = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
@@ -424,13 +431,13 @@ assert.match(emojiBoundary, /\.jpg$/);
   ]) {
     const name = Templates.render(template, metadata);
     assert.match(name, pattern, template);
-    assert.ok(name.length <= Templates.MAX_FILENAME_LENGTH && utf8(name) <= 255, `${template}: ${name.length} units, ${utf8(name)} bytes`);
+    assert.ok(name.length <= Templates.MAX_FILENAME_LENGTH && utf8(name) <= 240, `${template}: ${name.length} units, ${utf8(name)} bytes`);
     assert.doesNotMatch(name, loneSurrogate);
   }
   const used = new Set();
   const names = [1, 2, 3].map(() => Templates.render("{page-title}", { filename: "photo.jpg", pageTitle: "猫".repeat(300) }, { usedNames: used }));
   assert.deepEqual(names.map((name) => name.replace(/^猫+/, "")), [".jpg", "-2.jpg", "-3.jpg"], "A duplicate's suffix is not cut off by the byte limit");
-  assert.ok(names.every((name) => utf8(name) <= 255));
+  assert.ok(names.every((name) => utf8(name) <= 240));
   assert.equal(Templates.render("{index}-{filename}", { filename: "summer.jpg", index: 2 }), "0002-summer.jpg", "Short names are unchanged");
 }
 

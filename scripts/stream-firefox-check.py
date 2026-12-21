@@ -47,7 +47,7 @@ def make_fixtures(directory):
               '-pix_fmt', 'yuv420p', '-b:v', '300k', '-c:a', 'aac', '-b:a', '64k', '-ac', '2']
     hls = ['-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod']
     ffmpeg = ['ffmpeg', '-loglevel', 'error', '-y']
-    for name in ('ts', 'sep', 'aes', 'dash', 'slow', 'stall', 'bad'):
+    for name in ('ts', 'sep', 'aes', 'dash', 'slow', 'stall', 'bad', 'odd'):
         (directory / name).mkdir()
     run(ffmpeg + source + encode + hls + ['-hls_segment_filename', 'ts/seg%03d.ts', 'ts/index.m3u8'], directory)
     run(ffmpeg + source + encode + ['-map', '0:v', '-map', '1:a'] + hls + [
@@ -78,6 +78,44 @@ def make_fixtures(directory):
         '#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://key",KEYFORMAT="com.apple.streamingkeydelivery"\n'
         '#EXTINF:2,\n../ts/seg000.ts\n#EXT-X-ENDLIST\n')
     (directory / 'bad/live.m3u8').write_text('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n../ts/seg000.ts\n')
+    make_odd_fixtures(directory, ffmpeg, source, encode)
+
+
+def make_odd_fixtures(directory, ffmpeg, source, encode):
+    """Streams whose parts are not all alike or do not fit together exactly."""
+    def playlist(name, lines):
+        (directory / 'odd' / name).write_text('\n'.join(['#EXTM3U', '#EXT-X-TARGETDURATION:2', *lines, '#EXT-X-ENDLIST', '']))
+
+    # A silent opening before the stream: one part, and more parts than are
+    # loaded ahead.
+    run(ffmpeg + source + ['-t', '2', '-map', '0:v'] + encode[:14] + ['-f', 'mpegts', 'odd/silent.ts'], directory)
+    stream = ['#EXTINF:2,\n../ts/seg000.ts', '#EXTINF:2,\n../ts/seg001.ts', '#EXTINF:2,\n../ts/seg002.ts']
+    for name, count in (('late.m3u8', 1), ('later.m3u8', 20)):
+        playlist(name, [f'#EXTINF:2,\nsilent.ts?n={index}\n#EXT-X-DISCONTINUITY' for index in range(count)] + stream)
+    # Parts that were encoded one by one overlap by the lead-in of their sound.
+    for index in range(3):
+        run(ffmpeg + source + encode + ['-t', '2', '-muxdelay', '0', '-output_ts_offset', str(10 + index * 2),
+                                        '-f', 'mpegts', f'odd/own{index}.ts'], directory)
+    playlist('own.m3u8', [f'#EXTINF:2,\nown{index}.ts' for index in range(3)])
+    # Packed audio: an ID3 tag in front of each part says when it starts.
+    run(ffmpeg + source + encode + ['-map', '1:a', '-f', 'adts', 'odd/all.aac'], directory)
+    data, frames = (directory / 'odd/all.aac').read_bytes(), []
+    while data:
+        size = (data[3] & 3) << 11 | data[4] << 3 | data[5] >> 5
+        frames.append(data[:size])
+        data = data[size:]
+    parts = []
+    for start in range(0, len(frames), 86):
+        clock = b'com.apple.streaming.transportStreamTimestamp\0' + round((1.4 + start * 1024 / 44100) * 90000).to_bytes(8, 'big')
+        tag = b'ID3\4\0\0' + bytes([0, 0, 0, len(clock) + 10]) + b'PRIV' + bytes([0, 0, 0, len(clock), 0, 0]) + clock
+        parts.append(f'#EXTINF:2,\npacked{len(parts)}.aac')
+        (directory / 'odd' / parts[-1].split('\n')[1]).write_bytes(tag + b''.join(frames[start:start + 86]))
+    playlist('audio.m3u8', parts)
+    run(ffmpeg + source + encode[:14] + ['-map', '0:v', '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod',
+                                         '-hls_segment_filename', 'odd/video%d.ts', 'odd/video.m3u8'], directory)
+    (directory / 'odd/packed.m3u8').write_text(
+        '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="en",DEFAULT=YES,URI="audio.m3u8"\n'
+        '#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x180,AUDIO="a"\nvideo.m3u8\n')
 
 
 PLAYER = b'''<!doctype html><meta charset="utf-8"><title>Stream fixture: caf\xc3\xa9 / "video"</title>
@@ -195,7 +233,12 @@ def probe(file):
                             capture_output=True, text=True, check=True)
     parsed = json.loads(result.stdout)
     decode = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(file), '-f', 'null', '-'], capture_output=True, text=True)
-    return {'duration': float(parsed['format']['duration']),
+    sound = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'a', '-show_entries', 'packet=pts_time,dts_time', '-of', 'json', str(file)],
+                           capture_output=True, text=True, check=True)
+    return {
+            # How far the decode times of the sound are from when it is heard.
+            'soundLag': max([abs(float(packet['pts_time']) - float(packet['dts_time'])) for packet in json.loads(sound.stdout)['packets']] or [0]),
+            'duration': float(parsed['format']['duration']),
             'streams': {stream['codec_name']: int(stream['nb_read_packets']) for stream in parsed['streams']},
             'decodeErrors': decode.stderr.strip()}
 
@@ -529,6 +572,30 @@ def main():
         check.ok('Orphaned scratch files are removed', check.scratch_files() == [], str(check.scratch_files()))
         main_handle = driver.command('WebDriver:GetWindowHandle')
 
+        print('Unusual streams', flush=True)
+        tab = check.open_source_tab()
+        _opened, handle = check.open_stream_page(tab, False)
+        count = len(check.wait_sources(6))
+        no_sound = 'This file has no sound'
+        for name, label, pictures, duration, notice in (
+                ('late', 'Sound that starts after a silent part', 200, 8, ''), ('own', 'Parts that overlap', 150, 6, ''),
+                ('packed', 'Packed audio', 150, 6, ''), ('later', 'Sound that starts too late to be included', 1150, 46, no_sound)):
+            driver.execute('document.getElementById("manual-input").value = arguments[0]; document.getElementById("manual-button").click();', f'{origin}/odd/{name}.m3u8')
+            count += 1
+            sources = check.wait_sources(count)
+            known = set(downloads.rglob('*.mp4'))
+            state = check.download(next(source['index'] for source in sources if source['detail'].endswith(f'/odd/{name}.m3u8')))
+            saved = [file for file in downloads.rglob('*.mp4') if file not in known]
+            details = probe(saved[0]) if len(saved) == 1 else {'streams': {}, 'duration': 0, 'decodeErrors': 'no file', 'soundLag': 0}
+            check.ok(f'{label}: complete and decodable',
+                     details['streams'].get('h264') == pictures and ('aac' in details['streams']) == (not notice) and not details['decodeErrors']
+                     and abs(details['duration'] - duration) < 0.3 and details['soundLag'] < 0.001, json.dumps(details) + json.dumps(state)[:600])
+            check.ok(f'{label}: ' + ('the page and the record say so' if notice else 'nothing is said to be missing'),
+                     (no_sound in json.dumps(state)) == bool(notice) and check.jobs()[0]['error'].startswith(notice) and bool(check.jobs()[0]['error']) == bool(notice),
+                     json.dumps(state)[:600] + json.dumps(check.jobs()[0]))
+        driver.command('WebDriver:CloseWindow')
+        check.switch(main_handle)
+
         print('Media manager', flush=True)
         jobs_before = len(check.jobs())
         tab = check.open_source_tab(page='/film.html')
@@ -571,7 +638,7 @@ def main():
         stalled = [entry for entry in log[log_mark:] if entry['path'].startswith('/stallseg/')]
         lasted = (finished.get('finishedAt', 0) - finished.get('createdAt', 0)) / 1000
         check.ok(f'The download survives {STALL_SECONDS} s without progress and without any page open ({lasted:.0f} s in all)',
-                 len(saved) == 1 and finished.get('state') == 'complete' and lasted >= STALL_SECONDS - 2 and len(stalled) == 3,
+                 len(saved) == 1 and finished.get('state') == 'complete' and lasted >= STALL_SECONDS - 2 and len({entry['path'] for entry in stalled}) == 3,
                  json.dumps(finished) + f' {len(stalled)} segment requests')
         if len(saved) == 1:
             details = probe(saved[0])
@@ -729,7 +796,8 @@ def main():
         check.ok('Private window: saved without scratch storage', good, json.dumps(state)[:600])
         if good:
             details = probe(saved[0])
-            check.ok('Private window: complete and decodable', details['streams'].get('h264') == 150 and not details['decodeErrors'], json.dumps(details))
+            check.ok('Private window: complete and decodable',
+                     details['streams'].get('h264') == 150 and not details['decodeErrors'] and details['soundLag'] < 0.001, json.dumps(details))
         check.ok('Private window: the private session cookie is used',
                  any('session=fixture' in (entry['cookie'] or '') for entry in log[log_mark:] if entry['path'].startswith('/guarded/')))
         check.ok('Private window: nothing is written to scratch storage', str(check.scratch_files()).startswith('unavailable'), str(check.scratch_files()))

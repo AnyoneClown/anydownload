@@ -297,6 +297,10 @@
     let privateContext = false;
     let contextReady = false;
     let reviewResult = "";
+    // The review cards on the page by item, with what each was drawn from; only
+    // a card whose content changed is drawn again, so its preview stays loaded.
+    let reviewCards = new Map();
+    let reviewFilterOptions = "";
     let searchTimer = null;
     // Typing in the search box redraws the list once the typing pauses.
     const SEARCH_DELAY_MS = 200;
@@ -656,30 +660,27 @@
       reviewResult = "";
       setError("");
       render();
-      let completed = 0;
       let queued = 0;
-      const failures = [];
+      let failures = [];
       try {
-        for (const review of items) {
-          try {
-            const response = await browser.runtime.sendMessage({
-              type: "TRACKER_REVIEW_ACTION", action, id: review.id
-            });
-            if (!response || !response.ok || !Array.isArray(response.reviews)) {
-              throw new Error(response && response.error || t("Firefox could not update the review inbox."));
-            }
-            reviews = response.reviews;
-            selectedReviewIds.delete(review.id);
-            completed += 1;
-            queued += count(response.queued);
-          } catch (error) {
-            failures.push(`${review.filename || t("Item")}: ${localize(String(error && error.message || error))}`);
+        try {
+          const response = await browser.runtime.sendMessage({
+            type: "TRACKER_REVIEW_ACTION", action, ids: items.map((review) => review.id)
+          });
+          if (!response || !response.ok || !Array.isArray(response.reviews)) {
+            throw new Error(response && response.error || t("Firefox could not update the review inbox."));
           }
-          const progress = { done: completed + failures.length, total: items.length };
-          elements["review-status"].textContent = action === "dismiss"
-            ? t("Dismissing: {done} of {total} reviewed…", progress)
-            : t("Adding to Downloads: {done} of {total} reviewed…", progress);
+          reviews = response.reviews;
+          queued = count(response.queued);
+          failures = Array.isArray(response.failed) ? response.failed : [];
+        } catch (error) {
+          failures = items.map((review) => ({ id: review.id, error: String(error && error.message || error) }));
         }
+        const failedIds = new Set(failures.map((failure) => failure.id));
+        for (const review of items) {
+          if (!failedIds.has(review.id)) selectedReviewIds.delete(review.id);
+        }
+        const completed = items.length - failures.length;
         for (const tracker of trackers) {
           tracker.pendingReviewCount = reviews.filter((item) => item.trackerId === tracker.id).length;
         }
@@ -690,7 +691,8 @@
           const summary = action === "dismiss"
             ? tn(failures.length, "{count} item could not be dismissed.", "{count} items could not be dismissed.")
             : tn(failures.length, "{count} item could not be downloaded.", "{count} items could not be downloaded.");
-          setError(`${summary} ${failures[0]} ${t("Remaining items stay in review.")}`);
+          const first = items.find((review) => review.id === failures[0].id);
+          setError(`${summary} ${first && first.filename || t("Item")}: ${localize(failures[0].error)} ${t("Remaining items stay in review.")}`);
         }
       } finally {
         reviewBusyIds.clear();
@@ -703,21 +705,17 @@
       }
     }
 
-    function renderReviewItem(review) {
+    function renderReviewItem(review, sourceTracker) {
       const card = document.createElement("article");
-      const busy = reviewBusyIds.has(review.id);
       card.className = "review-item";
       card.id = `review-${review.id}`;
       card.tabIndex = -1;
-      card.setAttribute("aria-busy", String(busy));
 
       const selectLabel = document.createElement("label");
       selectLabel.className = "review-selection";
       const checkbox = document.createElement("input");
       checkbox.id = `${card.id}-select`;
       checkbox.type = "checkbox";
-      checkbox.checked = selectedReviewIds.has(review.id);
-      checkbox.disabled = busy || globalBusy;
       const subject = review.filename || review.alt;
       checkbox.setAttribute("aria-label", subject ? t("Select {name}", { name: subject }) : t("Select tracked media"));
       checkbox.addEventListener("change", () => {
@@ -752,7 +750,6 @@
       const reviewName = subject || t("Tracked media");
       title.textContent = reviewName;
       title.title = reviewName;
-      const sourceTracker = trackers.find((tracker) => tracker.id === review.trackerId);
       const source = document.createElement("span");
       source.textContent = `${sourceTracker && sourceTracker.pageTitle || review.pageTitle || t("Removed tracker")}${review.detectedAt ? ` · ${formatDate(review.detectedAt)}` : ""}`;
       source.title = review.url || "";
@@ -772,7 +769,7 @@
           setError(t("Firefox could not open this media. ({error})", { error: localize(String(error.message || error)) }));
         }
       });
-      const approve = createButton(busy ? t("Working…") : t("Download"), "tracker-button approve-button", () =>
+      const approve = createButton(t("Download"), "tracker-button approve-button", () =>
         performReviewAction([review], "approve")
       );
       const dismiss = createButton(t("Dismiss"), "tracker-button", () =>
@@ -781,13 +778,43 @@
       for (const [action, button] of Object.entries({ preview: open, download: approve, dismiss })) {
         button.id = `${card.id}-${action}`;
       }
-      open.disabled = busy || globalBusy;
       approve.hidden = !sourceTracker;
-      approve.disabled = busy || globalBusy || refreshing || !sourceTracker;
-      dismiss.disabled = busy || globalBusy || refreshing;
       actions.append(open, approve, dismiss);
       card.append(selectLabel, preview, copy, actions);
-      return card;
+
+      // What follows the state of the page rather than the item.
+      const update = () => {
+        const busy = reviewBusyIds.has(review.id);
+        card.setAttribute("aria-busy", String(busy));
+        card.removeAttribute("data-focus-control");
+        checkbox.checked = selectedReviewIds.has(review.id);
+        checkbox.disabled = busy || globalBusy;
+        approve.textContent = busy ? t("Working…") : t("Download");
+        open.disabled = busy || globalBusy;
+        approve.disabled = busy || globalBusy || refreshing || !sourceTracker;
+        dismiss.disabled = busy || globalBusy || refreshing;
+      };
+      return { element: card, update };
+    }
+
+    // Puts the review cards on the page, keeping the ones already drawn.
+    function showReviewCards(visible) {
+      const previous = Array.from(reviewCards.values());
+      const next = new Map();
+      for (const review of visible) {
+        const tracker = trackers.find((item) => item.id === review.trackerId);
+        const signature = JSON.stringify([review, tracker ? [tracker.pageTitle, tracker.folder] : null]);
+        const drawn = reviewCards.get(review.id);
+        const card = drawn && drawn.signature === signature
+          ? drawn : { signature, ...renderReviewItem(review, tracker) };
+        card.update();
+        next.set(review.id, card);
+      }
+      reviewCards = next;
+      const cards = Array.from(next.values());
+      if (cards.length !== previous.length || cards.some((card, index) => card !== previous[index])) {
+        elements["review-list"].replaceChildren(...cards.map((card) => card.element));
+      }
     }
 
     function renderReviews() {
@@ -798,17 +825,21 @@
       const filter = elements["review-tracker-filter"];
       const current = filter.value;
       const trackerIds = [...new Set(reviews.map((review) => review.trackerId))];
-      const all = document.createElement("option");
-      all.value = "all";
-      all.textContent = t("All trackers");
-      filter.replaceChildren(all, ...trackerIds.map((id) => {
-        const option = document.createElement("option");
+      const options = [["all", t("All trackers")], ...trackerIds.map((id) => {
         const tracker = trackers.find((item) => item.id === id);
-        option.value = id;
-        option.textContent = `${tracker && (tracker.pageTitle || tracker.url) || t("Removed tracker")} (${reviews.filter((review) => review.trackerId === id).length})`;
-        return option;
-      }));
-      filter.value = trackerIds.includes(current) ? current : "all";
+        return [id, `${tracker && (tracker.pageTitle || tracker.url) || t("Removed tracker")} (${reviews.filter((review) => review.trackerId === id).length})`];
+      })];
+      // New options close an open list, so they are replaced only when they differ.
+      if (reviewFilterOptions !== JSON.stringify(options)) {
+        reviewFilterOptions = JSON.stringify(options);
+        filter.replaceChildren(...options.map(([value, label]) => {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = label;
+          return option;
+        }));
+        filter.value = trackerIds.includes(current) ? current : "all";
+      }
       filter.disabled = privateContext || globalBusy || !reviews.length;
       const visible = visibleReviews();
       showReviewSelection(visible);
@@ -823,7 +854,7 @@
       elements["review-tracker-filter"].hidden = trackerIds.length < 2;
       elements["review-empty"].hidden = visible.length > 0 || !reviews.length;
       elements["review-empty"].textContent = t("No items from this tracker. Choose All trackers to view the full inbox.");
-      elements["review-list"].replaceChildren(...visible.map(renderReviewItem));
+      showReviewCards(visible);
     }
 
     // The parts of the review inbox that follow the selection.

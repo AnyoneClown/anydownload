@@ -1897,10 +1897,6 @@ html.responsive-surface .app-shell {
   .image-list {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
-
-  .ig-group-tiles > .image-row {
-    width: 66px;
-  }
 }
 
 /* The toolbar needs about 740px on one row. First Filters and the layout
@@ -1940,9 +1936,12 @@ html.responsive-surface .app-shell {
     height: 0;
   }
 
+  /* Tabs that do not fit even alone (long labels with large counts) take a
+     second row instead of running out of the toolbar. */
   .media-type-tabs {
     order: 1;
     flex: 1 1 auto;
+    flex-wrap: wrap;
   }
 
   .media-type-tabs button {
@@ -2222,6 +2221,12 @@ html.responsive-surface .app-shell {
   gap: 7px 14px;
   margin-top: 9px;
 }
+
+.tracker-site-note {
+  margin: 12px 0 0;
+}
+
+.tracker-creator .tracker-site-note { grid-column: 1 / -1; margin: 0; }
 
 .tracker-note code {
   color: var(--ink);

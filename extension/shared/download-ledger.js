@@ -12,8 +12,11 @@
 
   const SCHEMA_VERSION = 1;
   const STORAGE_KEY = "downloadLedger:v1";
-  const MAX_ENTRIES = 5000;
-  const MAX_ENTRIES_PER_SITE = 500;
+  // One creator or album can hold thousands of files (a gallery keeps up to
+  // 5,000), so a site's share leaves room for several of them. Cloud sync has
+  // smaller limits of its own.
+  const MAX_ENTRIES = 20000;
+  const MAX_ENTRIES_PER_SITE = 10000;
   const MAX_FILENAME_LENGTH = 180;
   const VOLATILE_QUERY_PARAM = /^(?:x-amz-(?:algorithm|credential|date|expires|security-token|signature|signedheaders)|x-goog-(?:algorithm|credential|date|expires|signature|signedheaders)|expires?|expiry|exp|signature|sig|policy|key-pair-id|auth(?:entication)?|access[_-]?token|session[_-]?token|token|utm_[a-z0-9_]+|fbclid|gclid|dclid|_?cb|cache(?:buster)?|timestamp)$/i;
 
@@ -111,8 +114,17 @@
     return stable ? shortHash(stable) : "";
   }
 
-  function normalizeEntry(value, fallbackTime) {
-    const siteKey = siteKeyForUrl(safeProperty(value, "siteKey"));
+  // `siteKeys` remembers the addresses already parsed: thousands of entries
+  // name the same few sites.
+  function normalizeEntry(value, fallbackTime, siteKeys) {
+    const rawSite = safeProperty(value, "siteKey");
+    let siteKey = siteKeys && siteKeys.get(rawSite);
+    if (siteKey === undefined) {
+      siteKey = siteKeyForUrl(rawSite);
+      if (siteKeys) {
+        siteKeys.set(rawSite, siteKey);
+      }
+    }
     const fingerprint = normalizeFingerprint(safeProperty(value, "fingerprint"));
     if (!siteKey || !fingerprint) {
       return null;
@@ -130,13 +142,17 @@
   }
 
   // States returned by hydrate are already normalized, deduplicated and
-  // sorted; recognizing them skips re-parsing up to 5,000 URLs per call.
+  // sorted; recognizing them skips normalizing every entry again.
   const hydratedStates = new WeakSet();
 
-  function emptyState() {
-    const state = { schemaVersion: SCHEMA_VERSION, entries: [] };
+  function hydratedState(entries) {
+    const state = { schemaVersion: SCHEMA_VERSION, entries };
     hydratedStates.add(state);
     return state;
+  }
+
+  function emptyState() {
+    return hydratedState([]);
   }
 
   // A short random name each write of the ledger carries, so the writer can
@@ -144,6 +160,44 @@
   function revisionOf(value) {
     const revision = safeProperty(value, "revision");
     return typeof revision === "string" && /^[A-Za-z0-9]{1,32}$/.test(revision) ? revision : "";
+  }
+
+  // Newest first. Files completed in the same millisecond keep one fixed
+  // order, so what a limit cuts off never depends on the order of the input.
+  function newestFirst(left, right) {
+    return right.completedAt - left.completedAt ||
+      (left.siteKey < right.siteKey ? -1 : left.siteKey > right.siteKey ? 1 : 0) ||
+      (left.fingerprint < right.fingerprint ? -1 : left.fingerprint > right.fingerprint ? 1 : 0);
+  }
+
+  // The newest valid entries, each file once, within the two limits.
+  function newestEntries(rawEntries, limits) {
+    const siteKeys = new Map();
+    return newestNormalized((Array.isArray(rawEntries) ? rawEntries : [])
+      .map((entry) => normalizeEntry(entry, 0, siteKeys))
+      .filter(Boolean), limits);
+  }
+
+  function newestNormalized(normalized, limits) {
+    const perSite = limits && limits.perSite || MAX_ENTRIES_PER_SITE;
+    const total = limits && limits.total || MAX_ENTRIES;
+    const siteCounts = new Map();
+    const unique = new Set();
+    const entries = [];
+    for (const entry of normalized.sort(newestFirst)) {
+      if (entries.length >= total) {
+        break;
+      }
+      const key = `${entry.siteKey}\n${entry.fingerprint}`;
+      const siteCount = siteCounts.get(entry.siteKey) || 0;
+      if (unique.has(key) || siteCount >= perSite) {
+        continue;
+      }
+      unique.add(key);
+      siteCounts.set(entry.siteKey, siteCount + 1);
+      entries.push(entry);
+    }
+    return entries;
   }
 
   function hydrate(value) {
@@ -157,29 +211,7 @@
     if (Number.isFinite(version) && version > SCHEMA_VERSION) {
       return emptyState();
     }
-    const entries = [];
-    const unique = new Set();
-    const siteCounts = new Map();
-    const rawEntries = Array.isArray(safeProperty(value, "entries"))
-      ? safeProperty(value, "entries")
-      : [];
-    const normalized = rawEntries
-      .map((entry) => normalizeEntry(entry, 0))
-      .filter(Boolean)
-      .sort((left, right) => right.completedAt - left.completedAt);
-    for (const entry of normalized) {
-      const key = `${entry.siteKey}\n${entry.fingerprint}`;
-      const siteCount = siteCounts.get(entry.siteKey) || 0;
-      if (unique.has(key) || siteCount >= MAX_ENTRIES_PER_SITE || entries.length >= MAX_ENTRIES) {
-        continue;
-      }
-      unique.add(key);
-      siteCounts.set(entry.siteKey, siteCount + 1);
-      entries.push(entry);
-    }
-    const state = { schemaVersion: SCHEMA_VERSION, entries };
-    hydratedStates.add(state);
-    return state;
+    return hydratedState(newestEntries(safeProperty(value, "entries")));
   }
 
   function recordCompletions(inputState, additions, options) {
@@ -192,10 +224,7 @@
         incoming.push(entry);
       }
     }
-    return hydrate({
-      schemaVersion: SCHEMA_VERSION,
-      entries: [...incoming, ...current.entries]
-    });
+    return hydratedState(newestNormalized([...incoming, ...current.entries]));
   }
 
   return Object.freeze({
@@ -205,6 +234,7 @@
     MAX_ENTRIES_PER_SITE,
     emptyState,
     hydrate,
+    newestEntries,
     revisionOf,
     recordCompletions,
     mediaFingerprint,

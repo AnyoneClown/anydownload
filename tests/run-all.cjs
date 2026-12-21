@@ -25,6 +25,10 @@ const TIMEOUT_MS = Number.parseInt(process.env.TEST_TIMEOUT_MS || "", 10) > 0
   ? Number.parseInt(process.env.TEST_TIMEOUT_MS, 10)
   : 3 * 60 * 1000;
 const GUARD = path.join(testsDirectory, "support", "finish-guard.cjs");
+// Node 24 now and then crashes (SIGSEGV) while a test runs: V8 collects garbage
+// on entry to a function its baseline compiler (Sparkplug) built and follows a
+// stale pointer. The tests need no baseline compiler, so they run without it.
+const NODE_FLAGS = ["--no-sparkplug"];
 
 function discover(filters) {
   const files = fs.readdirSync(testsDirectory)
@@ -54,7 +58,7 @@ function runFile(name) {
         output += chunk;
       }
     };
-    const child = spawn(process.execPath, ["--require", GUARD, path.join(testsDirectory, name)], {
+    const child = spawn(process.execPath, [...NODE_FLAGS, "--require", GUARD, path.join(testsDirectory, name)], {
       cwd: root,
       stdio: ["ignore", "pipe", "pipe"]
     });

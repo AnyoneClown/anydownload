@@ -374,6 +374,129 @@ async function syncConflictsAndConcurrentEdits() {
   assert.deepEqual(Model.snapshot(unchanged.local), base);
 }
 
+// Sync carries a site's 500 newest downloaded files. This device keeps the
+// marks of all the others, and a second sync finds nothing left to send.
+async function syncKeepsOlderDownloadedMarks() {
+  const LEDGER = "downloadLedger:v1";
+  const entry = (index) => ({
+    siteKey: "https://creator.test", fingerprint: index.toString(16).padStart(16, "0"), completedAt: index,
+    filename: `${index}.jpg`, mediaType: "image"
+  });
+  let row = { revision: 4, payload: Model.snapshot({ [LEDGER]: { entries: [entry(2001), entry(2002)] } }) };
+  const h = harness({
+    stored: { [LEDGER]: { schemaVersion: 1, entries: Array.from({ length: 870 }, (_value, index) => entry(index + 1)) }, [STATE]: signedState() },
+    fetch(call) {
+      if (call.method === "GET") {
+        return response([new URL(call.url).searchParams.get("select") === "revision" ? { revision: row.revision } : row]);
+      }
+      row = { revision: call.body.revision, payload: call.body.payload };
+      return response([{ revision: row.revision }]);
+    }
+  });
+  await h.runtime.ready;
+  assert.equal((await h.message("sync")).ok, true);
+  assert.equal(Object.keys(row.payload).length, 500, "The synced copy keeps its limit");
+  assert.equal(h.local[LEDGER].entries.length, 872, "Nothing downloaded here is forgotten, and the other device's files are added");
+  const revision = row.revision;
+  assert.equal((await h.message("sync")).ok, true);
+  assert.equal(row.revision, revision, "Unchanged files are not sent again");
+}
+
+// A refused refresh token ends the session on this device; the account link and
+// the merge base stay, so signing in again continues where the sync stopped.
+async function refusedSession() {
+  const base = { [IGNORE]: 100, mediaLayout: "grid" };
+  const expired = (values) => ({ mediaLayout: "grid", [STATE]: signedState({ revision: 4, base,
+    session: { ...signedState().session, expiresAt: 1 }, ...values }) });
+  for (const [status, body] of [[400, { error_code: "refresh_token_not_found" }], [401, {}]]) {
+    let revoked = true;
+    const h = harness({ stored: expired(), fetch: (call) => {
+      if (call.url.includes("grant_type=refresh_token")) return revoked ? response(body, status) : response(token());
+      if (call.url.includes("/auth/v1/token")) return response(token());
+      if (call.url.endsWith("/auth/v1/user")) return response({ id: USER });
+      return response(call.method === "GET" ? [{ revision: 4, payload: base }] : [{ revision: call.body.revision }]);
+    } });
+    await h.runtime.ready;
+    const result = await h.message("sync");
+    assert.deepEqual([result.ok, result.signedIn, result.accountBound, result.error], [false, false, true, "Your cloud session expired. Sign in again."]);
+    assert.equal(h.local[STATE].session, null);
+    assert.equal(h.local[STATE].revision, 4);
+    assert.deepEqual(h.local[BASE], base, "The merge base waits for the next sign-in");
+    assert.equal(await h.browser.alarms.get("anydownload-cloud-sync"), undefined, "Nothing asks again every minute with a refused token");
+    const before = h.calls.length;
+    await h.browser.alarms.onAlarm.emit({ name: "anydownload-cloud-sync" });
+    assert.equal(h.calls.length, before);
+    assert.equal((await h.message("status")).error, "Your cloud session expired. Sign in again.", "The page keeps saying why sync stopped");
+    const list = (await h.browser.runtime.onMessage.emit({ type: "INTEGRATIONS", action: "list" }, h.sender("integrations/integrations.html")))[0];
+    assert.deepEqual(list, { ok: false, code: "signin" });
+
+    revoked = false;
+    const login = await beginLogin(h);
+    await h.callback(callbackUrl(login));
+    assert.equal((await h.message("status")).signedIn, true);
+    assert.equal((await h.browser.alarms.get("anydownload-cloud-sync")).periodInMinutes, 1);
+    assert.deepEqual(h.calls.at(-1).body.payload, { mediaLayout: "grid" }, "A rule removed on this device is still removed after signing in again");
+  }
+  for (const status of [409, 429, 500, 503]) {
+    const h = harness({ stored: expired(), fetch: () => response({}, status) });
+    await h.runtime.ready;
+    const result = await h.message("sync");
+    assert.deepEqual([result.ok, result.signedIn], [false, true], `HTTP ${status} passes and keeps the session`);
+    assert.equal(h.local[STATE].session.refreshToken, "refresh-old");
+    assert.equal((await h.browser.alarms.get("anydownload-cloud-sync")).periodInMinutes, 1);
+  }
+}
+
+// The cloud record was removed or restored from an older copy: that is not a
+// deletion made on another device.
+async function lostCloudRecord() {
+  const entries = Array.from({ length: 501 }, (_unused, index) => ({ siteKey: SITE, fingerprint: index.toString(16).padStart(16, "0"),
+    filename: `photo-${index}.jpg`, mediaType: "image", completedAt: 1000 + index }));
+  const settings = { [IGNORE]: 100, mediaLayout: "list", filenameTemplate: "{filename}" };
+  const stored = { ...settings, "downloadLedger:v1": { schemaVersion: 1, entries } };
+  const base = Model.snapshot(stored);
+  const cloud = (rows) => (call) => {
+    if (call.method === "GET") return response(rows);
+    rows[0] = { revision: call.body.revision, payload: call.body.payload };
+    return response([{ revision: call.body.revision }]);
+  };
+  const older = { includeBackgrounds: true, mediaLayout: "grid", [PRIVATE_IGNORE]: 50 };
+  for (const row of [null, { revision: 3, payload: older }]) {
+    const rows = row ? [clone(row)] : [];
+    const h = harness({ stored: { ...stored, [STATE]: signedState({ revision: 7, base }) }, fetch: cloud(rows) });
+    await h.runtime.ready;
+    assert.equal((await h.message("sync")).error, "");
+    for (const [key, value] of Object.entries(settings)) {
+      assert.deepEqual(h.local[key], value, `${key} stays on this device`);
+      assert.deepEqual(rows[0].payload[key], value, `${key} returns to the cloud`);
+    }
+    assert.equal(h.local["downloadLedger:v1"].entries.length, 501, "Every downloaded file stays marked");
+    assert.equal(Object.keys(rows[0].payload).filter((key) => key.startsWith("ledger:")).length, 500, "The cloud copy keeps its own limit");
+    assert.equal(rows[0].revision, row ? 4 : 1);
+    assert.equal(h.local[STATE].revision, rows[0].revision);
+    assert.deepEqual(h.local[BASE], rows[0].payload);
+    if (row) {
+      assert.equal(h.local[PRIVATE_IGNORE], 50, "What only the restored copy has is kept too");
+      assert.equal(h.local.includeBackgrounds, true);
+    }
+  }
+
+  // The first sign-in with an account that has no record yet.
+  const rows = [];
+  const fresh = harness({ stored, fetch: (call, context) => call.url.includes("/auth/v1/token") ? response(token())
+    : call.url.endsWith("/auth/v1/user") ? response({ id: USER }) : cloud(rows)(call, context) });
+  await fresh.callback(callbackUrl(await beginLogin(fresh)));
+  assert.deepEqual(rows[0], { revision: 1, payload: base }, "A new account receives what this device has");
+  assert.deepEqual([fresh.local[IGNORE], fresh.local.mediaLayout, fresh.local["downloadLedger:v1"].entries.length], [100, "list", 501]);
+
+  // A deletion made on another device still arrives with a newer record.
+  const deleted = harness({ stored: { ...stored, [STATE]: signedState({ revision: 7, base }) },
+    fetch: cloud([{ revision: 8, payload: { mediaLayout: "list" } }]) });
+  await deleted.runtime.ready;
+  await deleted.message("sync");
+  assert.equal(Object.hasOwn(deleted.local, IGNORE), false);
+}
+
 async function revokedPermissions() {
   for (const permission of ["origins", "data"]) {
     const h = harness({ stored: { includeBackgrounds: true, [STATE]: signedState() } });
@@ -748,7 +871,7 @@ async function quietWakes() {
 }
 
 (async () => {
-  for (const check of [consentAndTrust, sharedProjectMigration, authentication, refreshAndOwnership, syncConflictsAndConcurrentEdits, revokedPermissions, journalRecovery, automaticDevices, syncProgressAndCancellation, integrationsSecurity, idlePollSkipsLocalSnapshot, snapshotReadsOnlySyncedKeys, quietWakes, integrationConflicts]) await check();
+  for (const check of [consentAndTrust, sharedProjectMigration, authentication, refreshAndOwnership, refusedSession, lostCloudRecord, syncConflictsAndConcurrentEdits, syncKeepsOlderDownloadedMarks, revokedPermissions, journalRecovery, automaticDevices, syncProgressAndCancellation, integrationsSecurity, idlePollSkipsLocalSnapshot, snapshotReadsOnlySyncedKeys, quietWakes, integrationConflicts]) await check();
   console.log("Cloud sync runtime tests passed.");
   require("./support/finished.cjs")();
 })().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -20,6 +20,26 @@
   function errorMessage(code) { return MESSAGES[code] || MESSAGES.source_failed; }
   function failure(code) { return Object.assign(new Error(errorMessage(code)), { code }); }
 
+  // Skips the XML declaration, comments and the document type one by one.
+  function startsWithSvg(text) {
+    let position = 0;
+    for (;;) {
+      while (position < text.length && /\s/.test(text[position])) position += 1;
+      const rest = text.slice(position, position + 32).toLowerCase();
+      if (/^<svg[\s>/]/.test(rest)) return true;
+      const documentType = /^<!doctype\s+svg[\s>[]/.test(rest);
+      const end = rest.startsWith("<!--") ? "-->" : rest.startsWith("<?") ? "?>" : ">";
+      if (end === ">" && !documentType) return false;
+      let from = position + 2;
+      // The internal subset, <!DOCTYPE svg [ ... ]>, may hold ">" itself.
+      const subset = documentType ? text.indexOf("[", from) : -1;
+      if (subset >= 0 && subset < text.indexOf(">", from)) from = text.indexOf("]", subset);
+      const close = from < 0 ? -1 : text.indexOf(end, from);
+      if (close < 0) return false;
+      position = close + end.length;
+    }
+  }
+
   function contentTypeForBytes(bytes) {
     const head = new TextDecoder("latin1").decode(bytes.subarray(0, 32));
     if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
@@ -36,7 +56,7 @@
     }
     if (bytes[0] === 0xff && bytes[1] === 0x0a || head.slice(4, 8) === "JXL ") return "image/jxl";
     const text = new TextDecoder().decode(bytes.subarray(0, 4096));
-    if (/^\s*(?:<\?xml[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg(?:\s|>)/i.test(text)) return "image/svg+xml";
+    if (startsWithSvg(text)) return "image/svg+xml";
     return "";
   }
 

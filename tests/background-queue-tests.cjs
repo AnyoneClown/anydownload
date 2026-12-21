@@ -9,7 +9,11 @@ const I18n = require("../extension/shared/i18n.js");
 
 const QUEUE_STORAGE_KEY = "downloadQueueState:v1";
 const QUEUE_HISTORY_KEY = "downloadQueueHistory:v1";
+const QUEUE_CHANGES_KEY = "downloadQueueChanges:v1";
 const DOWNLOAD_SETTINGS_KEY = "downloadSettings:v1";
+const EXTENSION_ID = "anydownload@fixture";
+// Completed files reach the ledger after 15 seconds, or 100 at once.
+const LEDGER_TIMER_MS = 15000;
 
 function copy(value) {
   if (value === undefined) {
@@ -145,12 +149,41 @@ function createHarness(options = {}) {
   let queueHydrationCalls = 0;
   const downloads = new Map();
   for (const item of options.downloads || []) {
-    downloads.set(item.id, copy(item));
+    downloads.set(item.id, { byExtensionId: EXTENSION_ID, ...copy(item) });
   }
   let nextDownloadId = Math.max(0, ...downloads.keys()) + 1;
 
   function downloadSnapshot(item) {
-    return item ? copy(item) : null;
+    if (!item) {
+      return null;
+    }
+    const snapshot = { ...item };
+    delete snapshot.settle;
+    delete snapshot.ranges;
+    return copy(snapshot);
+  }
+
+  // Stopping and going on as in Firefox 162. A server that sends
+  // "Accept-Ranges: none" (ranges: "none") leaves nothing to resume; one that
+  // says nothing about ranges ("unknown") looks resumable until it is tried.
+  function stopDownload(item, paused) {
+    const resumable = paused && item.ranges !== "none";
+    const delta = { state: "interrupted", paused: resumable, canResume: resumable, error: "USER_CANCELED" };
+    emitDownloadChange(item.id, delta).catch(() => undefined);
+  }
+
+  // Answers only when the file has finished.
+  function goOnWithDownload(item) {
+    const finished = new Promise((resolve, reject) => {
+      item.settle = { resolve, reject };
+    });
+    finished.catch(() => undefined);
+    emitDownloadChange(item.id, { state: "in_progress", paused: false, canResume: false, error: "" }).catch(() => undefined);
+    if (item.ranges === "unknown") {
+      setTimeout(() => emitDownloadChange(item.id, { state: "interrupted", paused: false, error: "NETWORK_FAILED" })
+        .catch(() => undefined), 0);
+    }
+    return finished;
   }
 
   const browser = {
@@ -173,6 +206,8 @@ function createHarness(options = {}) {
         downloads.set(id, {
           id,
           incognito: Boolean(details.incognito),
+          byExtensionId: EXTENSION_ID,
+          ...(typeof options.ranges === "function" ? { ranges: options.ranges(details) } : {}),
           url: details.url,
           filename: `/Users/tester/Downloads/${details.filename}`,
           state: "in_progress",
@@ -202,7 +237,7 @@ function createHarness(options = {}) {
         if (!item) {
           throw new Error("Unknown download");
         }
-        item.paused = true;
+        stopDownload(item, true);
       },
       async resume(id) {
         resumeCalls.push(id);
@@ -213,8 +248,10 @@ function createHarness(options = {}) {
         if (!item) {
           throw new Error("Unknown download");
         }
-        item.paused = false;
-        item.state = "in_progress";
+        if (item.canResume === false) {
+          throw new Error(`Download ${id} cannot be resumed`);
+        }
+        return goOnWithDownload(item);
       },
       async cancel(id) {
         cancelCalls.push(id);
@@ -225,8 +262,7 @@ function createHarness(options = {}) {
         if (!item) {
           throw new Error("Unknown download");
         }
-        item.state = "interrupted";
-        item.error = "USER_CANCELED";
+        stopDownload(item, false);
       }
     },
     menus: {
@@ -243,6 +279,7 @@ function createHarness(options = {}) {
       }
     },
     runtime: {
+      id: EXTENSION_ID,
       lastError: null,
       getURL(value) {
         return `moz-extension://anydownload/${value}`;
@@ -324,7 +361,8 @@ function createHarness(options = {}) {
       async get(id) {
         return { id, incognito: false };
       },
-      async update() {}
+      async update() {},
+      ...(options.windows || {})
     },
     scripting: {
       async executeScript() {
@@ -454,6 +492,10 @@ function createHarness(options = {}) {
     assert.ok(item, `Download ${id} must exist before an event is emitted`);
     for (const [key, value] of Object.entries(delta)) {
       item[key] = value;
+    }
+    if (item.settle && ["complete", "interrupted"].includes(delta.state)) {
+      item.settle[delta.state === "complete" ? "resolve" : "reject"](new Error("Download canceled."));
+      item.settle = null;
     }
     const change = { id };
     for (const [key, value] of Object.entries(delta)) {
@@ -1750,7 +1792,7 @@ async function testProgressEventsAvoidDurableWriteAmplification() {
 }
 
 // A completed file rewrites only the running work, once; finished batches
-// and the ledger are written when a batch ends.
+// and the ledger are written together a little later.
 async function testCompletedFilesWriteOnce() {
   const harness = createHarness();
   // Older finished work that a completed file must not rewrite.
@@ -1774,12 +1816,13 @@ async function testCompletedFilesWriteOnce() {
   }
   await waitFor(() => storedQueue(harness.local.dump()).jobs.every((job) => job.status === "complete"),
     "The measured batch finishes");
+  await harness.fireTimers(LEDGER_TIMER_MS);
   const queueWrites = writes.filter((keys) => keys.includes(QUEUE_STORAGE_KEY)).length;
   const historyWrites = writes.filter((keys) => keys.includes(QUEUE_HISTORY_KEY)).length;
   const ledgerWrites = writes.filter((keys) => keys.includes("downloadLedger:v1")).length;
   assert.ok(queueWrites <= count + 1, `One queue write per completed file (${queueWrites} for ${count})`);
-  assert.equal(historyWrites, 1, "Finished batches are written when one ends, not per file");
-  assert.equal(ledgerWrites, 1, "The ledger is written when the batch ends, not per file");
+  assert.equal(historyWrites, 1, "Finished batches are written once, not per file");
+  assert.equal(ledgerWrites, 1, "The ledger is written once for both batches");
   const stored = harness.local.dump();
   assert.equal(stored[QUEUE_STORAGE_KEY].jobs.length, 0, "Only running work stays in the queue record");
   assert.equal(stored[QUEUE_HISTORY_KEY].jobs.length, 2);
@@ -1791,9 +1834,18 @@ async function testCompletedFilesWriteOnce() {
   await running.emitDownloadChange(1, { state: "complete", bytesReceived: 5, totalBytes: 5 });
   assert.equal(running.local.dump()["downloadLedger:v1"], undefined, "One file of a running batch waits");
   assert.equal(await mediaStatus(running, "running", 1), "downloaded", "The queue still marks it as downloaded");
-  await running.fireTimers(15000);
+  await running.fireTimers(LEDGER_TIMER_MS);
   await waitFor(() => running.local.dump()["downloadLedger:v1"], "The ledger is written after a short delay");
   assert.equal(running.local.dump()["downloadLedger:v1"].entries.length, 1);
+
+  // The background may stop before that: the next one writes what is missing.
+  const stopped = createHarness();
+  await stopped.send(batchMessage(1, "stopped"));
+  await stopped.emitDownloadChange(1, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  assert.equal(stopped.local.dump()["downloadLedger:v1"], undefined);
+  const next = createHarness({ local: stopped.local.dump(), downloads: Array.from(stopped.downloads.values()) });
+  await waitFor(() => next.local.dump()["downloadLedger:v1"], "A background that starts again writes the ledger");
+  assert.equal(next.local.dump()["downloadLedger:v1"].entries.length, 1);
 
   // Clearing finished files writes the ledger first.
   const clearing = createHarness();
@@ -1814,6 +1866,7 @@ async function testWakeWithoutRunningWork() {
   for (let id = 1; id <= 3; id += 1) {
     await first.emitDownloadChange(id, { state: "complete", bytesReceived: 5, totalBytes: 5 });
   }
+  await first.fireTimers(LEDGER_TIMER_MS);
   await waitFor(() => first.local.dump()[QUEUE_STORAGE_KEY].jobs.length === 0, "The batch is filed as finished");
   const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
   const woken = createHarness({ local: first.local.dump(), downloads: Array.from(first.downloads.values()) });
@@ -1857,6 +1910,20 @@ async function testExpiredBunkrLinksFailClearly() {
   assert.equal(expired.status, "interrupted");
   assert.equal(expired.error, "The Bunkr link expired. Rescan the album, then download the files again.");
   assert.equal(expired.retryAt, 0, "An expired link is not retried automatically");
+
+  // A large album whose links all expired ends at once, not a few files per
+  // write of the whole queue.
+  const album = createHarness();
+  const writesBefore = album.local.setCallCount;
+  await album.send({
+    type: "DOWNLOAD_BATCH", folder: "AnyDownload/bunkr", pageUrl: "https://bunkr.cr/a/AbCd1234",
+    items: Array.from({ length: 400 }, (_value, index) => ({ url: link(`old-${index}`, seconds - 60), filename: `old-${index}.jpg` }))
+  });
+  assert.equal(album.downloadCalls.length, 0);
+  const ended = (await album.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false })).snapshot;
+  assert.equal(ended.jobs[0].status, "interrupted");
+  assert.equal(ended.stats.lifetime.failed, 400, "Every file is counted once");
+  assert.ok(album.local.setCallCount - writesBefore <= 4, `${album.local.setCallCount - writesBefore} writes`);
 
   // The same parameters on another site mean nothing.
   const other = createHarness();
@@ -1942,6 +2009,7 @@ async function testCompletedDownloadLedgerAndStatusLookup() {
     totalBytes: 4096,
     filename: "/Users/tester/Downloads/AnyDownload/ledger/final-photo.jpg"
   });
+  await harness.fireTimers(LEDGER_TIMER_MS);
   await waitFor(
     () => Boolean(harness.local.dump()["downloadLedger:v1"]),
     "A completed queue task must be written to the download ledger"
@@ -2139,7 +2207,9 @@ async function testStaleDownloadIdsFromEarlierSessionsAreNotTrusted() {
   });
   const dashboard = await restarted.send({ type: "GET_DOWNLOAD_DASHBOARD", incognito: false });
   const tasks = dashboard.snapshot.jobs[0].tasks;
-  assert.equal(tasks[0].status, "interrupted", "An unrelated download reusing a stored id must not complete the task");
+  assert.equal(tasks[0].status, "in_progress", "An unrelated download reusing a stored id must not complete the task");
+  assert.deepEqual(restarted.downloadCalls.map((call) => call.url), ["https://stale.example/old-photo.jpg"],
+    "A file that was downloading when Firefox closed starts anew");
   assert.equal(tasks[1].status, "complete", "Firefox's uniquified file name must still identify the task");
   assert.equal(dashboard.snapshot.summary.complete, 1);
 }
@@ -2522,8 +2592,12 @@ async function testAutomaticRetryLeavesOtherInterruptionsAlone() {
   await paused.emitDownloadChange(1, { state: "in_progress", paused: false, error: "" });
   snapshot = await dashboardOf(paused);
   assert.equal(snapshot.jobs[0].tasks[0].status, "in_progress");
-  // A real failure after the resume is still retried.
+  // The first failure after the resume starts the file anew; a later one is
+  // an ordinary failure and is retried.
   await interrupt(paused, 1, "NETWORK_FAILED");
+  snapshot = await dashboardOf(paused);
+  assert.deepEqual([snapshot.jobs[0].tasks[0].status, snapshot.jobs[0].tasks[0].autoRetries], ["in_progress", 0]);
+  await interrupt(paused, paused.downloadCalls.at(-1).id, "NETWORK_FAILED");
   snapshot = await dashboardOf(paused);
   assert.equal(snapshot.jobs[0].tasks[0].status, "queued");
   assert.equal(snapshot.summary.retrying, 1);
@@ -2817,8 +2891,9 @@ async function testConflictActionSetting() {
     }]
   });
   const snapshot = await dashboardOf(restarted);
-  assert.deepEqual(snapshot.jobs[0].tasks.map((task) => task.status), ["interrupted", "complete", "complete"],
+  assert.deepEqual(snapshot.jobs[0].tasks.map((task) => task.status), ["in_progress", "complete", "complete"],
     "Reconciliation must reject a reused id and still accept an unrenamed file under overwrite");
+  assert.equal(restarted.downloadCalls.length, 1);
   assert.equal(snapshot.jobs[0].tasks[0].autoRetries, 0, "A stale id is not a transient interruption");
   assert.equal(restarted.alarms.size, 0);
 }
@@ -3048,6 +3123,7 @@ async function testClearHistoryAction() {
   const privateIds = harness.downloadCalls.filter((call) => call.incognito).map((call) => call.id);
   await harness.emitDownloadChange(privateIds[0], { state: "complete" });
   await harness.emitDownloadChange(privateIds[1], { state: "complete" });
+  await harness.fireTimers(LEDGER_TIMER_MS);
 
   let snapshot = await dashboardOf(harness);
   assert.deepEqual(
@@ -3121,7 +3197,364 @@ async function testClearHistoryAction() {
   assert.equal((await queueAction(summaries, "clear_everything", "all", "")).ok, false);
 }
 
+// Firefox's resume() answers only when the file has finished.
+async function testResumeDoesNotWaitForTheFile() {
+  const harness = createHarness();
+  await harness.send(batchMessage(4, "resume"));
+  await queueAction(harness, "pause", "all", "");
+  assert.deepEqual((await dashboardOf(harness)).jobs[0].tasks.map((task) => task.status), Array(4).fill("paused"));
+  const resumed = await Promise.race([
+    queueAction(harness, "resume", "all", ""),
+    new Promise((resolve) => setTimeout(() => resolve("waiting"), 500))
+  ]);
+  assert.equal(resumed.ok, true, "Resume all answers while the files are still downloading");
+  assert.deepEqual(resumed.snapshot.jobs[0].tasks.map((task) => task.status),
+    ["in_progress", "in_progress", "in_progress", "queued"]);
+  assert.deepEqual(harness.resumeCalls, [1, 2, 3], "All of them go on at once");
+  await harness.emitDownloadChange(2, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  assert.equal(harness.downloadCalls.length, 4, "The next file starts as soon as one has finished");
+}
+
+// A server that cannot send the rest of a file: Firefox either keeps nothing
+// when it stops, or fails as soon as it goes on. Both files start anew.
+async function testPausedFilesOfServersWithoutRangesStartAnew() {
+  const harness = createHarness({ ranges: (details) => /2\.jpg$/.test(details.url) ? "none" : /3\.jpg$/.test(details.url) ? "unknown" : "" });
+  await harness.send(batchMessage(3, "ranges"));
+  const paused = await queueAction(harness, "pause", "all", "");
+  assert.equal(paused.ok, true, paused.error);
+  assert.deepEqual((await dashboardOf(harness)).jobs[0].tasks.map((task) => [task.status, task.error]), Array(3).fill(["paused", ""]));
+  const resumed = await queueAction(harness, "resume", "all", "");
+  assert.equal(resumed.ok, true, resumed.error);
+  assert.deepEqual(harness.resumeCalls, [1, 3], "There is nothing to resume of the file Firefox dropped");
+  await waitFor(() => harness.downloadCalls.length === 5, "Both files must start anew by themselves");
+  assert.deepEqual(harness.downloadCalls.slice(3).map((call) => call.url).sort(),
+    [harness.downloadCalls[1].url, harness.downloadCalls[2].url].sort());
+  const snapshot = await dashboardOf(harness);
+  assert.deepEqual(snapshot.jobs[0].tasks.map((task) => [task.status, task.autoRetries]), Array(3).fill(["in_progress", 0]));
+  assert.equal(snapshot.stats.lifetime.failed, 0, "That is no failure of the file");
+}
+
+// When the computer sleeps, Firefox stops what runs and goes on some seconds
+// after it wakes up, with the same download ids.
+async function testSleepAndWakeKeepTheBatchGoing() {
+  const harness = createHarness();
+  await harness.send(batchMessage(3, "sleep"));
+  const stopped = { state: "interrupted", error: "USER_CANCELED" };
+  await harness.emitDownloadChange(1, { ...stopped, paused: true, canResume: true });
+  await harness.emitDownloadChange(2, { ...stopped, paused: true, canResume: true });
+  await harness.emitDownloadChange(3, { ...stopped, paused: false, canResume: false });
+  const running = { state: "in_progress", paused: false, canResume: false, error: "" };
+  for (const id of [1, 2, 3]) {
+    await harness.emitDownloadChange(id, running);
+  }
+  await harness.emitDownloadChange(2, { state: "interrupted", paused: false, error: "NETWORK_FAILED" });
+  let snapshot = await dashboardOf(harness);
+  assert.deepEqual(snapshot.jobs[0].tasks.map((task) => [task.status, task.downloadId, task.autoRetries]),
+    [["in_progress", 1, 0], ["in_progress", 4, 0], ["in_progress", 3, 0]]);
+  for (const id of [1, 3, 4]) {
+    await harness.emitDownloadChange(id, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  }
+  snapshot = await dashboardOf(harness);
+  assert.equal(snapshot.jobs[0].status, "complete");
+  assert.equal(harness.downloadCalls.length, 4, "No file is downloaded a second time");
+  await harness.fireTimers(LEDGER_TIMER_MS);
+  assert.equal(harness.local.dump()["downloadLedger:v1"].entries.length, 3);
+}
+
+// A host that is down or limits requests must not fail a whole batch: its
+// files wait, and one file at a time finds out whether it works again.
+async function testHeldHostKeepsItsFilesWaiting() {
+  const harness = createHarness();
+  await harness.send(batchMessage(40, "held"));
+  const others = { type: "DOWNLOAD_BATCH", incognito: false, folder: "AnyDownload/other", items: [
+    { url: "https://other.example/x.jpg", filename: "x.jpg" }] };
+  for (const id of [1, 2, 3]) {
+    await interrupt(harness, id, "SERVER_FAILED");
+  }
+  let started = harness.downloadCalls.length;
+  assert.ok(started <= 5, `${started} files started`);
+  for (const call of harness.downloadCalls.slice(3)) {
+    await interrupt(harness, call.id, "SERVER_FAILED");
+  }
+  started = harness.downloadCalls.length;
+  let snapshot = await dashboardOf(harness);
+  assert.deepEqual([snapshot.summary.failed, snapshot.summary.pending], [0, 40]);
+  assert.ok(snapshot.summary.retrying >= 3, "The tried files are shown as waiting");
+  const waits = snapshot.jobs[0].tasks.filter((task) => task.retryAt).map((task) => task.retryAt - Date.now());
+  assert.ok(waits.every((wait) => wait > 25000 && wait <= 30000), waits.join());
+  assert.ok(harness.alarms.has(RETRY_ALARM), "An alarm wakes the queue when the wait is over");
+
+  // Another host goes on meanwhile.
+  await harness.send(others);
+  assert.equal(harness.downloadCalls.at(-1).url, "https://other.example/x.jpg");
+  await harness.emitDownloadChange(harness.downloadCalls.at(-1).id, { state: "complete" });
+  started += 1;
+
+  // The state survives a stopped background; one file is tried, one that has
+  // not failed before, and twice as long a wait follows.
+  const woken = createHarness({ local: harness.local.dump(), session: harness.session.dump(),
+    downloads: Array.from(harness.downloads.values()), timeOffset: 31000 });
+  await waitFor(() => woken.downloadCalls.length === 1, "One file must be tried after the wait");
+  await dashboardOf(woken);
+  assert.equal(woken.downloadCalls.length, 1);
+  assert.equal(harness.downloadCalls.some((call) => call.url === woken.downloadCalls[0].url), false);
+  await interrupt(woken, woken.downloadCalls[0].id, "NETWORK_FAILED");
+  snapshot = await dashboardOf(woken);
+  assert.equal(snapshot.summary.failed, 0);
+  assert.ok(Math.abs(woken.alarms.get(RETRY_ALARM).when - Date.now() - 31000 - 60000) < 5000, "The next wait is a minute");
+
+  // The host works again: the whole batch goes on.
+  woken.advanceTime(61000);
+  await woken.fireAlarm(RETRY_ALARM);
+  assert.equal(woken.downloadCalls.length, 2);
+  await woken.emitDownloadChange(woken.downloadCalls[1].id, { state: "complete" });
+  assert.equal(woken.downloadCalls.length, 5, "One finished file ends the wait for all");
+}
+
+async function testRetryAndResumeEndAHostsWait() {
+  for (const action of ["retry", "resume"]) {
+    const harness = createHarness();
+    await harness.send(batchMessage(10, action));
+    for (let index = 0; index < harness.downloadCalls.length; index += 1) {
+      await interrupt(harness, harness.downloadCalls[index].id, "SERVER_FAILED");
+    }
+    const tried = harness.downloadCalls.length;
+    assert.ok(tried < 6);
+    const waiting = (await dashboardOf(harness)).jobs[0].tasks.find((task) => task.retryAt);
+    if (action === "resume") {
+      await queueAction(harness, "pause", "all", "");
+    }
+    await queueAction(harness, action, action === "resume" ? "all" : "task", action === "resume" ? "" : waiting.id);
+    assert.equal(harness.downloadCalls.length, tried + 3, `${action} starts files again`);
+  }
+}
+
+// Firefox reports 410, 429 and 5xx answers alike. A host that never recovers
+// still fails its files, after some minutes and with few requests.
+async function testHostThatNeverRecoversFailsItsFiles() {
+  const harness = createHarness();
+  await harness.send(batchMessage(30, "gone"));
+  let minutes = 0;
+  for (let index = 0; index < harness.downloadCalls.length || harness.alarms.size; index += 1) {
+    if (index === harness.downloadCalls.length) {
+      const wait = Math.max(0, harness.alarms.get(RETRY_ALARM).when - Date.now() - harness.timeOffset) + 50;
+      harness.advanceTime(wait);
+      minutes += wait / 60000;
+      await harness.fireAlarm(RETRY_ALARM);
+      index -= 1;
+      assert.ok(minutes < 60, "The waits must end");
+      continue;
+    }
+    await interrupt(harness, harness.downloadCalls[index].id, "SERVER_FAILED");
+  }
+  const snapshot = await dashboardOf(harness);
+  assert.equal(snapshot.summary.failed, 30);
+  assert.ok(minutes < 20, `${minutes} minutes`);
+  assert.ok(harness.downloadCalls.length <= 45, `${harness.downloadCalls.length} requests for 30 files`);
+
+  // An answer that Firefox can tell apart fails its files at once, as before.
+  const refused = createHarness();
+  await refused.send(batchMessage(8, "refused"));
+  for (let index = 0; index < refused.downloadCalls.length; index += 1) {
+    await interrupt(refused, refused.downloadCalls[index].id, index % 2 ? "SERVER_FORBIDDEN" : "SERVER_BAD_CONTENT");
+  }
+  assert.equal((await dashboardOf(refused)).summary.failed, 8);
+  assert.equal(refused.downloadCalls.length, 8);
+}
+
+async function testNothingStartsWithoutANetwork() {
+  const navigator = { onLine: false };
+  const listeners = {};
+  const harness = createHarness({ contextExtras: {
+    navigator, addEventListener: (name, listener) => { listeners[name] = listener; }
+  } });
+  await harness.send(batchMessage(5, "offline"));
+  let snapshot = await dashboardOf(harness);
+  assert.equal(harness.downloadCalls.length, 0);
+  assert.equal(snapshot.summary.queued, 5, "The files wait");
+  assert.ok(harness.alarms.has(RETRY_ALARM), "A stopped background looks again later");
+  navigator.onLine = true;
+  listeners.online();
+  await waitFor(() => harness.downloadCalls.length === 3, "The queue must go on when the network is back");
+  assert.equal(harness.alarms.size, 0);
+
+  // A file that was running when the network went away waits for it as well.
+  navigator.onLine = false;
+  await interrupt(harness, 1, "NETWORK_FAILED");
+  harness.advanceTime(3600000);
+  await harness.fireAlarm(RETRY_ALARM);
+  snapshot = await dashboardOf(harness);
+  assert.equal(harness.downloadCalls.length, 3);
+  assert.equal(snapshot.summary.failed, 0);
+}
+
+// The Save As dialog stays open as long as the user likes; the queue goes on.
+async function testSaveAsDialogDoesNotHoldTheQueue() {
+  const saveAs = (name) => ({ type: "DOWNLOAD_BATCH", incognito: false, saveAs: true, folder: "AnyDownload",
+    items: [{ url: `https://example.test/${name}.jpg`, filename: `${name}.jpg` }] });
+  const harness = createHarness();
+  const dialogs = [];
+  const { download } = harness.browser.downloads;
+  harness.browser.downloads.download = async (details) => {
+    if (details.saveAs) {
+      await new Promise((resolve, reject) => dialogs.push({ resolve, reject }));
+    }
+    return download(details);
+  };
+  await harness.send(batchMessage(1, "running"));
+  const accepted = await Promise.race([
+    harness.send(saveAs("chosen")), new Promise((resolve) => setTimeout(() => resolve("waiting"), 500))]);
+  assert.equal(accepted.ok, true, "The batch is accepted while the dialog is open");
+  await waitFor(() => dialogs.length === 1, "The dialog must open");
+  await harness.emitDownloadChange(1, { state: "complete", bytesReceived: 3, totalBytes: 3 });
+  let snapshot = await dashboardOf(harness);
+  assert.equal(snapshot.summary.complete, 1, "Another file ends meanwhile");
+
+  // A small file can end before the queue learns its download id.
+  harness.browser.downloads.download = async (details) => {
+    const id = await download(details);
+    await harness.emitDownloadChange(id, { state: "complete", bytesReceived: 3, totalBytes: 3 });
+    return id;
+  };
+  await harness.send(saveAs("quick"));
+  dialogs[0].resolve();
+  await waitFor(() => harness.downloadCalls.length === 3, "Both files must start");
+  await waitFor(() => storedQueue(harness.local.dump()).jobs.filter((job) => job.status === "complete").length === 2,
+    "The quick file must be known as finished");
+
+  // Closing the dialog cancels the file; it is not a failure.
+  harness.browser.downloads.download = async () => {
+    // What Firefox rejects with is no Error of this realm.
+    throw { message: "Download canceled by the user" };
+  };
+  await harness.send(saveAs("closed"));
+  await waitFor(() => storedQueue(harness.local.dump()).jobs.some((job) => job.status === "cancelled"), "The file must be cancelled");
+  snapshot = await dashboardOf(harness);
+  assert.deepEqual([snapshot.summary.failed, snapshot.summary.cancelled], [0, 1]);
+
+  // A file cancelled in the queue while its dialog is open is not kept.
+  const late = createHarness();
+  const lateDownload = late.browser.downloads.download;
+  let choose = null;
+  late.browser.downloads.download = async (details) => {
+    await new Promise((resolve) => { choose = resolve; });
+    return lateDownload(details);
+  };
+  await late.send(saveAs("late"));
+  await waitFor(() => choose, "The dialog must open");
+  await queueAction(late, "cancel", "all", "");
+  choose();
+  await waitFor(() => late.cancelCalls.length === 1, "The download must be cancelled in Firefox");
+  assert.equal((await dashboardOf(late)).summary.cancelled, 1);
+}
+
+// Closing the last private window removes its downloads from Firefox without
+// a change event, and Firefox would still start private downloads after that.
+async function testPrivateQueueEndsWithItsWindows() {
+  const windows = [{ id: 1, incognito: false }, { id: 2, incognito: true }];
+  let windowRemoved = null;
+  const setup = (options) => createHarness({ ...options, windows: {
+    getAll: async () => windows, onRemoved: { addListener(listener) { windowRemoved = listener; } } } });
+  const harness = setup();
+  await harness.send(batchMessage(6, "secret", { incognito: true }));
+  await interrupt(harness, 1, "NETWORK_FAILED");
+  assert.equal(harness.downloadCalls.length, 4);
+  const session = harness.session.dump();
+  windows.pop();
+  for (const id of [2, 3, 4]) {
+    harness.downloads.delete(id);
+  }
+  await windowRemoved(2);
+  assert.doesNotMatch(JSON.stringify(harness.session.dump()), /secret/, "Everything private goes at once");
+  assert.equal(harness.alarms.has(PRIVATE_RETRY_ALARM), false);
+  harness.advanceTime(60000);
+  await harness.fireTimers(RETRY_TIMER_MS);
+  assert.equal(harness.downloadCalls.length, 4, "No private file starts without a private window");
+
+  // The background was stopped before it could clear them: the next wake does.
+  const woken = setup({ session, timeOffset: 60000 });
+  await waitFor(() => !/secret/.test(JSON.stringify(woken.session.dump())), "A later wake must clear what is left");
+  assert.equal(woken.downloadCalls.length, 0);
+}
+
+// Each finished file of a big batch writes a small record, not the whole one.
+async function testBigBatchesWriteOnlyWhatChanged() {
+  let written = 0;
+  const harness = createHarness();
+  const { set } = harness.local;
+  harness.local.set = (values) => {
+    written += JSON.stringify(values).length;
+    return set(values);
+  };
+  await harness.send(batchMessage(600, "big"));
+  const whole = JSON.stringify(harness.local.dump()[QUEUE_STORAGE_KEY]).length;
+  written = 0;
+  for (let id = 1; id <= 120; id += 1) {
+    await harness.emitDownloadChange(id, { state: "complete", bytesReceived: 7, totalBytes: 7 });
+  }
+  assert.ok(written < whole * 10, `${written} bytes written for 120 files of a ${whole}-byte queue`);
+
+  // A background that starts again reads the queue as it was.
+  const options = { session: harness.session.dump(), downloads: Array.from(harness.downloads.values()) };
+  const woken = createHarness({ ...options, local: harness.local.dump() });
+  const snapshot = await dashboardOf(woken);
+  assert.deepEqual([snapshot.summary.complete, snapshot.summary.active, snapshot.summary.queued], [120, 3, 477]);
+  assert.equal(snapshot.stats.lifetime.completed, 120);
+  assert.equal(snapshot.stats.lifetime.bytes, 840);
+  assert.equal(woken.downloadCalls.length, 0, "A file that already runs is not started twice");
+  assert.equal(harness.downloadCalls.length, 123);
+
+  // The next file after the wake writes little as well.
+  written = 0;
+  const wokenSet = woken.local.set;
+  woken.local.set = (values) => {
+    written += JSON.stringify(values).length;
+    return wokenSet(values);
+  };
+  await woken.emitDownloadChange(121, { state: "complete", bytesReceived: 7, totalBytes: 7 });
+  assert.ok(written < whole / 4, `${written} bytes written for one file of a ${whole}-byte queue`);
+
+  // Changes left behind by a version that does not know them are ignored.
+  const stored = woken.local.dump();
+  const downgraded = createHarness({ ...options, local: {
+    ...stored, [QUEUE_STORAGE_KEY]: { ...stored[QUEUE_STORAGE_KEY], save: undefined, jobs: [] } } });
+  assert.equal((await dashboardOf(downgraded)).summary.total, 0);
+
+  // Once the batch has ended, none of its addresses stay in the small record.
+  await queueAction(woken, "cancel", "all", "");
+  assert.doesNotMatch(JSON.stringify(woken.local.dump()[QUEUE_CHANGES_KEY]), /big/);
+}
+
+// Any download in Firefox wakes the background; one that is not the
+// extension's own must not make it read the queue.
+async function testOtherDownloadsDoNotReadTheQueue() {
+  const first = createHarness();
+  await first.send(batchMessage(2, "done"));
+  for (const id of [1, 2]) {
+    await first.emitDownloadChange(id, { state: "complete", bytesReceived: 5, totalBytes: 5 });
+  }
+  const woken = createHarness({ local: first.local.dump(), session: first.session.dump(), downloads: [{
+    id: 9, url: "https://elsewhere.example/report.pdf", filename: "/Users/tester/Downloads/report.pdf", byExtensionId: null,
+    incognito: false, state: "in_progress", paused: false, bytesReceived: 0, totalBytes: 9, error: ""
+  }] });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const before = woken.queueHydrationCalls;
+  await woken.emitDownloadChange(9, { state: "complete", bytesReceived: 9 });
+  assert.equal(woken.queueHydrationCalls, before);
+}
+
 (async () => {
+  await testResumeDoesNotWaitForTheFile();
+  await testPausedFilesOfServersWithoutRangesStartAnew();
+  await testSleepAndWakeKeepTheBatchGoing();
+  await testHeldHostKeepsItsFilesWaiting();
+  await testRetryAndResumeEndAHostsWait();
+  await testHostThatNeverRecoversFailsItsFiles();
+  await testNothingStartsWithoutANetwork();
+  await testSaveAsDialogDoesNotHoldTheQueue();
+  await testPrivateQueueEndsWithItsWindows();
+  await testBigBatchesWriteOnlyWhatChanged();
+  await testOtherDownloadsDoNotReadTheQueue();
   await testTrackerFollowsSameSiteRedirectsOnly();
   await testStaleDownloadIdsFromEarlierSessionsAreNotTrusted();
   await testStaleNormalIdsDoNotSwallowPrivateDownloads();

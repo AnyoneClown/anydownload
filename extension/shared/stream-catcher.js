@@ -55,14 +55,10 @@
   }
 
   // Signed addresses change with every request, so a manifest is identified
-  // by its site and path; the newest full address is the one kept.
+  // by its address without the signature; the newest full address is the one
+  // kept.
   function entryKey(url) {
-    try {
-      const parsed = new URL(url);
-      return `${parsed.origin}${parsed.pathname}`;
-    } catch (_error) {
-      return "";
-    }
+    return Streams.manifestAddress(url);
   }
 
   function normalizeEntry(value) {
@@ -202,13 +198,12 @@
     } else {
       if (tab.entries.length >= MAX_PER_TAB) {
         // Keep the newest: an old entry belongs to something played earlier.
-        let oldest = 0;
-        for (let index = 1; index < tab.entries.length; index += 1) {
-          if (tab.entries[index].at < tab.entries[oldest].at) {
-            oldest = index;
-          }
-        }
-        tab.entries.splice(oldest, 1);
+        // A playlist that is requested with another query every time makes
+        // room among its own entries.
+        const file = url.split("?")[0];
+        const own = tab.entries.filter((entry) => entry.url.split("?")[0] === file);
+        const oldest = (own.length ? own : tab.entries).reduce((left, right) => (right.at < left.at ? right : left));
+        tab.entries.splice(tab.entries.indexOf(oldest), 1);
       }
       tab.entries.push({ url, kind, at, firstAt: at });
     }

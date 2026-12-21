@@ -28,11 +28,14 @@
   const MAX_REVIEW_PAYLOAD_LENGTH = 2 * 1024 * 1024;
   const MAX_PATTERNS = 20;
   const MAX_PAGES_PER_RUN = 10;
+  // A listing read by its site's collector (shared/sites.js) is walked further:
+  // the first check records every file it holds.
+  const MAX_LISTING_PAGES = 250;
   const MIN_INTERVAL_MINUTES = 15;
   const MAX_INTERVAL_MINUTES = 7 * 24 * 60;
   const MAX_HTML_BYTES = 4 * 1024 * 1024;
   const REQUEST_TIMEOUT_MS = 15000;
-  const MEDIA_EXTENSION = /\.(?:apng|avif|bmp|gif|ico|jpe?g|jxl|m4v|mkv|mov|mp4|ogg|ogv|png|svg|tiff?|webm|webp)(?:$|[?#])/i;
+  const MEDIA_EXTENSION = /\.(?:apng|avif|bmp|gif|hei[cf]|ico|jfif|jpe?g|jxl|m4v|mkv|mov|mp4|ogg|ogv|png|svg|tiff?|webm|webp)(?:$|[?#])/i;
   const VIDEO_EXTENSION = /\.(?:m4v|mkv|mov|mp4|ogg|ogv|webm)(?:$|[?#])/i;
   const VOLATILE_QUERY_PARAM = /^(?:x-amz-(?:algorithm|credential|date|expires|security-token|signature|signedheaders)|x-goog-(?:algorithm|credential|date|expires|signature|signedheaders)|expires?|expiry|exp|signature|sig|policy|key-pair-id|auth(?:entication)?|access[_-]?token|session[_-]?token|token|utm_[a-z0-9_]+|fbclid|gclid|dclid|_?cb|cache(?:buster)?|timestamp)$/i;
 
@@ -217,8 +220,8 @@
         status: ["baseline", "success", "partial", "error", "skipped"].includes(statusValue)
           ? statusValue
           : "error",
-        pagesChecked: finiteInteger(safeProperty(raw, "pagesChecked"), 0, 0, MAX_PAGES_PER_RUN),
-        found: finiteInteger(safeProperty(raw, "found"), 0, 0, MAX_ITEMS_PER_SCAN),
+        pagesChecked: finiteInteger(safeProperty(raw, "pagesChecked"), 0, 0, MAX_LISTING_PAGES),
+        found: finiteInteger(safeProperty(raw, "found"), 0, 0, MAX_SEEN),
         discovered: finiteInteger(safeProperty(raw, "discovered"), 0, 0, MAX_DOWNLOADS_PER_RUN),
         reviewed: finiteInteger(safeProperty(raw, "reviewed"), 0, 0, MAX_DOWNLOADS_PER_RUN),
         queued: finiteInteger(safeProperty(raw, "queued"), 0, 0, MAX_DOWNLOADS_PER_RUN),
@@ -273,6 +276,9 @@
       enabled: safeProperty(value, "enabled") !== false,
       initialized: safeProperty(value, "initialized") === true,
       seen: normalizeSeen(safeProperty(value, "seen")),
+      // The listing whose files `seen` holds in full, or "" when it holds what
+      // the page's HTML showed.
+      listingUrl: normalizePageUrl(safeProperty(value, "listingUrl")),
       createdAt: boundedTime(safeProperty(value, "createdAt")) || now,
       updatedAt: boundedTime(safeProperty(value, "updatedAt")) || now,
       lastRunAt: boundedTime(safeProperty(value, "lastRunAt")),
@@ -287,11 +293,11 @@
         100
       ),
       autoPausedReason: safeText(safeProperty(value, "autoPausedReason"), 500),
-      lastFound: finiteInteger(safeProperty(value, "lastFound"), 0, 0, MAX_ITEMS_PER_SCAN),
+      lastFound: finiteInteger(safeProperty(value, "lastFound"), 0, 0, MAX_SEEN),
       lastDiscovered: finiteInteger(safeProperty(value, "lastDiscovered"), 0, 0, MAX_DOWNLOADS_PER_RUN),
       lastReviewed: finiteInteger(safeProperty(value, "lastReviewed"), 0, 0, MAX_DOWNLOADS_PER_RUN),
       lastQueued: finiteInteger(safeProperty(value, "lastQueued"), 0, 0, MAX_DOWNLOADS_PER_RUN),
-      lastPagesChecked: finiteInteger(safeProperty(value, "lastPagesChecked"), 0, 0, MAX_PAGES_PER_RUN),
+      lastPagesChecked: finiteInteger(safeProperty(value, "lastPagesChecked"), 0, 0, MAX_LISTING_PAGES),
       lastDurationMs: finiteInteger(safeProperty(value, "lastDurationMs"), 0, 0, 24 * 60 * 60 * 1000),
       lastError: safeText(safeProperty(value, "lastError"), 500),
       activity: normalizeActivity(safeProperty(value, "activity"))
@@ -464,23 +470,27 @@
         ".pager a.next",
         "a[aria-label*='next' i]"
       ];
-    let node = null;
+    const current = normalizePageUrl(pageUrl);
     for (const candidate of selectors) {
       if (!candidate) {
         continue;
       }
+      let node = null;
       try {
         node = documentObject.querySelector(candidate);
       } catch (_error) {
         return "";
       }
-      if (node) {
-        break;
+      const next = node ? nextPageUrlOf(node, documentObject, pageUrl) : "";
+      // A slider's arrow, <a class="next" href="#">, is not the next page.
+      if (next && next !== current) {
+        return next;
       }
     }
-    if (!node) {
-      return "";
-    }
+    return "";
+  }
+
+  function nextPageUrlOf(node, documentObject, pageUrl) {
     const raw = getAttribute(node, "href") || getAttribute(node, "data-href");
     try {
       const current = new URL(normalizePageUrl(pageUrl));
@@ -522,7 +532,9 @@
       let url = input.slice(start, position);
       let descriptor = "";
       if (/,$/.test(url)) {
-        url = url.replace(/,+$/, "");
+        let end = url.length;
+        while (end > 0 && url[end - 1] === ",") end -= 1;
+        url = url.slice(0, end);
       } else {
         const descriptorStart = position;
         let depth = 0;
@@ -546,6 +558,41 @@
     });
     entries.sort((left, right) => right.score - left.score);
     return entries[0] && entries[0].url || "";
+  }
+
+  // The next two follow the page collector (shared/collector.js), which cannot
+  // share code with this module.
+  // Pages also keep flags, record IDs and JSON in lazy-loading attributes.
+  function looksLikeAddress(value) {
+    const text = value.trim();
+    return !/^[{[]/.test(text) && (MEDIA_EXTENSION.test(text) || /^\S*[/?]/.test(text));
+  }
+
+  // A page about a file has an address that ends in the file's name, too.
+  function isFilePage(href, baseUrl) {
+    try {
+      const parsed = new URL(href, baseUrl);
+      return /\/(?:[a-z_]|%[0-9a-f]{2})+:[^/]+$/i.test(parsed.pathname) ||
+        /\/-\/blob\//.test(parsed.pathname) ||
+        /(?:^|\.)github\./i.test(parsed.hostname) && /^\/[^/]+\/[^/]+\/blob\//.test(parsed.pathname) &&
+          !parsed.searchParams.has("raw");
+    } catch (_error) {
+      return false;
+    }
+  }
+
+  // The page's text in the encoding it declares: a byte order mark, then the
+  // Content-Type header, then <meta charset>, as Firefox reads it.
+  function decodeHtml(bytes, contentType) {
+    const head = new TextDecoder("latin1").decode(bytes.subarray(0, 4096));
+    const named = head.startsWith("\u00ef\u00bb\u00bf") ? null
+      : /charset\s*=\s*["']?\s*([^\s"';,]+)/i.exec(contentType || "") ||
+        /<meta\b[^>]*charset\s*=\s*["']?\s*(?!utf-16)([^\s"';,/>]+)/i.exec(head);
+    try {
+      return new TextDecoder(named ? named[1] : "utf-8").decode(bytes);
+    } catch (_error) {
+      return new TextDecoder().decode(bytes);
+    }
   }
 
   function extractMediaFromDocument(documentObject, pageUrl, options) {
@@ -643,18 +690,15 @@
       }
       const tag = safeText(node && (node.localName || node.tagName), 20).toLowerCase();
       const candidates = [
-        getAttribute(node, "data-full"),
-        getAttribute(node, "data-full-src"),
-        getAttribute(node, "data-original"),
-        getAttribute(node, "data-original-src"),
-        getAttribute(node, "data-lazy-src"),
-        getAttribute(node, "data-src"),
+        ...["data-full", "data-full-src", "data-original", "data-original-src", "data-lazy-src", "data-src"]
+          .map((name) => getAttribute(node, name)).filter(looksLikeAddress),
         candidateFromSrcset(getAttribute(node, "data-srcset")),
         candidateFromSrcset(getAttribute(node, "srcset")),
         getAttribute(node, "src")
       ];
       if (tag === "a") {
-        candidates.unshift(getAttribute(node, "href"));
+        const href = getAttribute(node, "href");
+        candidates.unshift(isFilePage(href, baseUrl) ? "" : href);
       } else if (tag === "image") {
         candidates.push(getAttribute(node, "href"), getAttribute(node, "xlink:href"));
       }
@@ -801,6 +845,7 @@
     MAX_TRACKERS,
     MAX_SEEN,
     MAX_ITEMS_PER_SCAN,
+    MAX_LISTING_PAGES,
     MAX_DOWNLOADS_PER_RUN,
     MAX_ACTIVITY,
     MAX_REVIEW_ITEMS,
@@ -829,6 +874,7 @@
     matchesTrackerRules,
     pageUrlFromTemplate,
     extractNextPageUrl,
+    decodeHtml,
     extractMediaFromDocument,
     normalizeReviewItem,
     normalizeReviewItems,

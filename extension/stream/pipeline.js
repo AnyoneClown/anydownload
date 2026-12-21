@@ -16,10 +16,22 @@
   // a sliding read cache over a multi-gigabyte stream.
 
   const RETRY_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+  const MISSING_STATUS = new Set([404, 410]);
+  const MAX_RETRY_DELAY_MS = 15 * 1000;
+  const MAX_RETRY_AFTER_MS = 60 * 1000;
+  // Shorter pauses before a retry are not worth telling the user about.
+  const NOTICEABLE_WAIT_MS = 3 * 1000;
   const OUTPUT_CHUNK_BYTES = 4 * 1024 * 1024;
   const FILE_BLOCK_BYTES = 2 * 1024 * 1024;
-  const FILE_CACHE_BLOCKS = 8;
+  const FILE_CACHE_BLOCKS = 16;
   const DISCONTINUITY_TOLERANCE_SECONDS = 2;
+  const PACKED_AUDIO_CLOCK = "com.apple.streaming.transportStreamTimestamp";
+  // What a finished file lacks. The pages translate it.
+  const NOTICES = Object.freeze({
+    audio: "This file has no sound: the sound starts only partway through the stream.",
+    video: "This file has no picture: the picture starts only partway through the stream.",
+    parts: "The server did not have every part of this stream, so the file has a gap or ends early."
+  });
 
   function throwIfAborted(signal) {
     if (signal && signal.aborted) {
@@ -70,10 +82,21 @@
     }
   }
 
+  // Retry-After in milliseconds: a number of seconds or a date.
+  function retryAfterOf(value) {
+    const text = String(value || "").trim();
+    const wait = /^\d{1,9}$/.test(text) ? Number(text) * 1000 : Date.parse(text) - Date.now();
+    return wait > 0 ? Math.min(wait, MAX_RETRY_AFTER_MS) : 0;
+  }
+
   // Creates `fetchBytes(locator, maximumBytes)` and `probeSize(url)`.
   //
   // options: fetch, signal, referrer, headers, timeoutMs, retries,
-  // retryDelayMs, onBytes(delta), credentials
+  // retryDelayMs, patienceMs, onBytes(delta), onWait(), credentials
+  //
+  // What may pass by itself (no connection, a busy server) is asked for again
+  // `retries` times. With `patienceMs`, fetchBytes keeps asking for about that
+  // long instead; onWait() is called before each longer pause.
   function createFetcher(options) {
     const settings = options || {};
     const fetchImplementation = settings.fetch || root.fetch;
@@ -84,7 +107,9 @@
     const timeoutMs = Number.isFinite(settings.timeoutMs) ? settings.timeoutMs : LIMITS.FETCH_TIMEOUT_MS;
     const retries = Number.isInteger(settings.retries) ? settings.retries : LIMITS.FETCH_RETRIES;
     const retryDelayMs = Number.isFinite(settings.retryDelayMs) ? settings.retryDelayMs : 800;
+    const patienceMs = Number.isFinite(settings.patienceMs) ? settings.patienceMs : 0;
     const onBytes = typeof settings.onBytes === "function" ? settings.onBytes : null;
+    const onWait = typeof settings.onWait === "function" ? settings.onWait : null;
 
     async function attempt(locator, maximumBytes, wantTotal) {
       throwIfAborted(jobSignal);
@@ -129,6 +154,7 @@
           );
           error.retryable = RETRY_STATUS.has(status);
           error.status = status;
+          error.retryAfterMs = retryAfterOf(response.headers && response.headers.get("retry-after"));
           throw error;
         }
         const wanted = locator.range ? locator.range.end - locator.range.start + 1 : null;
@@ -217,15 +243,30 @@
       }
     }
 
-    async function withRetries(locator, maximumBytes, wantTotal) {
+    async function withRetries(locator, maximumBytes, wantTotal, patience) {
+      let spent = 0;
       for (let attemptNumber = 0; ; attemptNumber += 1) {
+        const startedAt = Date.now();
         try {
           return await attempt(locator, maximumBytes, wantTotal);
         } catch (error) {
-          if (!(error instanceof StreamError) || !error.retryable || attemptNumber >= retries) {
+          if (!(error instanceof StreamError) || !error.retryable) {
             throw error;
           }
-          await delay(retryDelayMs * (2 ** attemptNumber), jobSignal);
+          let wait = retryDelayMs * (2 ** attemptNumber);
+          if (patience) {
+            wait = Math.max(Math.min(wait, MAX_RETRY_DELAY_MS), error.retryAfterMs || 0);
+            // An attempt that was receiving for minutes (or slept through
+            // them) counts as no more than a silent one.
+            spent += Math.min(Date.now() - startedAt, timeoutMs) + wait;
+          }
+          if (patience ? spent > patience : attemptNumber >= retries) {
+            throw error;
+          }
+          if (onWait && wait >= NOTICEABLE_WAIT_MS) {
+            onWait();
+          }
+          await delay(wait, jobSignal);
         }
       }
     }
@@ -233,7 +274,7 @@
     return {
       async fetchBytes(locator, maximumBytes) {
         const limit = Number.isSafeInteger(maximumBytes) ? maximumBytes : LIMITS.MAX_SEGMENT_BYTES;
-        return (await withRetries(locator, limit, false)).bytes;
+        return (await withRetries(locator, limit, false, patienceMs)).bytes;
       },
       // Small text resources (playlists, manifests) with the final URL after
       // redirects, which relative references inside must be resolved against.
@@ -324,38 +365,64 @@
     };
   }
 
+  // Whether an initialization section is readable as it is. Some packagers
+  // name a key in front of a section they did not encrypt.
+  function isPlainInit(bytes) {
+    return /^(?:ftyp|styp|moov)$/.test(String.fromCharCode(...bytes.subarray(4, 8)));
+  }
+
   // Yields a track's segments in order while keeping up to `concurrency`
   // segments loading or loaded ahead. With a shared `budget` the requests of
   // all tracks together stay within the budget's limit.
-  function createSegmentReader(track, fetchBytes, decrypt, concurrency, budget) {
+  //
+  // One slow segment would then leave the other requests idle, so up to
+  // `readAhead` segments are kept as long as they stay small together. A
+  // segment that is still loading counts as much as the largest one so far.
+  function createSegmentReader(track, fetchBytes, decrypt, concurrency, budget, readAhead) {
     const pending = [];
     const inits = new Map();
     let nextIndex = 0;
-    if (budget) {
-      const unlimited = fetchBytes;
-      fetchBytes = (locator, maximumBytes) => budget.run(() => unlimited(locator, maximumBytes));
-    }
+    let largest = 0;
+    const limited = (task) => (budget ? budget.run(task) : task());
 
     function load(segment, index) {
+      const entry = { promise: null, bytes: segment.range ? segment.range.end - segment.range.start + 1 : null };
       let initPromise = null;
       if (segment.init) {
         initPromise = inits.get(segment.init);
         if (!initPromise) {
-          initPromise = fetchBytes(segment.init, LIMITS.MAX_INDEX_BYTES);
+          initPromise = limited(() => fetchBytes(segment.init, LIMITS.MAX_INDEX_BYTES))
+            .then((bytes) => (segment.init.key && !isPlainInit(bytes) ? decrypt(segment.init.key, bytes) : bytes));
           initPromise.catch(() => undefined);
           inits.set(segment.init, initPromise);
         }
       }
-      const dataPromise = fetchBytes(segment, LIMITS.MAX_SEGMENT_BYTES)
-        .then((bytes) => (segment.key ? decrypt(segment.key, bytes) : bytes));
-      const combined = Promise.all([initPromise, dataPromise])
-        .then(([init, data]) => ({ segment, index, init, data }));
-      combined.catch(() => undefined);
-      return combined;
+      const dataPromise = limited(async () => {
+        const bytes = await fetchBytes(segment, LIMITS.MAX_SEGMENT_BYTES);
+        entry.bytes = bytes.byteLength;
+        largest = Math.max(largest, entry.bytes);
+        return bytes;
+      }).then((bytes) => (segment.key && bytes.byteLength ? decrypt(segment.key, bytes) : bytes));
+      entry.promise = Promise.all([initPromise, dataPromise]).then(
+        ([init, data]) => ({ segment, index, init, data, missing: null }),
+        (error) => {
+          if (segment.optional && MISSING_STATUS.has(error.status)) {
+            return { segment, index, init: null, data: null, missing: error };
+          }
+          throw error;
+        }
+      );
+      entry.promise.catch(() => undefined);
+      return entry;
+    }
+
+    function roomAhead() {
+      return largest > 0 && pending.length < readAhead &&
+        pending.reduce((total, entry) => total + (entry.bytes === null ? largest : entry.bytes), 0) < LIMITS.MAX_READ_AHEAD_BYTES;
     }
 
     function fill() {
-      while (pending.length < concurrency && nextIndex < track.segments.length) {
+      while (nextIndex < track.segments.length && (pending.length < concurrency || roomAhead())) {
         pending.push(load(track.segments[nextIndex], nextIndex));
         nextIndex += 1;
       }
@@ -367,9 +434,14 @@
         return track.segments.length - nextIndex + pending.length;
       },
       fill,
+      // A segment further ahead, without taking it.
+      peek(distance) {
+        fill();
+        return pending[distance] ? pending[distance].promise : null;
+      },
       async next() {
         fill();
-        return pending.length ? pending.shift() : null;
+        return pending.length ? pending.shift().promise : null;
       }
     };
     if (budget) {
@@ -386,6 +458,27 @@
       return ["audio"];
     }
     return ["video", "audio"];
+  }
+
+  // Packed audio (RFC 8216, 3.4) has no clock of its own: an ID3 tag in front
+  // of each part says when it starts, in 90 kHz ticks. Returns that time in
+  // seconds, null when it is not given, and undefined for anything else.
+  function packedAudioStart(bytes) {
+    let offset = 0;
+    let start = null;
+    while (offset + 10 <= bytes.byteLength && bytes[offset] === 0x49 && bytes[offset + 1] === 0x44 && bytes[offset + 2] === 0x33) {
+      const size = bytes.subarray(offset + 6, offset + 10).reduce((total, byte) => total * 128 + (byte & 127), 0);
+      const end = Math.min(bytes.byteLength, offset + 10 + size);
+      const name = new TextDecoder("latin1").decode(bytes.subarray(offset, end)).indexOf(`${PACKED_AUDIO_CLOCK}\u0000`);
+      const position = offset + name + PACKED_AUDIO_CLOCK.length + 1;
+      if (name !== -1 && position + 8 <= end) {
+        const view = new DataView(bytes.buffer, bytes.byteOffset + position, 8);
+        start = ((view.getUint32(0) & 1) * 0x100000000 + view.getUint32(4)) / 90000;
+      }
+      offset = end;
+    }
+    const frame = bytes[offset] === 0xff && (bytes[offset + 1] & 0xe0) === 0xe0;
+    return offset > 0 || frame ? start : undefined;
   }
 
   // Parses one segment (with its initialization section) and returns the
@@ -457,6 +550,36 @@
     return { codec, config };
   }
 
+  // What is known about one track of the output file. `latest` is the largest
+  // timestamp written, `floor` the largest one before the current key frame.
+  function outputTrack(description) {
+    return { ...description, source: null, wroteFirst: false, floor: 0, latest: 0 };
+  }
+
+  // A sound packet as it is written at `timestamp`, or null for one that is
+  // there already: parts that were encoded one by one overlap a little.
+  //
+  // Mediabunny never lets the decode times of an MP4 track that has only key
+  // packets advance by less than they did before. A single late packet (after
+  // a hole, or through the rounding of a 90 kHz clock) would so make the decode
+  // times of everything after it run ahead of the sound. Hence rounding is
+  // undone, and a packet that follows sooner than the one before it did is not
+  // marked as a key, upon which Mediabunny measures again.
+  function soundPacket(target, packet, timestamp) {
+    const rate = target.config.sampleRate;
+    let at = Math.round(timestamp * rate);
+    if (at <= target.at) {
+      return null;
+    }
+    if (Math.abs(at - target.due) <= rate / 1000) {
+      at = target.due;
+    }
+    const step = at - target.at;
+    const type = step < target.step ? "delta" : "key";
+    Object.assign(target, { at, step, due: at + Math.round(packet.duration * rate) });
+    return packet.clone({ timestamp: at / rate, type });
+  }
+
   function configBytes(value) {
     if (!value) {
       return null;
@@ -486,17 +609,13 @@
     return leftBytes.byteLength === rightBytes.byteLength && leftBytes.every((byte, index) => byte === rightBytes[index]);
   }
 
-  function initKeyOf(segment) {
-    const init = segment && segment.init;
-    return init ? `${init.url} ${init.range ? `${init.range.start}-${init.range.end}` : ""}` : "";
-  }
-
+  // On the clock its plan track shares with the others (see advance()).
   async function firstTimestampOf(current) {
     let start = Infinity;
     for (const entry of current.tracks) {
       const first = await entry.track.getFirstTimestampOrNull();
       if (first !== null) {
-        start = Math.min(start, first);
+        start = Math.min(start, first + current.shift);
       }
     }
     return start;
@@ -512,7 +631,12 @@
     );
   }
 
-  // Downloads a validated plan (HLS or DASH segments) into `sink`.
+  function parallelRequests(options) {
+    return Math.max(1, Number.isInteger(options.concurrency) ? options.concurrency : LIMITS.FETCH_CONCURRENCY);
+  }
+
+  // Downloads a validated plan (HLS or DASH segments) into `sink`. The result
+  // carries a `notice` when the file lacks something the stream has.
   //
   // options: MB, plan, sink, fetcher, subtle, signal, fragmented, concurrency,
   // onProgress({ segmentsDone, segmentsTotal, seconds, durationSeconds })
@@ -520,17 +644,20 @@
     const { MB, sink, fetcher, signal } = options;
     const plan = Streams.validatePlan(options.plan);
     const decrypt = createDecryptor(fetcher.fetchBytes, options.subtle);
-    const concurrency = Math.max(1, Number.isInteger(options.concurrency) ? options.concurrency : LIMITS.FETCH_CONCURRENCY);
+    const concurrency = parallelRequests(options);
     // Separate audio and video playlists share one request budget.
-    const budget = plan.tracks.length > 1 ? createRequestBudget(concurrency) : null;
+    const budget = createRequestBudget(concurrency);
     const states = plan.tracks.map((track) => ({
       type: track.type,
-      reader: createSegmentReader(track, fetcher.fetchBytes, decrypt, concurrency, budget),
+      timeOffset: track.timeOffset,
+      reader: createSegmentReader(track, fetcher.fetchBytes, decrypt, concurrency, budget, concurrency * 2),
       outputs: new Map(),
       current: null,
       offset: 0,
       end: 0,
       started: false,
+      // The last part was empty.
+      empty: false,
       // Which period of the stream (the start, then each discontinuity) the
       // track is in, and the initialization section of its last segment.
       period: 0,
@@ -541,10 +668,17 @@
     // even when one track's previous period ran a little longer.
     const periodOffsets = [];
     // A segment opens a new period at a discontinuity tag, or when its
-    // timestamps jump away from where the track ended.
-    const opensPeriod = (state, current, segmentStart) => state.started && Number.isFinite(segmentStart) &&
-      (current.loaded.segment.discontinuity ||
-        Math.abs(segmentStart + state.offset - state.end) > DISCONTINUITY_TOLERANCE_SECONDS);
+    // timestamps jump away from where the track ended. A hole in one of two
+    // tracks is no such jump: closing it would move that track against the
+    // other one.
+    const longestHole = states.length > 1 ? plan.durationSeconds : DISCONTINUITY_TOLERANCE_SECONDS;
+    const opensPeriod = (state, current, segmentStart) => {
+      if (!state.started || current.clockless || !Number.isFinite(segmentStart)) {
+        return false;
+      }
+      const jump = segmentStart + state.offset - state.end;
+      return current.loaded.segment.discontinuity || jump < -DISCONTINUITY_TOLERANCE_SECONDS || jump > longestHole;
+    };
     // Inserted ads and some live streams change their format midway; packets
     // of another format cannot continue a track of one file.
     const checkFormat = async (state, current) => {
@@ -555,6 +689,7 @@
         }
       }
     };
+    const notices = new Set();
     const segmentsTotal = states.reduce((total, state) => total + state.reader.total, 0);
     let segmentsDone = 0;
     const report = () => {
@@ -568,17 +703,90 @@
       }
     };
 
+    // The next part that has something in it, or null at the track's end.
+    async function nextPart(state) {
+      for (;;) {
+        const loaded = await state.reader.next();
+        if (loaded && loaded.missing) {
+          return endBefore(state, loaded);
+        }
+        if (!loaded || loaded.data.byteLength) {
+          if (loaded && state.empty) {
+            notices.add("parts");
+          }
+          state.empty = false;
+          return loaded;
+        }
+        // One empty part is a slip of the packager, usually the last one;
+        // two in a row are a server that no longer delivers.
+        if (state.empty) {
+          throw unreadable(loaded.index, new Error("the server sent no data"));
+        }
+        state.empty = true;
+        segmentsDone += 1;
+        report();
+      }
+    }
+
+    // The track ends before a part that need not exist, provided that none of
+    // the parts after it exists either.
+    async function endBefore(state, first) {
+      let missing = 0;
+      for (let part = first; part; part = await state.reader.next()) {
+        if (!part.missing) {
+          throw first.missing;
+        }
+        missing += 1;
+      }
+      // A single one is the rounding of their number, not a loss.
+      if (missing > 1) {
+        notices.add("parts");
+      }
+      segmentsDone += missing;
+      report();
+      return null;
+    }
+
     async function advance(state) {
-      const loaded = await state.reader.next();
+      state.current = null;
+      const loaded = await nextPart(state);
       if (!loaded) {
-        state.current = null;
         return;
       }
       try {
         const demuxed = await demuxSegment(MB, loaded, state.type);
-        state.current = { ...demuxed, loaded };
+        // `shift` moves the part's own timestamps to the clock of the stream.
+        const current = { ...demuxed, loaded, clockless: false, shift: -state.timeOffset };
+        state.current = current;
+        const packedStart = loaded.init ? undefined : packedAudioStart(loaded.data);
+        const first = packedStart === undefined ? Infinity : await firstTimestampOf(current);
+        if (Number.isFinite(first)) {
+          // Without a clock the part follows the one before it.
+          current.clockless = packedStart === null;
+          current.shift += (current.clockless ? state.end - state.offset : packedStart) - first;
+        }
       } catch (error) {
         throw unreadable(loaded.index, error);
+      }
+    }
+
+    // Adds what a part that is loading ahead has and the output lacks so far.
+    // A part that cannot be read is reported when its turn comes.
+    async function describeAhead(state, loading) {
+      let demuxed = null;
+      try {
+        demuxed = await demuxSegment(MB, await loading, state.type);
+        for (const entry of demuxed.tracks) {
+          if (!state.outputs.has(entry.kind) && await entry.track.getFirstTimestampOrNull() !== null) {
+            state.outputs.set(entry.kind, outputTrack(await describeTrack(entry)));
+          }
+        }
+      } catch (_error) {
+        // Nothing learned.
+      } finally {
+        if (demuxed) {
+          demuxed.input.dispose();
+        }
       }
     }
 
@@ -586,7 +794,6 @@
     try {
       // The first segment of every track decides the output tracks, the
       // container and the common time origin.
-      const codecs = [];
       let origin = Infinity;
       for (const state of states) {
         throwIfAborted(signal);
@@ -594,26 +801,39 @@
         if (!state.current || !state.current.tracks.length) {
           fail("unsupported", "The stream's first part does not contain the expected audio or video.");
         }
-        state.initKey = initKeyOf(state.current.loaded.segment);
+        state.initKey = Streams.initId(state.current.loaded.segment.init);
         for (const entry of state.current.tracks) {
-          const description = await describeTrack(entry);
-          state.outputs.set(entry.kind, { ...description, source: null, wroteFirst: false });
-          codecs.push(description.codec);
-          const first = await entry.track.getFirstTimestampOrNull();
-          if (first !== null) {
-            origin = Math.min(origin, first);
+          state.outputs.set(entry.kind, outputTrack(await describeTrack(entry)));
+        }
+        // The sound (or the picture) may start later than the first part. The
+        // parts that load ahead anyway tell what else the stream has.
+        for (let ahead = 0; state.type === "muxed" && state.outputs.size < 2; ahead += 1) {
+          const loading = state.reader.peek(ahead);
+          if (!loading) {
+            break;
           }
+          await describeAhead(state, loading);
+        }
+        if (!state.current.clockless) {
+          origin = Math.min(origin, await firstTimestampOf(state.current));
         }
       }
       if (!Number.isFinite(origin)) {
         origin = 0;
       }
-      created = createOutput(MB, sink, codecs, options.fragmented);
+      created = createOutput(MB, sink, states.flatMap((state) => Array.from(state.outputs.values(), (target) => target.codec)),
+        options.fragmented);
       periodOffsets.push(-origin);
       for (const state of states) {
         state.offset = -origin;
-        for (const [kind, description] of state.outputs) {
-          description.source = addOutputTrack(MB, created.output, kind, description.codec);
+        if (state.current.clockless) {
+          state.current.shift += origin;
+        }
+        for (const kind of wantedKinds(state.type)) {
+          const target = state.outputs.get(kind);
+          if (target) {
+            target.source = addOutputTrack(MB, created.output, kind, target.codec);
+          }
         }
       }
       await created.output.start();
@@ -635,7 +855,7 @@
         const current = state.current;
         try {
           const segmentStart = await firstTimestampOf(current);
-          const initKey = initKeyOf(current.loaded.segment);
+          const initKey = Streams.initId(current.loaded.segment.init);
           if (opensPeriod(state, current, segmentStart)) {
             const period = state.period + 1;
             if (periodOffsets[period] === undefined) {
@@ -657,7 +877,7 @@
             // Never earlier than where this track ended.
             state.offset = Math.max(periodOffsets[period], state.end - segmentStart);
             await checkFormat(state, current);
-          } else if (initKey !== state.initKey) {
+          } else if (initKey !== state.initKey || current.loaded.segment.discontinuity) {
             await checkFormat(state, current);
           }
           state.initKey = initKey;
@@ -665,6 +885,11 @@
           for (const entry of current.tracks) {
             const target = state.outputs.get(entry.kind);
             if (!target) {
+              // Seen for the first time now: a file cannot get another track
+              // midway, so it is finished without it and says so.
+              if (await entry.track.getFirstTimestampOrNull() !== null) {
+                notices.add(entry.kind);
+              }
               continue;
             }
             const packets = new MB.EncodedPacketSink(entry.track);
@@ -673,11 +898,21 @@
               if (!target.wroteFirst && entry.kind === "video" && packet.type !== "key") {
                 continue;
               }
-              const timestamp = Math.max(0, packet.timestamp + state.offset);
-              await target.source.add(
-                packet.clone({ timestamp }),
-                target.wroteFirst ? undefined : { decoderConfig: target.config }
-              );
+              let timestamp = Math.max(0, packet.timestamp + current.shift + state.offset);
+              if (entry.kind === "video") {
+                // The clock of a file must not run backwards: a picture that
+                // overlaps the part before it waits for its turn.
+                if (packet.type === "key") {
+                  target.floor = target.latest;
+                }
+                timestamp = Math.max(timestamp, target.floor);
+                target.latest = Math.max(target.latest, timestamp);
+              }
+              const written = entry.kind === "video" ? packet.clone({ timestamp }) : soundPacket(target, packet, timestamp);
+              if (!written) {
+                continue;
+              }
+              await target.source.add(written, target.wroteFirst ? undefined : { decoderConfig: target.config });
               target.wroteFirst = true;
               segmentEnd = Math.max(segmentEnd, timestamp + packet.duration);
             }
@@ -702,7 +937,13 @@
         }
       }
       await created.output.finalize();
-      return { extension: created.extension, mimeType: created.mimeType, durationSeconds: Math.max(...states.map((state) => state.end)) };
+      return {
+        extension: created.extension,
+        mimeType: created.mimeType,
+        durationSeconds: Math.max(...states.map((state) => state.end)),
+        // The one that says most.
+        notice: NOTICES[["audio", "video", "parts"].find((name) => notices.has(name))] || ""
+      };
     } catch (error) {
       for (const state of states) {
         if (state.current) {
@@ -718,8 +959,9 @@
   }
 
   // Random-access source over one remote file, read in aligned blocks with a
-  // small cache, for containers that are a single resource per track.
-  function createRemoteFileSource(MB, url, size, fetcher) {
+  // small cache, for containers that are a single resource per track. The
+  // `readAhead` blocks after the ones that are read start loading with them.
+  function createRemoteFileSource(MB, url, size, fetchBytes, readAhead) {
     const blocks = new Map();
     function block(index) {
       let promise = blocks.get(index);
@@ -730,7 +972,7 @@
       }
       const start = index * FILE_BLOCK_BYTES;
       const end = Math.min(size, start + FILE_BLOCK_BYTES) - 1;
-      promise = fetcher.fetchBytes({ url, range: { start, end } }, FILE_BLOCK_BYTES);
+      promise = fetchBytes({ url, range: { start, end } }, FILE_BLOCK_BYTES);
       promise.catch(() => blocks.delete(index));
       blocks.set(index, promise);
       if (blocks.size > FILE_CACHE_BLOCKS) {
@@ -744,6 +986,11 @@
         const result = new Uint8Array(end - start);
         const firstBlock = Math.floor(start / FILE_BLOCK_BYTES);
         const lastBlock = Math.floor((end - 1) / FILE_BLOCK_BYTES);
+        // No more than the cache holds, or a long read would drop its own blocks.
+        const lastAhead = Math.min(lastBlock + readAhead, firstBlock + FILE_CACHE_BLOCKS - 1, Math.ceil(size / FILE_BLOCK_BYTES) - 1);
+        for (let index = firstBlock; index <= lastAhead; index += 1) {
+          block(index).catch(() => undefined);
+        }
         for (let index = firstBlock; index <= lastBlock; index += 1) {
           const bytes = await block(index);
           const blockStart = index * FILE_BLOCK_BYTES;
@@ -752,9 +999,6 @@
           if (to > from) {
             result.set(bytes.subarray(from - blockStart, to - blockStart), from - start);
           }
-        }
-        if (lastBlock + 1 < Math.ceil(size / FILE_BLOCK_BYTES)) {
-          block(lastBlock + 1).catch(() => undefined);
         }
         return result;
       },
@@ -766,7 +1010,7 @@
   // audio-only file) and merges them into `sink`.
   //
   // options: MB, files: [{ url, type }], sink, fetcher, signal, fragmented,
-  // maximumBytes, onProgress({ seconds, durationSeconds })
+  // concurrency, maximumBytes, onProgress({ seconds, durationSeconds })
   async function downloadFiles(options) {
     const { MB, sink, fetcher, signal } = options;
     const files = Array.isArray(options.files) ? options.files : [];
@@ -774,6 +1018,10 @@
       fail("unsupported", "A download needs one video file and at most one separate audio file.");
     }
     const maximumBytes = Number.isSafeInteger(options.maximumBytes) ? options.maximumBytes : LIMITS.MAX_OUTPUT_BYTES;
+    const concurrency = parallelRequests(options);
+    // Both files share one request budget.
+    const budget = createRequestBudget(concurrency);
+    const fetchBytes = (locator, limit) => budget.run(() => fetcher.fetchBytes(locator, limit));
     const inputs = [];
     let created = null;
     try {
@@ -788,7 +1036,8 @@
         if (totalSize > maximumBytes) {
           fail("too-large", `This video is larger than the ${Streams.formatBytes(maximumBytes)} limit.`);
         }
-        const input = new MB.Input({ source: createRemoteFileSource(MB, url, size, fetcher), formats: MB.ALL_FORMATS });
+        const source = createRemoteFileSource(MB, url, size, fetchBytes, Math.max(1, concurrency - 1));
+        const input = new MB.Input({ source, formats: MB.ALL_FORMATS });
         inputs.push(input);
         const all = await input.getTracks();
         for (const kind of wantedKinds(file.type)) {
@@ -841,11 +1090,11 @@
         const packet = entry.next;
         const timestamp = Math.max(0, packet.timestamp - origin);
         if (entry.wroteFirst || entry.kind !== "video" || packet.type === "key") {
-          await entry.source.add(
-            packet.clone({ timestamp }),
-            entry.wroteFirst ? undefined : { decoderConfig: entry.config }
-          );
-          entry.wroteFirst = true;
+          const written = entry.kind === "video" ? packet.clone({ timestamp }) : soundPacket(entry, packet, timestamp);
+          if (written) {
+            await entry.source.add(written, entry.wroteFirst ? undefined : { decoderConfig: entry.config });
+            entry.wroteFirst = true;
+          }
         }
         const step = await entry.iterator.next();
         entry.next = step.done ? null : step.value;
@@ -912,6 +1161,7 @@
   }
 
   const api = Object.freeze({
+    NOTICES,
     createDecryptor,
     createFetcher,
     createMemorySink,

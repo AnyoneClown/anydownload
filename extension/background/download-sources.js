@@ -10,6 +10,8 @@
     const collectYouTubeMediaFromPage = globalThis.AnyDownloadYouTubeCollector ||
       (YouTube && YouTube.collectYouTubeMediaFromPage);
     const DownloadLedger = globalThis.AnyDownloadLedger;
+    const { t } = globalThis.AnyDownloadI18n;
+    const DOWNLOAD_SETTINGS_KEY = "downloadSettings:v1";
     const DOWNLOAD_RETENTION_POLL_MS = 1000;
     const DOWNLOAD_RETENTION_POLL_MAX_MS = 30000;
     const DOWNLOAD_RETENTION_MAX_MS = 24 * 60 * 60 * 1000;
@@ -46,6 +48,7 @@
         url,
         previewUrl: normalizedMediaUrl(image && image.previewUrl),
         filename: String(image && image.filename || "").slice(0, 500),
+        identityKey: String(image && image.identityKey || "").slice(0, 300),
         alt: String(image && image.alt || "").slice(0, 500),
         width: Math.max(0, Number(image && image.width) || 0),
         height: Math.max(0, Number(image && image.height) || 0),
@@ -167,6 +170,25 @@
       }
     }
 
+    // The chosen quality of a video can be gone when its turn to download
+    // comes. The message names no video: it may come from a private window.
+    async function announceOtherQuality(videoId, format) {
+      if (!browser.notifications || typeof browser.notifications.create !== "function") {
+        return;
+      }
+      const stored = (await browser.storage.local.get(DOWNLOAD_SETTINGS_KEY))[DOWNLOAD_SETTINGS_KEY];
+      const quality = String(format.qualityLabel || format.height && `${format.height}p` || "").slice(0, 40);
+      if (!quality || stored && stored.notifyOnComplete === false) {
+        return;
+      }
+      await browser.notifications.create(`anydownload-quality:${videoId}`, {
+        type: "basic",
+        iconUrl: browser.runtime.getURL("icons/image-downloader-illustrated-v2-96.png"),
+        title: t("Another video quality"),
+        message: t("YouTube no longer offers the quality you chose. AnyDownload is downloading {quality} instead.", { quality })
+      });
+    }
+
     async function resolveQueueMediaUrl(task) {
       const details = youtubeQueueTaskDetails(task && task.url);
       if (!details) {
@@ -219,6 +241,9 @@
       if (!directUrl) {
         throw new Error("YouTube returned an invalid direct video URL.");
       }
+      if (details.itag && !selected) {
+        announceOtherQuality(details.videoId, candidate).catch(() => undefined);
+      }
       return directUrl;
     }
 
@@ -245,7 +270,7 @@
       const suggested = String(image && image.filename || "").slice(0, 500).trim();
       const recognized = mediaType === "video"
         ? /\.(?:m4v|mkv|mov|mp4|ogg|ogv|webm)$/i.test(suggested)
-        : /\.(?:avif|bmp|gif|ico|jpe?g|png|svg|webp)$/i.test(suggested);
+        : /\.(?:apng|avif|bmp|gif|hei[cf]|ico|jfif|jpe?g|jxl|png|svg|tiff?|webp)$/i.test(suggested);
       return recognized ? Core.sanitizeFilename(suggested, inferred) : inferred;
     }
 

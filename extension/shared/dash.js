@@ -23,6 +23,9 @@
   //
   //   { type, container, indexed: { url, initRange, indexRange } }
   //
+  // Either one has a `timeOffset` in seconds when its clock does not start at
+  // zero, and a segment that may not exist is marked `optional`.
+  //
   // The caller fetches `indexRange`, passes the bytes to resolveIndexedTrack()
   // and stores the returned track back on the entry before calling buildPlan().
 
@@ -40,6 +43,8 @@
   const MAX_ENTITY_LENGTH = 12;
   const MAX_ID_LENGTH = 256;
   const TRICK_MODE_SCHEME = "http://dashif.org/guidelines/trickmode";
+  // A track may end a little before the presentation does.
+  const OPTIONAL_TAIL_SECONDS = 30;
   const SEGMENT_KINDS = ["SegmentTemplate", "SegmentList", "SegmentBase"];
   const PREDEFINED_ENTITIES = new Map([
     ["lt", "<"], ["gt", ">"], ["amp", "&"], ["quot", "\""], ["apos", "'"]
@@ -751,7 +756,7 @@
       tooManySegments();
     }
 
-    return times.map((time, index) => {
+    const segments = times.map((time, index) => {
       values.Number = startNumber + index;
       values.Time = time;
       return segmentOf(
@@ -761,6 +766,16 @@
         init
       );
     });
+    if (!info.timeline && endNumber === null) {
+      // Their number was worked out from the length of the presentation, and
+      // this track may be shorter: the last ones may not exist.
+      let left = 0;
+      for (let index = segments.length - 1; index > 0 && left < OPTIONAL_TAIL_SECONDS; index -= 1) {
+        left += durations[index];
+        segments[index] = { ...segments[index], optional: true };
+      }
+    }
+    return segments;
   }
 
   function listSegments(info, base, periodDuration) {
@@ -836,20 +851,24 @@
     if (!info) {
       fail("unsupported", "DASH representations without segment information are not supported yet.");
     }
+    const track = { type: candidate.kind, container: candidate.container };
     if (info.kind === "SegmentBase") {
-      return {
-        type: candidate.kind,
-        container: candidate.container,
-        indexed: indexedLocator(info, base)
-      };
+      track.indexed = indexedLocator(info, base);
+    } else {
+      track.segments = info.kind === "SegmentTemplate"
+        ? templateSegments(info, base, candidate, context.periodDuration)
+        : listSegments(info, base, context.periodDuration);
+      if (trackSeconds(track.segments) > LIMITS.MAX_DURATION_SECONDS) {
+        tooLong();
+      }
     }
-    const segments = info.kind === "SegmentTemplate"
-      ? templateSegments(info, base, candidate, context.periodDuration)
-      : listSegments(info, base, context.periodDuration);
-    if (trackSeconds(segments) > LIMITS.MAX_DURATION_SECONDS) {
-      tooLong();
+    // Media times of the track start here, not at zero.
+    const offset = Number(unsignedBig(info.attributes.presentationTimeOffset, "presentation time offset")) /
+      positiveInteger(info.attributes.timescale, "timescale", 1);
+    if (offset > 0) {
+      track.timeOffset = offset;
     }
-    return { type: candidate.kind, container: candidate.container, segments };
+    return track;
   }
 
   function trackSeconds(segments) {
@@ -932,6 +951,15 @@
     return /dolby/i.test(scheme) ? 0 : descriptiveInteger(attribute(configuration, "value"), 64);
   }
 
+  // The soundtrack itself comes before a dub, and a dub before a commentary
+  // or a description for blind viewers.
+  function roleRank(set) {
+    return childrenNamed(set, "Role").reduce((rank, role) => {
+      const value = (attribute(role, "value") || "").toLowerCase();
+      return Math.max(rank, value === "main" || !value ? 0 : value === "dub" || value === "alternate" ? 1 : 2);
+    }, 0);
+  }
+
   function inherited(representation, set, name) {
     const own = attribute(representation, name);
     return own === undefined ? attribute(set, name) : own;
@@ -955,6 +983,7 @@
   function collectCandidates(period) {
     const candidates = { video: [], audio: [] };
     const used = { video: new Map(), audio: new Map() };
+    const languages = new Map();
     let order = 0;
     for (const set of childrenNamed(period, "AdaptationSet")) {
       if (isTrickMode(set)) {
@@ -968,6 +997,9 @@
       const contentType = (attribute(set, "contentType") || "").toLowerCase() ||
         (components.includes("video") ? "video" : components[0] || "");
       const setChannels = channelsOf(set);
+      const role = roleRank(set);
+      // Higher is preferred; 1 when the set does not say.
+      const priority = descriptiveInteger(attribute(set, "selectionPriority"), 999999999) || 1;
 
       for (const representation of set.children) {
         if (representation.name !== "Representation" || isTrickMode(representation)) {
@@ -992,6 +1024,9 @@
         }
         const bandwidth = unsignedInteger(attribute(representation, "bandwidth"), "bandwidth", 0);
         const language = boundedText(inherited(representation, set, "lang"), 35);
+        if (kind === "audio" && !languages.has(language)) {
+          languages.set(language, languages.size);
+        }
         const id = uniqueId(rawId, `${kind}-${candidates[kind].length + 1}`, used[kind]);
         const entry = kind === "video"
           ? {
@@ -1013,6 +1048,9 @@
           bandwidth,
           set,
           representation,
+          role,
+          priority,
+          languageOrder: languages.get(language) || 0,
           order,
           entry
         });
@@ -1028,8 +1066,11 @@
       (left.order - right.order);
   }
 
-  function byBandwidth(left, right) {
-    return (right.entry.bandwidth - left.entry.bandwidth) || (left.order - right.order);
+  // The soundtrack a player would pick (of several languages the one the
+  // manifest names first), in its best quality.
+  function byAudioChoice(left, right) {
+    return (left.role - right.role) || (right.priority - left.priority) || (left.languageOrder - right.languageOrder) ||
+      (right.entry.bandwidth - left.entry.bandwidth) || (left.order - right.order);
   }
 
   // ---------------------------------------------------------------------
@@ -1073,7 +1114,7 @@
 
     const candidates = collectCandidates(period);
     const video = candidates.video.sort(byVideoQuality).slice(0, LIMITS.MAX_VARIANTS);
-    const audio = candidates.audio.sort(byBandwidth).slice(0, LIMITS.MAX_RENDITIONS);
+    const audio = candidates.audio.sort(byAudioChoice).slice(0, LIMITS.MAX_RENDITIONS);
     if (!video.length && !audio.length) {
       fail("unsupported", "The manifest has no downloadable video or audio.");
     }
@@ -1299,7 +1340,8 @@
     return {
       type: track.type,
       container: track.container,
-      segments: segmentsFromSidx(sidxBytes, indexRange.start, indexed.url, init)
+      segments: segmentsFromSidx(sidxBytes, indexRange.start, indexed.url, init),
+      ...(track.timeOffset > 0 ? { timeOffset: track.timeOffset } : null)
     };
   }
 

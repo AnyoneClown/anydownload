@@ -42,7 +42,9 @@
     return [
       progress.fraction === null ? "" : `${Math.floor(progress.fraction * 100)}%`,
       job.bytes ? Streams.formatBytes(job.bytes) : "",
-      progress.secondsLeft === null ? "" : t("{time} left", { time: Streams.formatDuration(progress.secondsLeft) })
+      job.waiting
+        ? t("Waiting for the network…")
+        : progress.secondsLeft === null ? "" : t("{time} left", { time: Streams.formatDuration(progress.secondsLeft) })
     ].filter(Boolean).join(" · ") || t("Starting…");
   }
 
@@ -101,8 +103,9 @@
     if (job && job.state === "complete") {
       view.saved = job;
       if (!view.status || view.mode === "private") {
-        view.status = t("Saved as {filename}", { filename: job.filename || job.title });
-        view.tone = "success";
+        // A saved file that lacks something says so.
+        view.status = [t("Saved as {filename}", { filename: job.filename || job.title }), localize(job.error)].filter(Boolean).join(" · ");
+        view.tone = job.error ? "" : "success";
       }
     } else if (job && !view.status && !card.dismissed.has(job.id) && currentTime - job.finishedAt < RECENT_FAILURE_MS) {
       view.status = job.state === "cancelled" ? t("Download cancelled.") : localize(job.error) || t("Download failed");
@@ -182,7 +185,7 @@
       } catch (error) {
         reply = { ok: false, error: error && error.message ? error.message : String(error) };
       }
-      if (disposed || cards.get(card.url) !== card) {
+      if (disposed || cards.get(card.key) !== card) {
         return;
       }
       if (reply && reply.ok && Array.isArray(reply.access) && reply.access.length) {
@@ -422,7 +425,7 @@
           covered.add(key);
         }
       }
-      return order.map((url) => cards.get(url)).filter((card) => card && !covered.has(card.key));
+      return order.map((key) => cards.get(key)).filter((card) => card && !covered.has(card.key));
     }
 
     function renderCard(card, now) {
@@ -545,17 +548,25 @@
       update(candidates, pageMedia) {
         const next = Streams.normalizeCandidates(candidates);
         media = Streams.normalizeMedia(pageMedia);
-        order = next.map((candidate) => candidate.url);
-        for (const url of Array.from(cards.keys())) {
-          if (!order.includes(url)) {
-            cards.delete(url);
+        order = next.map((candidate) => Streams.streamKey(candidate.url));
+        for (const key of Array.from(cards.keys())) {
+          if (!order.includes(key)) {
+            cards.delete(key);
           }
         }
-        for (const candidate of next) {
-          if (!cards.has(candidate.url)) {
-            cards.set(candidate.url, createCard(candidate));
+        next.forEach((candidate, index) => {
+          const card = cards.get(order[index]);
+          if (!card) {
+            cards.set(order[index], createCard(candidate));
+          } else if (card.url !== candidate.url) {
+            // The page signed the address again; the old one may have expired.
+            card.url = candidate.url;
+            if (card.probe === "failed") {
+              card.probe = "idle";
+              card.error = "";
+            }
           }
-        }
+        });
         if (!next.length) {
           expanded = false;
         } else if (!jobsRequested) {

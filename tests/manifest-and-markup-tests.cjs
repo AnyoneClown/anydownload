@@ -107,7 +107,9 @@ assert.deepEqual(
     "shared/fapfolder.js",
     "shared/instagram.js",
     "shared/story-privacy.js",
+    "shared/picazor.js",
     "shared/youtube.js",
+    "shared/sites.js",
     "shared/filters.js",
     "shared/templates.js",
     "shared/tracker.js",
@@ -199,6 +201,7 @@ assert.deepEqual(
     "../shared/instagram.js",
     "../shared/story-privacy.js",
     "../shared/youtube.js",
+    "../shared/sites.js",
     "../shared/filters.js",
     "../shared/templates.js",
     "../shared/tracker.js",
@@ -215,6 +218,7 @@ assert.deepEqual(
     "stream-cards.js",
     "manager-helpers.js",
     "ignore-rules.js",
+    "site-collectors.js",
     "stream-strip.js",
     "preview-dialog.js",
     "upload-picker.js",
@@ -275,6 +279,15 @@ assert.match(popupCss, /html\.responsive-surface,\s*html\.responsive-surface bod
 assert.match(popupCss, /html\.responsive-surface \.app-shell\s*\{[^}]*height:\s*100dvh;/s);
 assert.match(popupCss, /\.image-list\s*\{[^}]*overflow-x:\s*hidden;/s);
 assert.match(popupCss, /\.action-bar\s*\{[^}]*min-width:\s*0;/s);
+// Tiles of an Instagram group are as wide as the list's other tiles in every
+// width of the manager: no narrow layout may give them a fixed one.
+assert.doesNotMatch(popupCss, /\.ig-group-tiles\s*>\s*\.image-row\s*\{[^}]*\bwidth:/s);
+assert.match(popupCss, /@container \(max-width: 700px\)[\s\S]*?\.media-type-tabs\s*\{[^}]*flex-wrap:\s*wrap;/,
+  "Media tabs that do not fit a narrow manager go to a second row");
+// The button's own text names the folder; an aria-label would replace it.
+const downloadSettingsButton = popupHtml.match(/<button id="download-settings-button"[^>]*>[\s\S]*?<\/button>/)[0];
+assert.doesNotMatch(downloadSettingsButton, /aria-label=/);
+assert.match(downloadSettingsButton, /<span class="visually-hidden">Download settings<\/span><span id="action-detail">/);
 for (const panel of ["download-settings-panel", "tracker-panel", "smart-filter-panel",
   "collection-actions-panel", "download-options-panel"]) {
   assert.match(popupHtml, new RegExp(`id="${panel}"[^>]*popover`));

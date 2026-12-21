@@ -56,6 +56,54 @@ assert.doesNotMatch(
   "Filename truncation must not leave an unpaired UTF-16 surrogate"
 );
 
+// Every character Firefox 162 refuses in the name of a download ("filename
+// must not contain illegal characters"): none may stay in a file or folder name.
+const refusedCharacters = [
+  [0x01, 0x1f], [0x22], [0x2a], [0x2f], [0x3a], [0x3c], [0x3e, 0x3f], [0x5c], [0x7c], [0x7f, 0xa0], [0xad],
+  [0x600, 0x605], [0x61c], [0x6dd], [0x70f], [0x890, 0x891], [0x8e2], [0x1680], [0x2000, 0x200f], [0x2028, 0x202f],
+  [0x205f, 0x2064], [0x2066, 0x206f], [0xd800, 0xdfff], [0xfeff], [0xfff9, 0xfffb], [0x110bd], [0x110cd],
+  [0x13430, 0x1343f], [0x1bca0, 0x1bca3], [0x1d173, 0x1d17a], [0xe0001], [0xe0020, 0xe007f]
+];
+for (const [first, last = first] of refusedCharacters) {
+  for (let point = first; point <= last; point += 1) {
+    const character = String.fromCodePoint(point);
+    for (const name of [`a${character}b`, `${character}ab`, `ab${character}`]) {
+      const label = `U+${point.toString(16)} in ${JSON.stringify(name)}`;
+      const filename = Core.sanitizeFilename(`${name}.jpg`, "image");
+      assert.equal([...filename].some((part) => part === character), false, label);
+      assert.match(filename, /^[^. ].*[^. ]$/u, label);
+      const folder = Core.sanitizePathSegment(name, "folder");
+      assert.equal([...folder].some((part) => part === character), false, label);
+      assert.match(folder, /^[^. ].*[^. ]$/u, label);
+    }
+  }
+}
+assert.equal(Core.sanitizeFilename("\u{1f468}\u200d\u{1f469}\u200d\u{1f467} \u2764\ufe0f.jpg", "image"),
+  "\u{1f468}\u{1f469}\u{1f467} \u2764\ufe0f.jpg", "An emoji keeps its visible parts");
+assert.equal(Core.validateFolderPath("Media/co\u00adoperate\u200b").value, "Media/cooperate");
+assert.equal(Core.sanitizeFilename("\u200b", "image.jpg"), "image.jpg", "A name of invisible characters only is no name");
+// It refuses files and folders that end like a shortcut as well.
+for (const extension of ["lnk", "local", "scf", "URL", "desktop"]) {
+  assert.equal(Core.sanitizeFilename(`my.site.${extension}`, "image"), `my.site_${extension}`);
+  assert.equal(Core.validateFolderPath(`Website media/nas.${extension}`).value, `Website media/nas_${extension}`);
+}
+
+// A name also has to fit in 255 bytes, with what Firefox adds to it: "(1)"
+// to a name that is taken and ".part" while the file is downloaded.
+const byteLength = (value) => Buffer.byteLength(value, "utf8");
+const cjkName = "\u732b".repeat(100);
+const cjkFilename = Core.sanitizeFilename(`${cjkName}.jpg`, "image");
+assert.equal(byteLength(cjkFilename) <= 240 && byteLength(cjkFilename) > 230, true);
+assert.match(cjkFilename, /^\u732b+\.jpg$/);
+assert.equal(Core.sanitizeFilename(`${"\u0436".repeat(96)}.jpg`, "image").length, 100, "Shorter alphabets are not cut");
+const cjkUsed = new Set();
+const cjkNames = [1, 2, 3].map(() => Core.uniquifyFilename(`${cjkName}.jpg`, cjkUsed));
+assert.deepEqual(cjkNames.map((name) => name.replace(/^\u732b+/, "")), [".jpg", "-2.jpg", "-3.jpg"]);
+assert.equal(cjkNames.every((name) => byteLength(name) <= 240), true);
+// An archive takes the name of its folder and adds the number of its part.
+const cjkFolder = Core.sanitizePathSegment(cjkName, "folder");
+assert.match(Core.sanitizeFilename(`${cjkFolder}-part-001.zip`, "images.zip"), /^\u732b+-part-001\.zip$/);
+
 const used = new Set();
 assert.equal(Core.uniquifyFilename("photo.jpg", used), "photo.jpg");
 assert.equal(Core.uniquifyFilename("photo.jpg", used), "photo-2.jpg");

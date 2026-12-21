@@ -18,6 +18,7 @@
     const YouTube = globalThis.AnyDownloadYouTube;
     const collectYouTubeMediaFromPage = globalThis.AnyDownloadYouTubeCollector ||
       (YouTube && YouTube.collectYouTubeMediaFromPage);
+    const Picazor = globalThis.AnyDownloadPicazor;
     const Templates = globalThis.ImageDownloaderTemplates;
     const Gallery = globalThis.AnyDownloadGallery;
     const MAX_IGNORED_PER_SITE = 500;
@@ -36,6 +37,13 @@
         const original = images && images.length === 1 && safeContextMedia(images[0]);
         if (original) return original;
         throw new Error("Telegram could not identify the original for this item. Scan the chat in AnyDownload instead.");
+      }
+      // A Picazor thumbnail or poster names its original, so no page is read.
+      const picazorFile = Picazor && sourceUrl
+        ? safeContextMedia(await Picazor.fileForThumbnail(sourceUrl))
+        : null;
+      if (picazorFile) {
+        return picazorFile;
       }
       let specializedError = "";
       if (
@@ -360,7 +368,7 @@
         incognito: Boolean(tab && tab.incognito),
         pageTitle: tab && tab.title || "Media download",
         pageUrl: info && (info.pageUrl || info.frameUrl) || tab && tab.url || "",
-        items: [{ url: image.url, filename, mediaType: image.mediaType }]
+        items: [{ url: image.url, filename, mediaType: image.mediaType, identityKey: image.identityKey }]
       }));
       if (!result.ok) {
         const firstError = result.errors && result.errors[0] && result.errors[0].error;
@@ -368,7 +376,17 @@
       }
     }
 
+    // An album shows small previews from Bunkr's preview server, and only the
+    // album's collector learns the address of the file behind one.
+    function bunkrPreview(info, tab) {
+      return /^https:\/\/(?:www\.)?bunkrr*\.[a-z]{2,12}\//i.test(tab && tab.url || "") &&
+        /^https:\/\/[^/]+\/(?:[^/?#]+\/)?thumbs\//i.test(info && info.srcUrl || "");
+    }
+
     async function handleImageMenuClick(info, tab) {
+      if (info.menuItemId === MENU_IDS.download && bunkrPreview(info, tab)) {
+        throw new Error("This is only Bunkr's small preview. Open AnyDownload on this page to download the file in full size.");
+      }
       let youtubePermissionPromise = Promise.resolve(true);
       if (
         info.menuItemId === MENU_IDS.download &&

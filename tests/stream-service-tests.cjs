@@ -8,6 +8,7 @@ const fs = require("fs");
 const path = require("path");
 const Streams = require("../extension/shared/streams.js");
 const StreamJobs = require("../extension/shared/stream-jobs.js");
+const Pipeline = require("../extension/stream/pipeline.js");
 const Runner = require("../extension/stream/runner.js");
 const Service = require("../extension/stream/service.js");
 
@@ -38,7 +39,8 @@ assert.deepEqual(manifest.host_permissions, ["*://www.instagram.com/*"],
 const key = Streams.streamKey(MASTER);
 assert.match(key, /^[a-f0-9]{16}$/);
 assert.equal(Streams.streamKey(MASTER), key, "The same address always has the same key");
-assert.notEqual(Streams.streamKey(`${MASTER}?token=2`), key);
+assert.equal(Streams.streamKey(`${MASTER}?token=2`), key, "An address that was signed again is the same stream");
+assert.notEqual(Streams.streamKey(`${MASTER}?id=2`), key);
 assert.equal(key.includes("cdn"), false, "A key says nothing about the address");
 assert.equal(StreamJobs.normalizeJob({ id: "job-00000001", state: "downloading", incognito: false, key }).key, key);
 assert.equal(StreamJobs.normalizeJob({ id: "job-00000001", state: "downloading", incognito: false, key: MASTER }).key, "",
@@ -217,6 +219,8 @@ async function notificationChecks() {
   assert.deepEqual(cleared, ["anydownload-stream:42:job-00000007"]);
   assert.equal(Service.openNotification(browser, "anydownload-downloads:normal:job-1"), undefined, "Other notifications are left to their listeners");
   assert.equal(Service.openNotification(browser, "anydownload-stream:not-a-number:x"), undefined);
+  await Service.announce(browser, { ...done, notice: "This file has no sound." }, "A film");
+  assert.equal(browser.notifications.created[1].message, "A film\nThis file has no sound.", "A saved file that lacks something says so");
 
   const android = fake({ notifyOnComplete: true }, {});
   await Service.announce(android, done, "");
@@ -230,7 +234,90 @@ async function notificationChecks() {
   }
 }
 
+// --- One job, without the service ------------------------------------------------------
+
+async function jobChecks() {
+  const segment = (name) => ({ url: `https://cdn.example/${name}.ts`, range: null, duration: 4, init: null, key: null, discontinuity: false });
+  const plan = Streams.validatePlan({ kind: "hls", tracks: [{ type: "muxed", container: "ts", segments: [segment("s1"), segment("s2")] }] });
+  const run = (resolve, makeFetcher, hooks, controller = new AbortController()) => {
+    const { calls, environment } = fakeFirefox();
+    const ended = Runner.runJob(environment, {
+      id: "job-00000009", key, controller, option: { label: "1080p", resolve }, title: "A film", pageUrl: PAGE, pageTitle: "A film",
+      folder: "Films", tabId: null, permission: true, requestedOrigins: [], makeFetcher
+    }, hooks);
+    return { calls, controller, ended };
+  };
+
+  // Cancelling does not wait for a server that is slow to describe the
+  // stream; what it still delivers is released.
+  let describe = null;
+  let released = 0;
+  const waiting = run(() => new Promise((resolve) => { describe = resolve; }), () => assert.fail("Nothing is downloaded"));
+  await settle(() => describe);
+  waiting.controller.abort();
+  const cancelled = await waiting.ended;
+  assert.equal(cancelled.state, "cancelled");
+  assert.equal(cancelled.stoppedByUser, true);
+  describe({ mode: "segments", plan, release: async () => { released += 1; } });
+  await settle(() => released === 1);
+  assert.deepEqual(waiting.calls.reports, []);
+
+  // A failed job ends its other requests and reports nothing more.
+  let other = null;
+  let body = null;
+  const seen = [];
+  const failing = run(async () => ({ mode: "segments", plan }), (signal, onBytes, headers, retrying) => Pipeline.createFetcher({
+    ...retrying,
+    signal,
+    onBytes,
+    headers,
+    async fetch(url, init) {
+      if (url.endsWith("s2.ts")) {
+        other = init.signal;
+        return new Response(new ReadableStream({ start(stream) { body = stream; body.enqueue(new Uint8Array(100)); } }));
+      }
+      await settle(() => seen.includes(100));
+      return new Response("", { status: 403 });
+    }
+  }), { bytes: (total) => seen.push(total) });
+  assert.equal((await failing.ended).state, "failed");
+  assert.equal(other.aborted, true, "The requests a failed job no longer needs are ended");
+  const reports = failing.calls.reports.length;
+  const counted = seen.length;
+  body.enqueue(new Uint8Array(100));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  body.error(new Error("aborted"));
+  assert.equal(seen.length, counted);
+  assert.equal(failing.calls.reports.length, reports);
+  assert.equal(failing.calls.reports.at(-1).state, "failed");
+
+  // The parts of a running download are asked for patiently, and the job
+  // says when it waits for the network.
+  let retry = null;
+  let received = null;
+  const told = [];
+  const patient = run(async () => ({ mode: "segments", plan }), (signal, onBytes, _headers, retrying) => {
+    retry = retrying;
+    received = onBytes;
+    return { fetchBytes: () => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Streams.StreamError("cancelled", "The download was cancelled.")));
+    }) };
+  }, { waiting: (value) => told.push(value) });
+  await settle(() => patient.calls.reports.length);
+  assert.equal(retry.patienceMs, Streams.LIMITS.FETCH_PATIENCE_MS);
+  retry.onWait();
+  retry.onWait();
+  await settle(() => patient.calls.reports.at(-1).waiting === true);
+  received(10);
+  assert.deepEqual(told, [true, false]);
+  patient.controller.abort();
+  assert.equal((await patient.ended).state, "cancelled");
+  assert.equal(patient.calls.reports.at(-1).waiting, false);
+}
+
 (async () => {
+  await jobChecks();
+
   // A quality that cannot fit is refused before anything is downloaded.
   const GIB = 1024 * 1024 * 1024;
   const disk = (free) => ({ storage: { estimate: async () => ({ quota: 100 * GIB, usage: 100 * GIB - free }) } });
@@ -326,6 +413,7 @@ async function notificationChecks() {
   assert.match(answer.id, /^job-\d{8}$/);
   assert.deepEqual(await twin, answer, "Two requests for one stream start one download");
   assert.deepEqual(await ask(firefox, "start"), answer, "A stream that is being downloaded is not started again");
+  assert.deepEqual(await ask(firefox, "start", { url: `${MASTER}?token=new` }), answer, "Nor is it when the page signed its address again");
   assert.equal(firefox.service.running.size, 1);
   const listed = StreamJobs.normalizeJob(firefox.calls.reports[0]);
   assert.deepEqual(

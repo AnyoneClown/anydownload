@@ -454,14 +454,27 @@
       pageTitle = "Instagram";
     }
 
-    const emptyResult = (handled, extraWarnings) => ({
-      handled,
-      pageUrl: route.pageUrl || pageUrl,
-      pageTitle,
-      embeddedFrameCount: 0,
-      images: [],
-      warnings: Array.from(extraWarnings || warnings)
-    });
+    function releaseProgress() {
+      if (progress) {
+        try {
+          delete globalThis[progressKey];
+        } catch (_error) {
+          // The slot holds only this run's results and goes with the page.
+        }
+      }
+    }
+
+    const emptyResult = (handled, extraWarnings) => {
+      releaseProgress();
+      return {
+        handled,
+        pageUrl: route.pageUrl || pageUrl,
+        pageTitle,
+        embeddedFrameCount: 0,
+        images: [],
+        warnings: Array.from(extraWarnings || warnings)
+      };
+    };
 
     if (!route.pageUrl) {
       return emptyResult(false);
@@ -1394,14 +1407,24 @@
         .filter((item) => item && typeof item === "object");
     }
 
+    // A shared post is on the profile of its author and of every co-author who
+    // accepted the invitation. Its media keep the author in their identity, as
+    // on the post's own page.
+    function isProfilePost(object, username) {
+      const owner = ownerFromObject(object);
+      return owner === username || Boolean(owner) &&
+        ["coauthor_producers", "coauthorProducers"].some((key) =>
+          objectList(safeProperty(object, key)).some((user) => usernameFrom(user) === username));
+    }
+
     function addProfilePost(object, baseUrl, expectedUsername) {
       if (!settings.includeProfilePosts || !object || typeof object !== "object") {
         return;
       }
-      const owner = ownerFromObject(object);
-      if (!owner || owner !== expectedUsername) {
+      if (!isProfilePost(object, expectedUsername)) {
         return;
       }
+      const owner = ownerFromObject(object);
       registerMatchingProfile(safeProperty(object, "user") || safeProperty(object, "owner"), expectedUsername);
       const id = objectIdentifier(object) || objectId(object);
       const shortcode = objectIdentifier(object);
@@ -1424,7 +1447,7 @@
       }
       if (shortcode && (profilePosts.has(shortcode) || profilePosts.size < settings.maxItems)) {
         profilePosts.set(shortcode, {
-          shortcode, count, carousel,
+          shortcode, count, carousel, owner,
           kind: previous && previous.kind || (Number(safeProperty(object, "media_type")) === 2 ? "reel" : "post"),
           complete: complete || Boolean(previous && previous.complete && previous.count >= count)
         });
@@ -1452,9 +1475,7 @@
       ]) {
         timelineItemsForProfile.push(...timelineItems(safeProperty(object, key)));
       }
-      const matchingItems = timelineItemsForProfile.filter((item) =>
-        ownerFromObject(item) === expectedUsername
-      );
+      const matchingItems = timelineItemsForProfile.filter((item) => isProfilePost(item, expectedUsername));
       if (!directMatch && !matchingItems.length) {
         return;
       }
@@ -2717,8 +2738,7 @@
           // after finding the profile pk, and require each post's own author
           // before using these page-owned runtime values.
           processMatchingProfileObject(value, route.pageUrl, route.username);
-          if (objectIdentifier(value) && hasMediaShape(value) &&
-            ownerFromObject(value) === route.username) {
+          if (objectIdentifier(value) && hasMediaShape(value) && isProfilePost(value, route.username)) {
             addProfilePost(value, route.pageUrl, route.username);
             return;
           }
@@ -2780,11 +2800,18 @@
           domAttribute(node, "src"),
         16384
       );
-      if (!rawUrl && mediaType === "image") {
-        const srcset = domAttribute(node, "srcset");
-        const candidates = srcset.split(",").map((entry) => entry.trim().split(/\s+/)[0])
-          .filter(Boolean);
-        rawUrl = candidates[candidates.length - 1] || "";
+      // The page shows the size that fits its layout; srcset names larger ones.
+      let largest = null;
+      if (mediaType === "image") {
+        for (const [, address, size, unit] of domAttribute(node, "srcset")
+          .matchAll(/(\S*[^,\s])(?:\s+([\d.]+)([wx]))?\s*(?:,|$)/g)) {
+          if (!largest || Number(size || 0) >= largest.size) {
+            largest = { address, size: Number(size || 0), width: unit === "w" ? Number(size) : 0 };
+          }
+        }
+        if (largest && (!rawUrl || largest.width)) {
+          rawUrl = largest.address;
+        }
       }
       const url = mediaHttpUrl(rawUrl, route.pageUrl, mediaType);
       if (!url || /(?:t51\.2885-19|profile_pic|[\/_]s150x150[\/_])/i.test(url)) {
@@ -2827,8 +2854,9 @@
         url,
         previewUrl: poster,
         alt,
-        width: width || renderedWidth,
-        height: height || renderedHeight,
+        width: largest && largest.width || width || renderedWidth,
+        height: largest && largest.width && width
+          ? Math.round(largest.width * height / width) : height || renderedHeight,
         mediaType,
         score: Math.max(width * height, renderedWidth * renderedHeight)
       };
@@ -3070,7 +3098,7 @@
       const ids = new Set();
       for (const record of found.values()) {
         for (const collection of record.instagramCollections) {
-          if (collection.type === "post" && collection.owner === route.username) {
+          if (collection.type === "post" && (collection.owner === route.username || profilePosts.has(collection.id))) {
             ids.add(collection.id);
           }
         }
@@ -3082,7 +3110,7 @@
       const post = profilePosts.get(shortcode);
       if (!post || !post.complete) return false;
       for (let index = 1; index <= post.count; index += 1) {
-        if (!found.has(`identity:instagram:post:${route.username}:${shortcode}:${index}`)) return false;
+        if (!found.has(`identity:instagram:post:${post.owner || route.username}:${shortcode}:${index}`)) return false;
       }
       return true;
     }
@@ -3222,7 +3250,7 @@
           inspected += 1;
           if (!Array.isArray(value) && (objectIdentifier(value) === request.shortcode ||
             request.mediaId && objectId(value) === request.mediaId) &&
-            ownerFromObject(value) === route.username) {
+            isProfilePost(value, route.username)) {
             const children = childMedia(value);
             if ((children.length || hasMediaShape(value) || imageVariants(value, request.postUrl).length) &&
               betterPostSource(value, best, request)) {
@@ -3284,7 +3312,7 @@
         ) : null;
         const item = fetched && feedPageFrom(fetched.value).items.find((candidate) =>
           (objectIdentifier(candidate) === request.shortcode ||
-          objectId(candidate) === request.mediaId) && ownerFromObject(candidate) === route.username
+          objectId(candidate) === request.mediaId) && isProfilePost(candidate, route.username)
         );
         if (item) {
           exact = { item, url: fetched.url };
@@ -3327,7 +3355,7 @@
     function orderProfileCarouselRecords() {
       const entries = Array.from(found.entries());
       const groups = new Map();
-      const prefix = `instagram:post:${route.username}:`;
+      const prefix = "instagram:post:";
       function groupFor(record) {
         const identity = safeText(record && record.identityKey, 300);
         if (!identity.startsWith(prefix)) return "";
@@ -3929,13 +3957,7 @@
       );
     }
 
-    if (progressKey && progress) {
-      try {
-        delete globalThis[progressKey];
-      } catch (_error) {
-        // The slot holds only this run's results and goes with the page.
-      }
-    }
+    releaseProgress();
     if (stoppedByUser && profileCollection) {
       profileCollection.complete = false;
     }

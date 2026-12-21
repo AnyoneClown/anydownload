@@ -99,10 +99,15 @@ async function run(pageUrl, html, pages, options = {}) {
     location: { href: pageUrl },
     fetch: async (url, init) => {
       log.push({ url: String(url), init });
-      const body = pages[String(url)];
+      // A function answers by how often its page was asked for.
+      const answer = pages[String(url)];
+      const body = typeof answer === "function"
+        ? answer(log.filter((entry) => entry.url === String(url)).length)
+        : answer;
+      if (body && typeof body === "object") return body;
       return body === undefined ? response(404, "") : response(200, body);
     }
-  }, () => collectFromPage(Object.assign({ maxConcurrency: 2 }, options)));
+  }, () => collectFromPage(Object.assign({ maxConcurrency: 2, retryDelayMs: 1 }, options)));
   return { result, log };
 }
 
@@ -178,14 +183,172 @@ async function main() {
     assert.deepEqual(result.warnings, ["1 Picazor page could not be read; its files are missing."]);
   }
 
+  // The site's protection answers with a page of its own, also with status
+  // 200. Such a page is asked for once more, and reported when it stays unread.
+  {
+    const base = "https://picazor.com/uk/creator-1";
+    const first = listingPage([tile(4, "d.jpg")], { lastPage: 4 });
+    const page = (id, name) => listingPage([tile(id, name)], { lastPage: 4 });
+    const check = "<html><title>Just a moment...</title></html>";
+    const recovered = await run(base, first, {
+      [`${base}/page/2`]: (attempt) => attempt === 1 ? check : page(3, "c.jpg"),
+      [`${base}/page/3`]: (attempt) => attempt === 1 ? response(503, "") : page(2, "b.jpg"),
+      [`${base}/page/4`]: page(1, "a.jpg")
+    });
+    assert.deepEqual(recovered.result.images.map((image) => image.filename), ["d.jpg", "c.jpg", "b.jpg", "a.jpg"]);
+    assert.deepEqual(recovered.result.warnings, []);
+    assert.equal(recovered.log.length, 5, "Only the two unread pages are asked for again");
+
+    const blocked = await run(base, first, {
+      [`${base}/page/2`]: page(3, "c.jpg"), [`${base}/page/3`]: check, [`${base}/page/4`]: page(1, "a.jpg")
+    });
+    assert.deepEqual(blocked.result.images.map((image) => image.filename), ["d.jpg", "c.jpg", "a.jpg"]);
+    assert.deepEqual(blocked.result.warnings, ["1 Picazor page could not be read; its files are missing."]);
+
+    // The listing got shorter: its last page is empty, not unread.
+    const shorter = await run(base, listingPage([tile(4, "d.jpg")], { lastPage: 3 }), {
+      [`${base}/page/2`]: listingPage([tile(3, "c.jpg")], { lastPage: 3 }), [`${base}/page/3`]: listingPage([], { lastPage: 2 })
+    });
+    assert.deepEqual(shorter.result.warnings, []);
+  }
+
+  // A site that refuses every request is not asked for all of its pages.
+  {
+    const base = "https://picazor.com/uk/creator-1";
+    const refused = Object.fromEntries(Array.from({ length: 299 }, (_value, index) => [`${base}/page/${index + 2}`, () => response(403, "")]));
+    const { result, log } = await run(base, listingPage([tile(1, "a.jpg")], { lastPage: 300 }), refused, { maxConcurrency: 4 });
+    assert.ok(log.length <= 20, `${log.length} requests`);
+    assert.equal(result.images.length, 1);
+    assert.deepEqual(result.warnings, [
+      "299 Picazor pages could not be read; their files are missing.",
+      "Picazor stopped answering. Reload the page in its tab, wait until it opens, then open AnyDownload again."
+    ]);
+  }
+
   // Page and item limits hold.
   {
+    const base = "https://picazor.com/uk/creator-1";
     const first = listingPage([tile(3, "c.jpg"), tile(2, "b.jpg")], { lastPage: 900 });
-    const { result, log } = await run("https://picazor.com/uk/creator-1", first, {}, { maxPages: 4, maxItems: 1 });
-    assert.equal(log.length, 3, "Only pages 2 to 4 are requested");
+    const pages = Object.fromEntries(Array.from({ length: 899 }, (_value, index) =>
+      [`${base}/page/${index + 2}`, listingPage([tile(index + 10, `p${index}.jpg`)], { lastPage: 900 })]));
+    const paged = await run(base, first, pages, { maxPages: 4 });
+    assert.equal(paged.log.length, 3, "Only pages 2 to 4 are requested");
+    assert.equal(paged.result.images.length, 5);
+    assert.deepEqual(paged.result.warnings, ["Picazor collection stopped at the 4-page safety limit."]);
+    const limited = await run(base, first, pages, { maxPages: 1000, maxItems: 4, maxConcurrency: 1 });
+    assert.equal(limited.log.length, 2, "Pages past the item limit are not requested");
+    assert.equal(limited.result.images.length, 4);
+    assert.deepEqual(limited.result.warnings, ["Picazor collection reached the 4-item safety limit."]);
+  }
+
+  // A site that limits its visitors is read on after each pause it asks for,
+  // in seconds or as a date, while it answers and for two minutes at most.
+  {
+    const base = "https://picazor.com/uk/creator-1";
+    const collect = async (answers, options = {}) => {
+      let now = Date.now();
+      let requests = 0;
+      let waitedMs = 0;
+      const result = await withGlobals({
+        document: fakeDocument(listingPage([tile(1, "a.jpg")], { lastPage: 60 })),
+        location: { href: base },
+        Date: class extends Date { static now() { return now; } },
+        // Pauses pass at once; only their length is counted.
+        setTimeout: (callback, delay) => {
+          if (delay > 200) return 0;
+          waitedMs += delay;
+          now += delay;
+          queueMicrotask(callback);
+          return 0;
+        },
+        clearTimeout: () => undefined,
+        fetch: async (url) => {
+          requests += 1;
+          const page = Number(String(url).split("/").pop());
+          const retryAfter = answers(requests, now);
+          return retryAfter === null
+            ? response(200, listingPage([tile(page + 100, `p${page}.jpg`)], { lastPage: 60 }))
+            : { ...response(429, ""), headers: { get: (name) => name === "retry-after" ? retryAfter : null } };
+        }
+      }, () => collectFromPage(options));
+      return { result, requests, waitedMs };
+    };
+    // Twenty answers, then a refusal until the named pause has passed.
+    const limitedFor = (pauseMs, retryAfter) => {
+      let answered = 0;
+      let refusedUntil = 0;
+      return (_requests, now) => {
+        if (now < refusedUntil) return retryAfter(now);
+        if (refusedUntil) { refusedUntil = 0; answered = 0; }
+        if (answered === 20) {
+          refusedUntil = now + pauseMs;
+          return retryAfter(now);
+        }
+        answered += 1;
+        return null;
+      };
+    };
+    const seconds = await collect(limitedFor(30000, () => "30"));
+    assert.equal(seconds.result.images.length, 60, "Every page is read in three rounds");
+    assert.deepEqual(seconds.result.warnings, []);
+    assert.equal(seconds.waitedMs, 60000);
+    const date = await collect(limitedFor(30000, (now) => new Date(now + 31000).toUTCString()));
+    assert.equal(date.result.images.length, 60);
+    const slow = await collect((requests) => requests % 9 ? "50" : null);
+    assert.ok(slow.waitedMs <= 120000, `${slow.waitedMs} ms of pauses`);
+    assert.ok(slow.result.warnings.some((warning) => /could not be read/.test(warning)));
+  }
+
+  // Stop works during a pause.
+  {
+    const key = "picazorProgressKey0123456789ABCDEF";
+    const startedAt = Date.now();
+    const result = await withGlobals({
+      document: fakeDocument(listingPage([tile(1, "a.jpg")], { lastPage: 2 })),
+      location: { href: "https://picazor.com/uk/creator-1" },
+      fetch: async () => {
+        setTimeout(() => globalThis[key] && globalThis[key].stop(), 20);
+        return response(503, "");
+      }
+    }, () => collectFromPage({ progressKey: key, retryDelayMs: 10000 }));
+    assert.equal(result.stopped, true);
     assert.equal(result.images.length, 1);
-    assert.ok(result.warnings.includes("Picazor collection stopped at the 4-page safety limit."));
-    assert.ok(result.warnings.includes("Picazor collection reached the 1-item safety limit."));
+    assert.ok(Date.now() - startedAt < 3000, "Stop ends a pause");
+  }
+
+  // Pages the site no longer has at the end of a listing are not missing.
+  {
+    const base = "https://picazor.com/uk/creator-1";
+    const { result } = await run(base, listingPage([tile(4, "d.jpg")], { lastPage: 4 }), {
+      [`${base}/page/2`]: listingPage([tile(3, "c.jpg")], { lastPage: 4 })
+    });
+    assert.deepEqual(result.images.map((image) => image.filename), ["d.jpg", "c.jpg"]);
+    assert.deepEqual(result.warnings, []);
+  }
+
+  // A tracker of an address with marks of another site's link checks the list
+  // itself; a real query keeps its meaning.
+  {
+    const listing = (query) => Picazor.trackedListing(`https://picazor.com/uk/creator-1/page/3${query}`);
+    for (const query of ["", "?utm_source=x&utm_medium=y", "?fbclid=abc", "?ref=home&gclid=1"]) {
+      assert.deepEqual(listing(query), { url: "https://picazor.com/uk/creator-1", newestFirst: true }, query);
+    }
+    assert.deepEqual(listing("?q=red%20hat&fbclid=abc"), { url: "https://picazor.com/uk/creator-1?q=red+hat", newestFirst: false });
+    assert.deepEqual(listing("?q=red%20hat"), { url: "https://picazor.com/uk/creator-1?q=red%20hat", newestFirst: false });
+  }
+
+  // The context menu asks for the file of one thumbnail.
+  {
+    const photo = await Picazor.fileForThumbnail(`https://picazor.com${UPLOADS}/300px_photo.jpg`);
+    assert.equal(photo.url, `https://picazor.com${UPLOADS}/photo.jpg`);
+    assert.equal(photo.identityKey, `picazor:${UPLOADS}/photo.jpg`);
+    assert.equal(photo.previewUrl, `https://picazor.com${UPLOADS}/300px_photo.jpg`);
+    const video = await Picazor.fileForThumbnail(`https://picazor.com${UPLOADS}/300px_clip.mp4.jpg`);
+    assert.equal(video.url, `https://picazor.com${UPLOADS}/clip.mp4`);
+    assert.equal(video.mediaType, "video");
+    for (const other of ["https://picazor.com/images/profiles/x/200px_profile.jpg", "https://evil.test/uploads/300px_x.jpg", "data:,x", ""]) {
+      assert.equal(await Picazor.fileForThumbnail(other), null, other);
+    }
   }
 
   // A file's own page names its original in its meta tags.

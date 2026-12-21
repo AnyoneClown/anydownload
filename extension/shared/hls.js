@@ -15,6 +15,7 @@
   const MAX_LINE_LENGTH = LIMITS.MAX_URL_LENGTH + 4096;
   const MAX_ATTRIBUTES = 64;
   const MAX_DEFINITIONS = 64;
+  const AUDIO_CODEC = /^(?:mp4a|ac-[34]|ec-3|opus|flac|alac|mp3)(?:\.|$)/i;
 
   // Parses an attribute list such as `BANDWIDTH=1,CODECS="a,b",IV=0x00`.
   // Names are upper-cased; quoted values lose their quotes.
@@ -97,9 +98,25 @@
     return replaced;
   }
 
+  // A URI of the playlist as an absolute address. Some servers write file
+  // names with plain spaces.
+  function resolveUri(text, playlistUrl, definitions) {
+    return resolveHttpUrl(substituteVariables(text, definitions).trim().replace(/ /g, "%20"), playlistUrl);
+  }
+
+  // The value EXT-X-DEFINE:QUERYPARAM takes from the playlist's own address.
+  function queryParameter(playlistUrl, name) {
+    // URLSearchParams would read a "+" of a signature as a space.
+    const value = new URLSearchParams(new URL(playlistUrl).search.replace(/\+/g, "%2B")).get(name);
+    if (!value) {
+      fail("unsupported", "The playlist uses variables that cannot be resolved.");
+    }
+    return value;
+  }
+
   // Decides what an EXT-X-KEY or EXT-X-SESSION-KEY tag means for a downloader:
   // null (clear), an AES-128 whole-segment key, or a refusal.
-  function interpretKey(attributes, playlistUrl) {
+  function interpretKey(attributes, playlistUrl, definitions) {
     const method = String(attributes.METHOD || "").toUpperCase();
     if (!method || method === "NONE") {
       return null;
@@ -114,7 +131,7 @@
       }
       fail("unsupported", `This stream uses ${boundedText(method, 40)} sample encryption, which is not supported.`);
     }
-    const rawUri = String(attributes.URI || "");
+    const rawUri = substituteVariables(String(attributes.URI || ""), definitions);
     if (!rawUri || !/^(?:https?:|[^:/?#]*(?:[/?#]|$))/i.test(rawUri)) {
       // A key that is not served over http(s) (skd:, data:, ...) is delivered
       // by a key system, not by the playlist.
@@ -122,13 +139,13 @@
     }
     let iv = null;
     if (attributes.IV !== undefined) {
-      const match = /^0x([0-9a-f]{1,32})$/i.exec(String(attributes.IV).trim());
+      const match = /^0x([0-9a-f]{1,32})$/i.exec(substituteVariables(String(attributes.IV), definitions).trim());
       if (!match) {
         fail("invalid", "The playlist declares an invalid encryption IV.");
       }
       iv = match[1].toLowerCase().padStart(32, "0");
     }
-    return { url: resolveHttpUrl(rawUri, playlistUrl), iv };
+    return { url: resolveUri(rawUri, playlistUrl, definitions), iv };
   }
 
   function sequenceIv(sequence) {
@@ -192,16 +209,16 @@
           isDefault: String(attributes.DEFAULT || "").toUpperCase() === "YES",
           autoselect: String(attributes.AUTOSELECT || "").toUpperCase() === "YES",
           url: attributes.URI
-            ? resolveHttpUrl(substituteVariables(attributes.URI, definitions), playlistUrl)
+            ? resolveUri(attributes.URI, playlistUrl, definitions)
             : null
         });
       } else if (line.startsWith("#EXT-X-SESSION-KEY:")) {
         // Throws for DRM and sample encryption; a clear AES-128 key is fine.
-        interpretKey(parseAttributes(line.slice(19)), playlistUrl);
+        interpretKey(parseAttributes(line.slice(19)), playlistUrl, definitions);
       } else if (line[0] !== "#" && pendingVariant) {
         const variant = pendingVariant;
         pendingVariant = null;
-        variant.url = resolveHttpUrl(substituteVariables(line, definitions), playlistUrl);
+        variant.url = resolveUri(line, playlistUrl, definitions);
         if (!variants.some((existing) => existing.url === variant.url)) {
           variants.push(variant);
         }
@@ -245,7 +262,7 @@
           // A URI without EXTINF is not a media segment.
           continue;
         }
-        const url = resolveHttpUrl(substituteVariables(line, definitions), playlistUrl);
+        const url = resolveUri(line, playlistUrl, definitions);
         let range = null;
         if (pendingRange !== null) {
           range = parseByteRange(pendingRange, previousRangeUrl === url ? previousRangeEnd : -1);
@@ -288,7 +305,7 @@
       } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
         pendingRange = line.slice(17);
       } else if (line.startsWith("#EXT-X-KEY:")) {
-        currentKey = interpretKey(parseAttributes(line.slice(11)), playlistUrl);
+        currentKey = interpretKey(parseAttributes(line.slice(11)), playlistUrl, definitions);
         encrypted = encrypted || Boolean(currentKey);
       } else if (line.startsWith("#EXT-X-MAP:")) {
         const attributes = parseAttributes(line.slice(11));
@@ -302,8 +319,11 @@
           fail("too-large", "The stream initialization section is too large.");
         }
         currentInit = {
-          url: resolveHttpUrl(substituteVariables(attributes.URI, definitions), playlistUrl),
-          range: initRange
+          url: resolveUri(attributes.URI, playlistUrl, definitions),
+          range: initRange,
+          // A key in front of the section covers it too; it must name its IV
+          // then, because the section has no sequence number to derive one from.
+          key: currentKey && currentKey.iv ? currentKey : null
         };
       } else if (line === "#EXT-X-DISCONTINUITY") {
         pendingDiscontinuity = true;
@@ -327,7 +347,8 @@
     return {
       type: "media",
       url: playlistUrl,
-      live: !endList,
+      // A finished list may lack its end mark when it says it is complete.
+      live: !endList && playlistType !== "VOD",
       playlistType,
       targetDuration,
       mediaSequence,
@@ -346,7 +367,7 @@
       fail("invalid", "The playlist is not text.");
     }
     if (text.length > LIMITS.MAX_PLAYLIST_BYTES) {
-      fail("too-large", "The playlist is larger than the 2 MiB limit.");
+      fail("too-large", "The playlist is larger than the 8 MiB limit.");
     }
     const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
     const lines = [];
@@ -371,13 +392,15 @@
       }
       if (line.startsWith("#EXT-X-DEFINE:")) {
         const attributes = parseAttributes(line.slice(14));
-        if (attributes.NAME === undefined || attributes.VALUE === undefined) {
+        const fromAddress = attributes.QUERYPARAM !== undefined;
+        if (!fromAddress && (attributes.NAME === undefined || attributes.VALUE === undefined)) {
           fail("unsupported", "The playlist imports variables, which is not supported.");
         }
         if (definitions.size >= MAX_DEFINITIONS) {
           fail("invalid", "The playlist defines too many variables.");
         }
-        definitions.set(attributes.NAME, String(attributes.VALUE).slice(0, 2000));
+        definitions.set(fromAddress ? attributes.QUERYPARAM : attributes.NAME,
+          String(fromAddress ? queryParameter(baseUrl, attributes.QUERYPARAM) : attributes.VALUE).slice(0, 2000));
         continue;
       }
       if (line.startsWith("#EXT-X-STREAM-INF:")) {
@@ -393,10 +416,16 @@
       : parseMedia(lines, baseUrl, definitions);
   }
 
+  // A quality without picture: its own playlist is the audio.
+  function isAudioOnly(variant) {
+    return !variant.height && Boolean(variant.codecs) &&
+      variant.codecs.split(",").every((codec) => AUDIO_CODEC.test(codec.trim()));
+  }
+
   // The separate audio playlist a variant needs, or null when the variant's
   // own segments already carry audio (or there is none).
   function audioForVariant(master, variant, preferredLanguage) {
-    if (!master || !variant || !variant.audioGroup) {
+    if (!master || !variant || !variant.audioGroup || isAudioOnly(variant)) {
       return null;
     }
     const group = master.audio.filter((rendition) => rendition.groupId === variant.audioGroup);
@@ -410,7 +439,7 @@
       group.find((rendition) => rendition.autoselect) ||
       group[0];
     // A rendition without a URI is muxed into the variant's segments.
-    return chosen && chosen.url ? chosen : null;
+    return chosen && chosen.url && chosen.url !== variant.url ? chosen : null;
   }
 
   function planTrack(media, type) {

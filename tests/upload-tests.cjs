@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const Uploads = require("../extension/shared/uploads.js");
 const Immich = require("../extension/shared/immich.js");
+const Images = require("../extension/shared/image-fetch.js");
 const ownerId = "00000000-0000-4000-8000-000000000001";
 const connectionId = "00000000-0000-4000-8000-000000000002";
 const albumId = "00000000-0000-4000-8000-000000000003";
@@ -144,6 +145,43 @@ async function main() {
   assert.equal(uncertain.status, "complete");
   assert.equal(uncertain.items[0].duplicate, true);
 
+  // An error of the key or the address ends the run: nothing else is read or
+  // sent, and the files not tried yet wait for the next start.
+  for (const code of ["invalid_key", "forbidden", "missing_upload_permission", "insecure_server", "unsupported_api"]) {
+    const stopped = create(5);
+    let requests = 0;
+    fetching = 0;
+    await assert.rejects(Uploads.run(stopped, { ...options, provider: { ...provider,
+      uploadAsset: async () => { requests += 1; if (requests === 2) throw new Immich.ImmichError(code); return { assetId, duplicate: false }; }
+    } }), { code, message: Immich.errorMessage(code) });
+    assert.deepEqual([requests, fetching], [2, 2]);
+    assert.equal(stopped.status, "partial");
+    assert.deepEqual(stopped.items.map((item) => item.uploadStatus), ["complete", "failed", "pending", "pending", "pending"]);
+    assert.equal(stopped.items[1].errorCode, code);
+    await Uploads.run(stopped, options);
+    assert.equal(stopped.status, "complete");
+  }
+  // A lost connection may come back; three failures in a row end the run.
+  for (const code of ["unreachable", "timeout"]) {
+    const offline = create(8);
+    let requests = 0;
+    await assert.rejects(Uploads.run(offline, { ...options, provider: { ...provider, uploadAsset: async () => {
+      requests += 1;
+      if (requests === 3) return { assetId, duplicate: false };
+      throw new Immich.ImmichError(code, true);
+    } } }), { code });
+    assert.deepEqual(offline.items.map((item) => item.uploadStatus),
+      ["uncertain", "uncertain", "complete", "uncertain", "uncertain", "uncertain", "pending", "pending"]);
+    assert.equal(offline.status, "partial");
+  }
+  // Files the server refuses one by one, and an album it refuses, do not stop the others.
+  const refused = create(5);
+  await Uploads.run(refused, { ...options, provider: { ...provider, uploadAsset: async () => { throw new Immich.ImmichError("rejected"); } } });
+  assert.equal(Uploads.summarize(refused).failed, 5);
+  const closedAlbum = create(5, { albumId });
+  await Uploads.run(closedAlbum, { ...options, provider: { ...provider, addToAlbum: async () => { throw new Immich.ImmichError("forbidden"); } } });
+  assert.equal(Uploads.summarize(closedAlbum).uploaded, 5);
+
   const partial = create(3);
   let fetchNumber = 0;
   await Uploads.run(partial, { ...options, fetchImage: async () => {
@@ -234,6 +272,24 @@ async function main() {
   await Uploads.run(restored, { ...options, fetchImage: async () => file });
   assert.equal(restored.status, "complete");
   assert.ok(!JSON.stringify(restored).includes("assetData"));
+
+  // An SVG may start with a document type and comments of any length.
+  const svgType = (text) => Images.contentTypeForBytes(new TextEncoder().encode(text));
+  for (const text of [
+    "<svg xmlns='http://www.w3.org/2000/svg'/>",
+    "\n<?xml version=\"1.0\"?>\n<!-- made by hand -->\n<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"svg11.dtd\">\n<svg>",
+    "<!DOCTYPE svg [ <!ENTITY a \"<b>\"> ]><svg>"
+  ]) {
+    assert.equal(svgType(text), "image/svg+xml", text);
+  }
+  for (const text of ["<!doctype html><svg>", "<html><svg>", "<!-- <svg>", "<!DOCTYPE svg [", "text"]) {
+    assert.equal(svgType(text), "", text);
+  }
+  const startedAt = Date.now();
+  svgType(`${"<!---->".repeat(28)}x`);
+  svgType("<!---->".repeat(580));
+  assert.ok(Date.now() - startedAt < 500, `Comments took ${Date.now() - startedAt} ms`);
+
   console.log("Upload job, retry, cancellation, separation, and redaction tests passed.");
   require("./support/finished.cjs")();
 }

@@ -129,6 +129,22 @@ async function run() {
     }
   }
 
+  // A loaded post that the profile shares as an accepted co-author counts, too.
+  {
+    const cover = (id) => ({ id, media_type: 1, image_versions2: { candidates: [{
+      url: `https://scontent.cdninstagram.com/${id}.jpg`, width: 1080, height: 1350
+    }] } });
+    const shared = await scanRuntimeProfile({ posts: [
+      { code: "RUNTIMEOWN", user: { pk: "42", username: "alice" }, ...cover("own") },
+      { code: "RUNTIMESHARED", user: { pk: "99", username: "bob" },
+        coauthor_producers: [{ pk: "42", username: "alice" }], ...cover("shared") }
+    ] });
+    assert.deepEqual(shared.result.images.map(({ identityKey }) => identityKey),
+      ["instagram:post:alice:RUNTIMEOWN:1", "instagram:post:bob:RUNTIMESHARED:1"]);
+    assert.deepEqual(shared.result.profileCollection, { username: "alice", posts: 2, complete: true });
+    assert.equal(shared.requests.length, 1);
+  }
+
   const bounded = await scanRuntimeProfile({ maxItems: 3 });
   assert.equal(bounded.result.images.length, 3);
   assert.equal(bounded.result.profileCollection.complete, false);

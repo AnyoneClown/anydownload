@@ -553,16 +553,16 @@
     // A "see more" control may be a link; it then has no disabled or form.
     const more = bottom && allowLoadMore && Array.from(/** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll(
       'button, .js_see-more[data-get="photos"][data-type="group"]'
-    ))).slice(0, 500)
-      .find((button) => !button.disabled && !button.form && !button.closest("form") &&
-        button.getAttribute("aria-disabled") !== "true" &&
-        button.getClientRects().length && /^(?:load|show|see) more(?: (?:images|photos|videos|media|posts|results))?$/i
-          .test(String(button.textContent || "").trim()));
+    ))).find((button) =>
+      /^(?:load|show|see) more(?: (?:images|photos|videos|media|posts|results))?$/i
+        .test(String(button.textContent || "").trim()) &&
+      !button.disabled && !button.form && !button.closest("form") &&
+      button.getAttribute("aria-disabled") !== "true" && button.getClientRects().length);
     if (more) {
       more.click();
     }
     const fapello = /(^|\.)fapello\.(?:com|su)$/i.test(location.hostname || new URL(location.href).hostname);
-    const nextLinks = Array.from(/** @type {NodeListOf<HTMLAnchorElement | HTMLLinkElement>} */ (document.querySelectorAll(fapello ? "a[href]" :
+    const nextLinks = Array.from(/** @type {NodeListOf<HTMLAnchorElement | HTMLLinkElement>} */ (document.querySelectorAll(fapello ? "a[href*='page-']" :
       "a[rel~='next'],link[rel~='next'],a.next,.pagination a.next,.pager a.next,a[aria-label*='next' i]"
     ))).slice(0, fapello ? 1000 : 30).map((node) => node.href || node.getAttribute("href"));
     return {
@@ -579,6 +579,19 @@
     if (source.href.split("#")[0] !== String(expectedUrl).split("#")[0] ||
       url.origin !== source.origin || !["http:", "https:"].includes(url.protocol) || url.username || url.password) {
       throw new Error("Collection can only follow pages on the original website.");
+    }
+    // The same rules as decodeHtml in shared/tracker.js, which a page function
+    // cannot call.
+    function decode(page, contentType) {
+      const head = new TextDecoder("latin1").decode(page.subarray(0, 4096));
+      const named = head.startsWith("\u00ef\u00bb\u00bf") ? null
+        : /charset\s*=\s*["']?\s*([^\s"';,]+)/i.exec(contentType || "") ||
+          /<meta\b[^>]*charset\s*=\s*["']?\s*(?!utf-16)([^\s"';,/>]+)/i.exec(head);
+      try {
+        return new TextDecoder(named ? named[1] : "utf-8").decode(page);
+      } catch (_error) {
+        return new TextDecoder().decode(page);
+      }
     }
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
@@ -602,22 +615,21 @@
         throw new Error("Firefox cannot read the next page within the collection size limit.");
       }
       const reader = response.body.getReader();
-      const decoder = new TextDecoder();
+      const page = new Uint8Array(limit);
       let bytes = 0;
-      let html = "";
       while (true) {
         const chunk = await reader.read();
         if (chunk.done) {
           break;
         }
-        bytes += chunk.value.byteLength;
-        if (bytes > limit) {
+        if (bytes + chunk.value.byteLength > limit) {
           await reader.cancel();
           throw new Error("The next page exceeds the 4 MB limit.");
         }
-        html += decoder.decode(chunk.value, { stream: true });
+        page.set(chunk.value, bytes);
+        bytes += chunk.value.byteLength;
       }
-      return { html: html + decoder.decode(), bytes, url: url.href };
+      return { html: decode(page.subarray(0, bytes), response.headers.get("content-type")), bytes, url: url.href };
     } finally {
       clearTimeout(timeout);
       controller.abort();

@@ -91,8 +91,9 @@
       }
     }
 
-    function makeFetcher(signal, onBytes, headers) {
+    function makeFetcher(signal, onBytes, headers, retrying) {
       return Pipeline.createFetcher({
+        ...retrying,
         fetch: (url, init) => windowObject.fetch(url, init),
         signal,
         onBytes,
@@ -111,13 +112,13 @@
         if (source.state === "ready" && source.kind !== "custom") {
           for (const option of source.options) {
             for (const url of option.urls || []) {
-              covered.add(url);
+              covered.add(Streams.manifestAddress(url));
             }
           }
         }
       }
       for (const source of state.sources) {
-        source.covered = !source.manual && source.kind !== "custom" && covered.has(source.url) &&
+        source.covered = !source.manual && source.kind !== "custom" && covered.has(Streams.manifestAddress(source.url)) &&
           !(state.active && state.active.source === source);
       }
     }
@@ -315,11 +316,26 @@
       byId("sources-list").append(item);
     }
 
+    // Returns the source to read, or null when there is nothing new.
     function addSource(candidate) {
-      if (state.sources.length >= MAX_SOURCES) {
+      if (candidate.url && state.sources.some((source) => source.url === candidate.url)) {
         return null;
       }
-      if (candidate.url && state.sources.some((source) => source.url === candidate.url)) {
+      // The page signed the address of a known stream again: only the new
+      // one is sure to work.
+      const address = candidate.url && !candidate.manual ? Streams.manifestAddress(candidate.url) : "";
+      const known = address && state.sources.find((source) =>
+        source.url && !source.manual && Streams.manifestAddress(source.url) === address);
+      if (known) {
+        if (state.active && state.active.source === known) {
+          return null;
+        }
+        known.url = candidate.url;
+        known.element.dataset.url = known.url;
+        known.detailElement.title = known.url;
+        return known.state === "loading" ? null : known;
+      }
+      if (state.sources.length >= MAX_SOURCES) {
         return null;
       }
       const kind = candidate.kind === "dash" ? "DASH" : "HLS";
@@ -395,7 +411,9 @@
         record.durationSeconds
           ? t("{done} of {total}", { done: Streams.formatDuration(record.seconds), total: Streams.formatDuration(record.durationSeconds) })
           : "",
-        progress.secondsLeft === null ? "" : t("{time} left", { time: Streams.formatDuration(progress.secondsLeft) })
+        record.waiting
+          ? t("Waiting for the network…")
+          : progress.secondsLeft === null ? "" : t("{time} left", { time: Streams.formatDuration(progress.secondsLeft) })
       ].filter(Boolean).join(" · ");
     }
 
@@ -468,6 +486,12 @@
             paint(false);
           }
         },
+        waiting(value) {
+          if (latest) {
+            latest.waiting = value;
+            paint(true);
+          }
+        },
         progress(progress, record) {
           latest = record;
           if (Number.isFinite(progress.segmentsTotal)) {
@@ -483,12 +507,15 @@
       if (outcome.state === "complete") {
         appendResult(
           outcome.filename,
-          t("Saved {size} to Downloads/{path}", { size: Streams.formatBytes(outcome.size), path: outcome.targetPath }),
+          [
+            t("Saved {size} to Downloads/{path}", { size: Streams.formatBytes(outcome.size), path: outcome.targetPath }),
+            outcome.notice
+          ].filter(Boolean).join(" · "),
           "complete",
           outcome.downloadId
         );
         setProgress(t("Saved"), outcome.filename);
-        source.status = t("Saved as {filename}", { filename: outcome.filename });
+        source.status = [t("Saved as {filename}", { filename: outcome.filename }), outcome.notice].filter(Boolean).join(" · ");
         source.downloadId = outcome.downloadId;
       } else {
         const cancelled = outcome.state === "cancelled";

@@ -120,6 +120,34 @@ assert.throws(() => Sync.normalizeSnapshot(ledgerOverflow), /excessive/);
 const ledgerBounded = Sync.snapshot({ [Ledger.STORAGE_KEY]: { schemaVersion: 1, entries: Object.values(ledgerOverflow) } });
 assert.equal(Object.keys(ledgerBounded).length, 500);
 assert.equal(Sync.toStorage(ledgerBounded)[Ledger.STORAGE_KEY].entries[0].completedAt, 500);
+// The synced copy holds a site's newest 500 files; applying it keeps the older
+// ones this device remembers, and the next snapshot is the same again.
+const remembered = { [Ledger.STORAGE_KEY]: { schemaVersion: 1, entries: Object.values(ledgerOverflow) } };
+const kept = Sync.toStorage(ledgerBounded, remembered);
+assert.equal(kept[Ledger.STORAGE_KEY].entries.length, 501);
+assert.deepEqual(Sync.snapshot(kept), ledgerBounded);
+
+// A sync merges snapshots this module built a moment ago: only the result is
+// validated, and a site's name is decoded once for all its records.
+const decode = globalThis.decodeURIComponent;
+const encode = TextEncoder.prototype.encode;
+let decoded = 0;
+let validated = 0;
+globalThis.decodeURIComponent = (value) => { decoded += 1; return decode(value); };
+TextEncoder.prototype.encode = function (value) { validated += 1; return encode.call(this, value); };
+try {
+  const local = Sync.snapshot({ ...remembered, ...bounded, mediaLayout: "list" });
+  decoded = 0;
+  validated = 0;
+  Sync.merge(ledgerBounded, local, ledgerBounded);
+  assert.equal(validated, 1);
+  assert.ok(decoded <= 1, `${decoded} site names decoded`);
+  Sync.merge(ledgerBounded, structuredClone(local), ledgerBounded);
+  assert.equal(validated, 3, "Data from anywhere else is still validated");
+} finally {
+  globalThis.decodeURIComponent = decode;
+  TextEncoder.prototype.encode = encode;
+}
 
 const fs = require("fs");
 const vm = require("vm");

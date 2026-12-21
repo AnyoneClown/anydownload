@@ -2764,6 +2764,77 @@ async function run() {
     assert.ok(result.images.some((item) => item.url === "https://scontent.cdninstagram.com/mixed-2.jpg"));
   }
 
+  // A shared post is on the profile of every co-author who accepted it, too. It
+  // keeps its author in its identity; an invited co-author's profile lacks it.
+  {
+    const alice = { pk: "42", username: "alice" };
+    const bob = { pk: "77", username: "bob" };
+    const photo = (id) => ({ media_type: 1, ...imageNode(id, `https://scontent.cdninstagram.com/${id}.jpg`) });
+    const shared = { user: bob, coauthor_producers: [{ pk: "5", username: "carol" }, alice] };
+    const posts = [
+      { code: "OWNPOST0001", user: alice, ...photo("own-1") },
+      { code: "SHARED00001", ...shared, ...photo("shared-1") },
+      { code: "SHARED00002", ...shared, media_type: 8, carousel_media_count: 2,
+        carousel_media: [photo("shared-2a"), photo("shared-2b")] },
+      // Only the cover here: the slides come from the post itself.
+      { code: "SHARED00003", ...shared, ...photo("cover-3"), media_type: 8, carousel_media_count: 2 },
+      { code: "INVITED0001", user: bob, invited_coauthor_producers: [alice], ...photo("invited") },
+      { code: "FOREIGN0001", user: bob, ...photo("foreign") }
+    ];
+    const result = await scan("https://www.instagram.com/alice/", {
+      cookie: "csrftoken=token", scripts: [script({ data: { user: alice } })]
+    }, {}, async (url, init) => {
+      const pathname = new URL(String(url)).pathname;
+      if (pathname === "/api/graphql" && new URLSearchParams(init.body).get("variables").includes("alice")) {
+        return jsonResponse(url, { data: { xdt_api__v1__feed__user_timeline_graphql_connection: {
+          edges: posts.map((node) => ({ node })), page_info: { has_next_page: false, end_cursor: null }
+        } } });
+      }
+      if (pathname === `/api/v1/media/${instagramMediaIdFromShortcode("SHARED00003")}/info/`) {
+        return jsonResponse(url, { items: [{ code: "SHARED00003", ...shared, media_type: 8, carousel_media_count: 2,
+          carousel_media: [photo("shared-3a"), photo("shared-3b")] }] });
+      }
+      return response(url, "", { ok: false });
+    });
+    assert.deepEqual(result.images.map((image) => [image.identityKey, image.url.split("/").pop()]), [
+      ["instagram:post:alice:OWNPOST0001:1", "own-1.jpg"],
+      ["instagram:post:bob:SHARED00001:1", "shared-1.jpg"],
+      ["instagram:post:bob:SHARED00002:1", "shared-2a.jpg"],
+      ["instagram:post:bob:SHARED00002:2", "shared-2b.jpg"],
+      ["instagram:post:bob:SHARED00003:1", "shared-3a.jpg"],
+      ["instagram:post:bob:SHARED00003:2", "shared-3b.jpg"]
+    ]);
+    assert.deepEqual(result.profileCollection, { username: "alice", posts: 4, complete: true });
+    assert.deepEqual(result.warnings, []);
+  }
+
+  // The page shows the size that fits its layout; srcset names larger ones.
+  {
+    const grid = fakeDomElement("a", {
+      attributes: { href: "/p/GRIDSET0001/" },
+      children: [fakeDomElement("img", {
+        attributes: {
+          src: "https://scontent.cdninstagram.com/grid,a_640.jpg",
+          srcset: "https://scontent.cdninstagram.com/grid,a_1440.jpg 1440w, https://scontent.cdninstagram.com/grid,a_640.jpg 640w,https://scontent.cdninstagram.com/grid,a_320.jpg 320w"
+        },
+        width: 640, height: 800
+      })]
+    });
+    const result = await scan("https://www.instagram.com/alice/", { elements: [grid] }, {},
+      async (url) => response(url, "", { ok: false }));
+    assert.equal(result.images.length, 1);
+    assert.equal(result.images[0].url, "https://scontent.cdninstagram.com/grid,a_1440.jpg");
+    assert.deepEqual([result.images[0].width, result.images[0].height], [1440, 1800]);
+  }
+
+  // A page the collector does not handle leaves no progress slot behind.
+  {
+    const progressKey = "anydownloadProgress0123456789abcdefABC";
+    const result = await scan("https://www.instagram.com/explore/", {}, { progressKey });
+    assert.equal(result.handled, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(globalThis, progressKey), false);
+  }
+
   // The source must never inspect cookies, local/session storage, IndexedDB, or
   // execute page script text while extracting already-exposed data.
   {

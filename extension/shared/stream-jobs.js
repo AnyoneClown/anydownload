@@ -89,12 +89,15 @@
       quality: Streams.boundedText(value.quality, 80),
       source,
       folder: Streams.boundedText(value.folder, 300),
-      error: final && state !== "complete" ? Streams.boundedText(value.error, 500) : "",
+      // Why the job failed or, for a saved video, what its file lacks.
+      error: final ? Streams.boundedText(value.error, 500) : "",
       bytes: count(value.bytes),
       partsDone: Math.floor(count(value.partsDone)),
       partsTotal: Math.floor(count(value.partsTotal)),
       seconds: count(value.seconds),
       durationSeconds: count(value.durationSeconds),
+      // The server or the connection does not answer; the job keeps trying.
+      waiting: state === "downloading" && value.waiting === true,
       createdAt,
       updatedAt,
       finishedAt: final ? count(value.finishedAt) || updatedAt : 0,
@@ -201,12 +204,13 @@
       });
     }
 
-    // Removes finished jobs of one browsing mode from the list.
-    function clear(incognito) {
+    // Removes finished jobs of one browsing mode from the list; with `all`,
+    // running ones too, because nothing of that mode is open any more.
+    function clear(incognito, all) {
       const privateContext = incognito === true;
       return locked(async () => {
         const session = await readSession();
-        const kept = session.filter((job) => job.incognito !== privateContext || isActive(job));
+        const kept = session.filter((job) => job.incognito !== privateContext || !all && isActive(job));
         if (kept.length !== session.length) {
           await browserObject.storage.session.set({ [SESSION_KEY]: kept });
         }

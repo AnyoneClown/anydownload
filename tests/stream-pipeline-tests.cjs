@@ -8,13 +8,16 @@ const os = require("os");
 const path = require("path");
 const Streams = require("../extension/shared/streams.js");
 const Hls = require("../extension/shared/hls.js");
+const I18n = require("../extension/shared/i18n.js");
+const Dash = require("../extension/shared/dash.js");
 const Pipeline = require("../extension/stream/pipeline.js");
+const Runner = require("../extension/stream/runner.js");
 
 const MEDIABUNNY_PATH = path.resolve(__dirname, "../extension/vendor/mediabunny.min.mjs");
 // The vendored file must stay the unmodified upstream release (AMO checks
 // third-party libraries by checksum). Update both together.
-const MEDIABUNNY_VERSION = "1.66.5";
-const MEDIABUNNY_SHA256 = "42d6f069c9a96836f97be3a93a5c4fdceb3695217e04a07bf345ae597c0dc9c4";
+const MEDIABUNNY_VERSION = "1.66.8";
+const MEDIABUNNY_SHA256 = "e3792bdb58f6ea8de3d74a30b380057661a7621447a54df21090a0b3c8da8d8b";
 
 async function rejectsWith(promise, expectedCode, label) {
   try {
@@ -177,6 +180,117 @@ async function fetcherChecks() {
   assert.equal(attempts, 2);
 }
 
+// Runs `task(now)` on a clock that jumps to the next timer as soon as nothing
+// else is left to do. `now()` is the time in milliseconds since the start.
+async function onFastClock(task) {
+  const real = { setTimeout: global.setTimeout, clearTimeout: global.clearTimeout, now: Date.now };
+  const startedAt = 1800000000000;
+  const timers = new Map();
+  let time = startedAt;
+  let counter = 0;
+  let done = false;
+  global.setTimeout = (callback, milliseconds) => {
+    counter += 1;
+    timers.set(counter, { at: time + (Number(milliseconds) || 0), callback });
+    return counter;
+  };
+  global.clearTimeout = (id) => timers.delete(id);
+  Date.now = () => time;
+  try {
+    const running = task(() => time - startedAt);
+    const finish = () => {
+      done = true;
+    };
+    running.then(finish, finish);
+    for (let idle = 0; !done && idle < 1000; idle += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+      const [next] = Array.from(timers).sort((left, right) => left[1].at - right[1].at);
+      if (!done && next) {
+        idle = 0;
+        timers.delete(next[0]);
+        time = Math.max(time, next[1].at);
+        next[1].callback();
+      }
+    }
+    assert.equal(done, true, "The task waits for something that never happens");
+    return await running;
+  } finally {
+    global.setTimeout = real.setTimeout;
+    global.clearTimeout = real.clearTimeout;
+    Date.now = real.now;
+  }
+}
+
+// How long a running download keeps asking for a part.
+async function patienceChecks() {
+  const part = { url: "https://cdn.example/part", range: null };
+  // `answer(now, attempt)` returns a response, throws, or returns null for a
+  // server that stays silent.
+  const ask = (answer, options, use) => onFastClock(async (now) => {
+    const waits = [];
+    const times = [];
+    const fetcher = Pipeline.createFetcher({
+      patienceMs: Streams.LIMITS.FETCH_PATIENCE_MS,
+      onWait: () => waits.push(now()),
+      ...options,
+      fetch: async (_url, init) => {
+        times.push(now());
+        const reply = answer(now(), times.length);
+        return reply || new Promise((_resolve, reject) => {
+          init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      }
+    });
+    let error = null;
+    try {
+      await (use || ((value) => value.fetchBytes(part, 1000)))(fetcher, now);
+    } catch (reason) {
+      error = reason;
+    }
+    return { error, times, waits, endedAt: now() };
+  });
+  const offline = () => {
+    throw new TypeError("NetworkError when attempting to fetch resource.");
+  };
+  const good = () => response(200, sequence(10));
+
+  const minute = await ask((now) => (now < 60000 ? offline() : good()));
+  assert.equal(minute.error, null, "A minute without a connection does not cost the download");
+  assert.equal(minute.waits.length > 0 && minute.waits[0] < 6000, true, "The user is told once the pauses get longer");
+  assert.equal(minute.times.every((time, index) => !index || time - minute.times[index - 1] <= 15000), true, "It is noticed soon that the connection is back");
+
+  const gone = await ask(offline);
+  assert.equal(gone.error.code, "network");
+  assert.equal(gone.endedAt > 70000 && gone.endedAt <= 100000, true, `A connection that stays away is given up after about 90 s (${gone.endedAt} ms)`);
+  const dead = await ask(() => null);
+  assert.match(dead.error.message, /stopped responding/);
+  assert.equal(dead.endedAt > 70000 && dead.endedAt <= 110000, true, `So is a server that stays silent (${dead.endedAt} ms)`);
+
+  const stalled = await ask((_now, attempt) => (attempt === 1 ? null : good()));
+  assert.equal(stalled.error, null);
+  assert.equal(stalled.endedAt < 25000, true, `A connection that went silent is replaced soon (${stalled.endedAt} ms)`);
+
+  // The server says when to come back: in seconds, or as a date.
+  const busy = (value) => (now, attempt) => (attempt === 1 ? response(429, null, { "Retry-After": value }) : good());
+  assert.deepEqual((await ask(busy("8"))).times, [0, 8000]);
+  assert.deepEqual((await ask(busy(new Date(1800000030000).toUTCString()))).times, [0, 30000]);
+  assert.deepEqual((await ask(busy("3600"))).times, [0, 60000], "No server is waited for longer than a minute at once");
+  assert.deepEqual((await ask(busy("soon"))).times, [0, 800]);
+
+  // Reading a stream's description is not worth that much patience.
+  for (const use of [(fetcher) => fetcher.fetchText(part.url, 1000), (fetcher) => fetcher.probeSize(part.url)]) {
+    const brief = await ask(offline, null, use);
+    assert.equal(brief.times.length, 4);
+    assert.equal(brief.endedAt < 10000, true);
+  }
+
+  // Cancelling during a pause is immediate.
+  const controller = new AbortController();
+  const cancelled = await ask(offline, { signal: controller.signal, onWait: () => setImmediate(() => controller.abort()) });
+  assert.equal(cancelled.error.code, "cancelled");
+  assert.equal(cancelled.endedAt < 10000, true);
+}
+
 async function decryptorChecks() {
   const key = crypto.randomBytes(16);
   const iv = crypto.randomBytes(16);
@@ -271,6 +385,30 @@ async function readerChecks() {
   await failing.next();
   await failing.next();
   await rejectsWith(failing.next(), "network", "A failed segment surfaces in order");
+
+  // One slow part does not leave the other requests idle: small parts are
+  // read further ahead, large ones only as far as there are requests.
+  for (const [bytes, expected] of [[1000, 6], [30 * 1024 * 1024, 3]]) {
+    let release = null;
+    let active = 0;
+    let most = 0;
+    const started = [];
+    const ahead = Pipeline.createSegmentReader(plainTrack, async (locator) => {
+      started.push(locator.url);
+      active += 1;
+      most = Math.max(most, active);
+      await (locator.url.endsWith("/0.m4s") ? new Promise((resolve) => { release = resolve; }) : Promise.resolve());
+      active -= 1;
+      return { byteLength: locator === init ? 1 : bytes };
+    }, null, 3, Pipeline.createRequestBudget(3), 6);
+    const first = ahead.next();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    // The part that is being waited for is not one of those held.
+    assert.equal(started.filter((url) => url !== init.url).length, expected + 1, `Parts of ${bytes} bytes`);
+    assert.equal(most, 3);
+    release();
+    assert.equal((await first).index, 0);
+  }
 }
 
 async function memorySinkChecks() {
@@ -362,6 +500,247 @@ async function hlsPlan(fetchImplementation, masterOrMediaUrl) {
   return Hls.buildPlan(await read(variant.url), audio ? await read(audio.url) : null);
 }
 
+function packetTimes(file, selector, field) {
+  return childProcess.spawnSync("ffprobe", [
+    "-v", "error", "-select_streams", selector, "-show_entries", `packet=${field || "pts_time"}`, "-of", "csv=p=0", file
+  ], { encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean).map((line) => parseFloat(line)).sort((left, right) => left - right);
+}
+
+// The longest pause between two packets that follow each other.
+function longestHole(times) {
+  return times.reduce((most, time, index) => Math.max(most, index ? time - times[index - 1] : 0), 0);
+}
+
+// Sound is decoded in the order it is heard: any other decode times let a
+// player that goes by them play it early or late.
+function steadySound(file) {
+  assert.deepEqual(packetTimes(file, "a", "dts_time"), packetTimes(file, "a"), `Decode times of the sound in ${path.basename(file)}`);
+}
+
+function playlist(...lines) {
+  return ["#EXTM3U", "#EXT-X-TARGETDURATION:2", ...lines, "#EXT-X-ENDLIST", ""].join("\n");
+}
+
+const parts = (...names) => names.flatMap((name) => ["#EXTINF:2,", name]);
+
+// Streams that packagers and servers get slightly wrong, or build in a way
+// the ordinary ones do not. `run` is the one of remuxChecks, whose fixtures
+// (six seconds in parts of two) are used again.
+async function unusualStreamChecks(MB, directory, source, run) {
+  const write = (name, ...lines) => fs.writeFileSync(path.join(directory, name), playlist(...lines));
+  const output = (name) => path.join(directory, `${name}.out`);
+  for (const name of ["odd", "packed"]) {
+    fs.mkdirSync(path.join(directory, name));
+  }
+  const ts = ["../ts/seg000.ts", "../ts/seg001.ts", "../ts/seg002.ts"];
+
+  // Sound that starts after a silent opening, and a picture that starts after
+  // a spoken one, are both in the file.
+  ffmpeg(directory, [...source, "-t", "2", "-map", "0:v", "-f", "mpegts", "odd/silent.ts"]);
+  ffmpeg(directory, [...source, "-t", "2", "-map", "1:a", "-f", "mpegts", "odd/spoken.ts"]);
+  for (const opening of ["silent", "spoken"]) {
+    write(`odd/${opening}.m3u8`, ...parts(`${opening}.ts`), "#EXT-X-DISCONTINUITY", ...parts(...ts));
+    const opened = await run(opening, `odd/${opening}.m3u8`);
+    assert.deepEqual(Object.keys(opened.probe.streams).sort(), ["aac", "h264"], `${opening} opening`);
+    assert.equal(opened.probe.streams.h264, opening === "silent" ? 200 : 150);
+    assert.equal(opened.probe.decodeErrors, "");
+    assert.equal(opened.result.notice, "");
+    const late = packetTimes(output(opening), opening === "silent" ? "a" : "v")[0];
+    assert.equal(Math.abs(late - 2) < 0.1, true, `What starts late keeps its place (${late})`);
+  }
+  // Beyond the parts that load ahead nothing can be added any more; the file
+  // is finished and what it lacks is named.
+  write("odd/later.m3u8", ...parts("silent.ts", "silent.ts", "silent.ts").flatMap((line) => (line.endsWith(".ts") ? [line, "#EXT-X-DISCONTINUITY"] : [line])),
+    ...parts(...ts));
+  const later = await run("later", "odd/later.m3u8", { concurrency: 1 });
+  assert.deepEqual(later.probe.streams, { h264: 300 });
+  assert.equal(later.result.notice, Pipeline.NOTICES.audio);
+  // The job hands that on: to whoever started it and to the job's record.
+  const reports = [];
+  const saved = [];
+  const outcome = await Runner.runJob({
+    browser: {
+      permissions: { contains: async () => true },
+      storage: { local: { get: async () => ({ [Streams.SETTINGS_KEY]: { concurrency: 1 } }) } },
+      downloads: { download: async (details) => saved.push(details.filename), search: async () => [{ state: "complete" }] }
+    },
+    window: { crypto: crypto.webcrypto, URL: { createObjectURL: () => "blob:x", revokeObjectURL: () => undefined } },
+    navigator: { storage: {}, locks: { request: async () => undefined } },
+    report: (record) => reports.push(record),
+    loadMediaLibrary: async () => MB
+  }, {
+    id: "job-00000001", key: "", controller: new AbortController(), title: "A film", pageUrl: "https://site.example/", pageTitle: "A film",
+    folder: "Films", permission: true, option: { label: "", resolve: async () => ({ mode: "segments", plan: later.plan }) },
+    makeFetcher: (signal, onBytes, headers, retrying) => Pipeline.createFetcher({ ...retrying, fetch: fileFetch(directory), signal, onBytes, headers })
+  }, null);
+  assert.equal(outcome.state, "complete", outcome.message);
+  assert.equal(saved.length, 1);
+  assert.equal(outcome.notice, later.result.notice);
+  assert.deepEqual([reports.at(-1).state, reports.at(-1).error], ["complete", later.result.notice]);
+
+  // Packed audio: every part starts at zero, and only a tag in front of it
+  // says where it belongs (here half a second after the picture starts, or
+  // with a hole of three seconds). Without the tag the parts follow each other.
+  ffmpeg(directory, [...source, "-map", "1:a", "-f", "adts", "packed/all.aac"]);
+  ffmpeg(directory, [...source, "-map", "0:v", "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+    "-hls_segment_filename", "packed/v%d.ts", "packed/v.m3u8"]);
+  const all = fs.readFileSync(path.join(directory, "packed/all.aac"));
+  const frames = [];
+  for (let offset = 0; offset < all.length;) {
+    const size = ((all[offset + 3] & 3) << 11) | (all[offset + 4] << 3) | (all[offset + 5] >> 5);
+    frames.push(all.subarray(offset, offset + size));
+    offset += size;
+  }
+  const videoStart = packetTimes(path.join(directory, "packed/v0.ts"), "v")[0];
+  const tag = (seconds) => {
+    const body = Buffer.concat([Buffer.from("com.apple.streaming.transportStreamTimestamp\u0000", "latin1"), Buffer.alloc(8)]);
+    body.writeBigUInt64BE(BigInt(Math.round(seconds * 90000)), body.length - 8);
+    return Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, body.length + 10]), Buffer.from("PRIV"),
+      Buffer.from([0, 0, 0, body.length, 0, 0]), body]);
+  };
+  const perPart = 43;
+  for (const kind of ["tagged", "holed", "plain"]) {
+    const names = [];
+    const late = kind === "plain" ? 0 : 0.5;
+    for (let index = 0; index < frames.length; index += perPart) {
+      names.push(`${kind}${names.length}.aac`);
+      fs.writeFileSync(path.join(directory, "packed", names.at(-1)), Buffer.concat([
+        ...(kind === "plain" ? [] : [tag(videoStart + late + index * 1024 / 44100)]), ...frames.slice(index, index + perPart)
+      ]));
+    }
+    write(`packed/${kind}.m3u8`, ...names.flatMap((name, index) => [
+      ...(kind === "holed" && index > 0 && index < 4 ? ["#EXT-X-GAP"] : []), "#EXTINF:1,", name
+    ]));
+    fs.writeFileSync(path.join(directory, `packed/${kind}-master.m3u8`), [
+      "#EXTM3U", `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="en",DEFAULT=YES,URI="${kind}.m3u8"`,
+      '#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=160x90,AUDIO="a"', "v.m3u8", ""
+    ].join("\n"));
+    const packed = await run(kind, `packed/${kind}-master.m3u8`);
+    const times = packetTimes(output(kind), "a");
+    assert.equal(packed.probe.streams.h264, 150);
+    const expected = frames.map((_frame, index) => late + index * 1024 / 44100)
+      .filter((_time, index) => kind !== "holed" || index < perPart || index >= perPart * 4);
+    assert.equal(times.length, expected.length, `${kind}: every sound packet is kept`);
+    assert.equal(times.every((time, index) => Math.abs(time - expected[index]) < 0.002), true, `${kind}: the sound is where it belongs`);
+    assert.equal(packed.probe.decodeErrors, "");
+    steadySound(output(kind));
+  }
+
+  // Parts that were encoded one by one overlap a little: the sound by its
+  // lead-in, the picture here by two frames.
+  for (const index of [0, 1, 2]) {
+    ffmpeg(directory, [...source, "-t", "2.08", "-muxdelay", "0", "-output_ts_offset", String(10 + index * 2), "-f", "mpegts", `odd/own${index}.ts`]);
+  }
+  write("odd/own.m3u8", ...parts("own0.ts", "own1.ts", "own2.ts"));
+  const own = await run("own", "odd/own.m3u8");
+  assert.equal(own.probe.streams.h264, 156, "No picture is lost where parts overlap");
+  assert.equal(Math.abs(own.probe.duration - 6.1) < 0.1, true, `Overlapping parts do not make the video longer (${own.probe.duration})`);
+  const ownAudio = packetTimes(output("own"), "a");
+  assert.equal(longestHole(ownAudio) < 0.05, true, "The sound has no holes");
+  steadySound(output("own"));
+  assert.equal(ownAudio.every((time, index) => !index || time > ownAudio[index - 1]), true, "No sound is there twice");
+
+  // One empty part is skipped, the last one silently; two in a row are not.
+  fs.writeFileSync(path.join(directory, "odd/empty.ts"), "");
+  write("odd/tail.m3u8", ...parts(...ts, "empty.ts"));
+  write("odd/middle.m3u8", ...parts(ts[0], "empty.ts", ts[1], ts[2]));
+  write("odd/hollow.m3u8", ...parts(ts[0], "empty.ts", "empty.ts", ts[1]));
+  const tail = await run("tail", "odd/tail.m3u8");
+  assert.deepEqual([tail.probe.streams.h264, tail.result.notice], [150, ""]);
+  assert.equal(tail.progress.at(-1).segmentsDone, 4);
+  const middle = await run("middle", "odd/middle.m3u8");
+  assert.deepEqual([middle.probe.streams.h264, middle.result.notice],
+    [150, Pipeline.NOTICES.parts]);
+  const hollow = await rejectsWith(run("hollow", "odd/hollow.m3u8"), "invalid", "Two empty parts in a row");
+  assert.match(hollow.message, /^Part 3 of the stream could not be read/);
+
+  // The key in front of an initialization section covers it too, unless the
+  // packager left it readable.
+  const key = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(16);
+  const encrypt = (name) => {
+    const cipher = crypto.createCipheriv("aes-128-cbc", key, iv);
+    return Buffer.concat([cipher.update(fs.readFileSync(path.join(directory, name))), cipher.final()]);
+  };
+  const media = ["s0_000.m4s", "s0_001.m4s", "s0_002.m4s"];
+  fs.writeFileSync(path.join(directory, "odd/key.bin"), key);
+  fs.writeFileSync(path.join(directory, "odd/init.mp4"), encrypt("sep/init_0.mp4"));
+  media.forEach((name) => fs.writeFileSync(path.join(directory, "odd", name), encrypt(`sep/${name}`)));
+  for (const [name, init] of [["locked", "init.mp4"], ["open", "../sep/init_0.mp4"]]) {
+    write(`odd/${name}.m3u8`, `#EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x${iv.toString("hex")}`, `#EXT-X-MAP:URI="${init}"`, ...parts(...media));
+    const decrypted = await run(name, `odd/${name}.m3u8`);
+    assert.equal(decrypted.probe.streams.h264, 150, `${name} initialization section`);
+    assert.equal(decrypted.probe.decodeErrors, "");
+  }
+
+  // DASH parts of equal length: how many there are follows from the length of
+  // the presentation, so the last ones may not exist. One of them missing is
+  // rounding, more are named, and a hole before the end is a failure.
+  const manifest = (seconds, audioAttributes, audioName) => Dash.buildPlan(Dash.parseMpd(`<MPD type="static" mediaPresentationDuration="PT${seconds}S"><Period>
+    <AdaptationSet mimeType="video/mp4"><SegmentTemplate duration="2" startNumber="0" initialization="init_0.mp4" media="s0_$Number%03d$.m4s"/>
+      <Representation id="v" bandwidth="2" height="90"/></AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4"><SegmentTemplate timescale="1000" duration="2000" startNumber="0" ${audioAttributes}/>
+      <Representation id="a" bandwidth="1" codecs="mp4a.40.2"/></AdaptationSet>
+    </Period></MPD>`, `https://fixture.example/${audioName}/manifest.mpd`), "v", "a");
+  const plainAudio = 'initialization="init_1.mp4" media="s1_$Number%03d$.m4s"';
+  const rounded = await run("rounded", manifest(8, plainAudio, "sep"));
+  assert.deepEqual([rounded.probe.streams.h264, rounded.result.notice], [150, ""]);
+  assert.equal(rounded.progress.at(-1).segmentsDone, rounded.progress.at(-1).segmentsTotal);
+  assert.equal((await run("short", manifest(10, plainAudio, "sep"))).result.notice, Pipeline.NOTICES.parts);
+  const files = fileFetch(directory);
+  await rejectsWith(run("absent", manifest(6, plainAudio, "sep"), {
+    fetcher: Pipeline.createFetcher({ fetch: async (url, init) => (url.endsWith("s1_001.m4s") ? response(404) : files(url, init)) })
+  }), "network", "A missing part with parts after it");
+
+  // Each track has a clock of its own, and the manifest says where it starts.
+  fs.mkdirSync(path.join(directory, "clock"));
+  ffmpeg(directory, [...source, "-map", "1:a", "-output_ts_offset", "100", "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+    "-hls_segment_type", "fmp4", "-hls_segment_filename", "clock/a%d.m4s", "-hls_fmp4_init_filename", "ai.mp4", "clock/a.m3u8"]);
+  for (const name of ["init_0.mp4", ...media]) {
+    fs.copyFileSync(path.join(directory, "sep", name), path.join(directory, "clock", name));
+  }
+  await run("clock", manifest(6, 'presentationTimeOffset="100000" initialization="ai.mp4" media="a$Number$.m4s"', "clock"));
+  const [videoAt, audioAt] = ["v", "a"].map((selector) => packetTimes(output("clock"), selector)[0]);
+  assert.equal(Math.abs(videoAt - audioAt) < 0.05, true, `Sound and picture start together (${videoAt} and ${audioAt})`);
+
+  // A whole file on a 90 kHz clock.
+  ffmpeg(directory, [...source, "-f", "mpegts", "files/clock.ts"]);
+  const clockSink = fileSink(output("clock"));
+  await Pipeline.downloadFiles({
+    MB, files: [{ url: "https://fixture.example/files/clock.ts", type: "muxed" }], sink: clockSink, fetcher: Pipeline.createFetcher({ fetch: files })
+  });
+  clockSink.close();
+  assert.equal(probe(output("clock")).streams.h264, 150);
+  steadySound(output("clock"));
+
+  // A whole file is read with as many requests at once as the settings allow,
+  // and no block twice.
+  ffmpeg(directory, ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "90", "-ac", "2", "-c:a", "pcm_s16le", "files/long.mov"]);
+  let active = 0;
+  let most = 0;
+  const ranges = [];
+  const sink = fileSink(output("long"));
+  const long = await Pipeline.downloadFiles({
+    MB,
+    files: [{ url: "https://fixture.example/files/long.mov", type: "muxed" }],
+    sink,
+    concurrency: 4,
+    fetcher: Pipeline.createFetcher({ fetch: async (url, init) => {
+      active += 1;
+      most = Math.max(most, active);
+      ranges.push(init.headers.Range);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      active -= 1;
+      return files(url, init);
+    } })
+  });
+  sink.close();
+  assert.equal(Math.abs(long.durationSeconds - 90) < 0.1, true);
+  assert.equal(probe(output("long")).decodeErrors, "");
+  assert.equal(most, 4);
+  assert.equal(new Set(ranges).size, ranges.length, "No part of the file is read twice");
+}
+
 async function remuxChecks(MB) {
   if (!ffmpegAvailable()) {
     // CI installs ffmpeg, so there a missing one is a broken setup, not a skip.
@@ -437,10 +816,11 @@ async function remuxChecks(MB) {
     fs.writeFileSync(path.join(directory, "sep/dmaster.m3u8"), fs.readFileSync(path.join(directory, "sep/master.m3u8"), "utf8")
       .replace(/s0\.m3u8/g, "d0.m3u8").replace(/s1\.m3u8/g, "d1.m3u8"));
 
-    const run = async (name, playlist, extra) => {
+    // `stream` is the path of a playlist or a finished plan.
+    const run = async (name, stream, extra) => {
       const requests = [];
       const fetchImplementation = fileFetch(directory, requests);
-      const plan = await hlsPlan(fetchImplementation, `https://fixture.example/${playlist}`);
+      const plan = typeof stream === "string" ? await hlsPlan(fetchImplementation, `https://fixture.example/${stream}`) : stream;
       const output = path.join(directory, `${name}.out`);
       const sink = fileSink(output);
       const progress = [];
@@ -486,6 +866,13 @@ async function remuxChecks(MB) {
     const fragmented = await run("fragmented", "ts/index.m3u8", { fragmented: true });
     assert.equal(fragmented.probe.streams.h264, 150, "Append-only output keeps every frame");
     assert.equal(fragmented.probe.decodeErrors, "");
+    // The 90 kHz clock of these parts cannot say exactly when 44.1 kHz sound starts.
+    steadySound(path.join(directory, "ts.out"));
+    const flags = childProcess.spawnSync("ffprobe", [
+      "-v", "error", "-select_streams", "a", "-show_entries", "packet=flags", "-of", "csv=p=0", path.join(directory, "ts.out")
+    ], { encoding: "utf8" }).stdout.trim().split("\n");
+    assert.equal(flags.every((value) => value.startsWith("K")), true, "A player may start with any packet of the sound");
+    steadySound(path.join(directory, "fragmented.out"));
 
     const discontinuity = await run("disc", "disc/index.m3u8");
     assert.equal(discontinuity.probe.streams.h264, 300);
@@ -496,12 +883,8 @@ async function remuxChecks(MB) {
     // difference does not grow with every discontinuity.
     const periods = await run("sepdisc", "sep/dmaster.m3u8");
     assert.equal(periods.probe.decodeErrors, "");
-    const packetTimes = (selector) => childProcess.spawnSync("ffprobe", [
-      "-v", "error", "-select_streams", selector, "-show_entries", "packet=pts_time", "-of", "csv=p=0",
-      path.join(directory, "sepdisc.out")
-    ], { encoding: "utf8" }).stdout.trim().split("\n").map(Number).sort((left, right) => left - right);
-    const video = packetTimes("v");
-    const audio = packetTimes("a");
+    const video = packetTimes(path.join(directory, "sepdisc.out"), "v");
+    const audio = packetTimes(path.join(directory, "sepdisc.out"), "a");
     assert.equal(video.length, 600);
     const lags = [0, 1, 2, 3].map((period) =>
       audio[Math.round(period * audio.length / 4)] - video[period * 150]);
@@ -511,6 +894,8 @@ async function remuxChecks(MB) {
     // A part in another format cannot continue the file.
     const changed = await rejectsWith(run("change", "change/index.m3u8"), "unsupported", "A format change after a discontinuity");
     assert.match(changed.message, /changes its format/);
+
+    await unusualStreamChecks(MB, directory, source, run);
 
     // Whole-file tracks: a video-only and an audio-only file are merged.
     const fileRequests = [];
@@ -572,7 +957,7 @@ async function remuxChecks(MB) {
       onProgress: () => controller.abort()
     });
     await rejectsWith(cancelled, "cancelled", "A cancelled download");
-    console.log("Real remuxing checks passed (HLS TS, fMP4 byte ranges, separate audio, AES-128, discontinuity, file merge).");
+    console.log("Real remuxing checks passed (HLS TS, fMP4 byte ranges, separate audio, AES-128, discontinuity, file merge, unusual streams).");
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -584,9 +969,15 @@ async function remuxChecks(MB) {
   assert.equal(fs.existsSync(path.resolve(__dirname, "../extension/vendor/mediabunny.LICENSE.txt")), true, "The Mediabunny licence must ship with it");
 
   await fetcherChecks();
+  await patienceChecks();
   await decryptorChecks();
   await readerChecks();
   await memorySinkChecks();
+  // npm run i18n finds the texts of errors, not these.
+  const { localize } = I18n.create({ language: "uk", locales: { uk: require("../extension/locales/uk.js") } });
+  for (const notice of Object.values(Pipeline.NOTICES)) {
+    assert.notEqual(localize(notice), notice, `A Ukrainian text for "${notice}"`);
+  }
   const MB = await import(MEDIABUNNY_PATH);
   for (const name of ["Input", "Output", "BufferSource", "CustomSource", "StreamTarget", "Mp4OutputFormat", "MkvOutputFormat", "EncodedPacketSink", "EncodedVideoPacketSource", "EncodedAudioPacketSource", "ALL_FORMATS"]) {
     assert.equal(name in MB, true, `Mediabunny must export ${name}`);

@@ -404,6 +404,39 @@ async function cancellationAndRefreshRaceChecks() {
   changed.lifecycle.pagehide();
 }
 
+// Copying a key in another tab and coming back refreshes the account. The form
+// stays usable until the answer arrives, and a late answer changes nothing.
+async function returningToTheFormChecks() {
+  let hold = null;
+  const page = await openPage({ connection: null, onMessage: (value) => {
+    if (value.action !== "list" || !hold) return undefined;
+    return hold.then(() => ({ ok: true, connections: [] }));
+  } });
+  const { nodes } = page;
+  nodes["server-url"].value = saved.serverUrl;
+  let release;
+  hold = new Promise(resolve => { release = resolve; });
+  const refreshing = page.lifecycle.focus();
+  await flush();
+  for (const id of ["api-key", "server-url", "save"]) assert.equal(nodes[id].disabled, false, `${id} stays usable during a refresh`);
+  assert.equal(nodes["refresh-button"].disabled, true);
+  nodes["api-key"].value = KEY;
+  const saving = nodes["connection-form"].listeners.submit({ preventDefault() {} });
+  assert.equal(page.requests.length, 1, "A submit during a refresh is not ignored");
+  hold = null;
+  release();
+  await flush();
+  page.grant(true);
+  await saving;
+  await refreshing;
+  await flush();
+  assert.deepEqual(page.tests, [{ serverUrl: saved.serverUrl, apiKey: KEY }]);
+  assert.match(nodes.status.textContent, /tested and saved/);
+  assert.equal(nodes["saved-connections"].hidden, false);
+  assert.notEqual(nodes.connections.value, "", "The new connection stays selected");
+  page.lifecycle.pagehide();
+}
+
 async function disconnectAndLoadFailureChecks() {
   const denied = await openPage({ onMessage: value => value.action === "delete" ? { ok: false } : undefined });
   await denied.nodes.disconnect.listeners.click();
@@ -631,6 +664,7 @@ async function localizationChecks() {
   await clientChecks();
   await settingsChecks();
   await compactPageChecks();
+  await returningToTheFormChecks();
   await cancellationAndRefreshRaceChecks();
   await disconnectAndLoadFailureChecks();
   await asyncFocusChecks();

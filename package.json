@@ -1,6 +1,6 @@
 {
   "name": "anydownload",
-  "version": "1.37.0",
+  "version": "1.38.0",
   "private": true,
   "scripts": {
     "benchmark": "node scripts/benchmark-performance.cjs",
@@ -21,9 +21,9 @@
     "site:deploy": "node scripts/build-site.cjs && wrangler deploy --config site/wrangler.jsonc"
   },
   "devDependencies": {
-    "eslint": "9.39.5",
-    "typescript": "7.0.2",
-    "web-ext": "10.8.0",
-    "wrangler": "4.173.1"
+    "eslint": "10.17.0",
+    "typescript": "7.1.2",
+    "web-ext": "10.10.0",
+    "wrangler": "4.176.2"
   }
 }

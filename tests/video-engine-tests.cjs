@@ -104,7 +104,7 @@ const plan = dash.options[0].spec.plan;
 assert.deepEqual(plan.tracks.map((track) => track.type), ["video", "audio"]);
 assert.equal(plan.tracks[0].segments.length, 2);
 assert.equal(plan.tracks[0].segments[0].url, "https://cdn.example/dash/v-1.m4s");
-assert.deepEqual(plan.tracks[0].segments[0].init, { url: "https://cdn.example/dash/init-v.m4s", range: null });
+assert.deepEqual(plan.tracks[0].segments[0].init, { url: "https://cdn.example/dash/init-v.m4s", range: null, key: null });
 assert.equal(plan.durationSeconds, 4);
 
 // Generic single-file results and playlists.

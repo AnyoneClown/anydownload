@@ -59,8 +59,15 @@
       maxConcurrency: boundedInteger(options.maxConcurrency, 6, 1, 8),
       maxDocumentBytes: boundedInteger(options.maxDocumentBytes, 8000000, 16384, 16000000),
       maxPayloadLength: boundedInteger(options.maxPayloadLength, 2000000, 1024, 2000000),
-      requestTimeoutMs: boundedInteger(options.requestTimeoutMs, 10000, 1000, 20000)
+      requestTimeoutMs: boundedInteger(options.requestTimeoutMs, 10000, 1000, 20000),
+      retryDelayMs: boundedInteger(options.retryDelayMs, 5000, 1, 30000)
     };
+    // This many refusals in a row mean the service refuses the requests; this
+    // many missing files in a row, that its answers changed.
+    const maxRefusedInRow = 12;
+    const maxMissingInRow = 100;
+    const maxPauseMs = 60000;
+    const maxWaitMs = 120000;
     const API_URL = "https://dl.bunkr.cr/api/_001_v2";
     const SIGN_URL = "https://glb-apisign.cdn.cr/sign";
     const hostPattern = /^(?:www\.)?bunkrr*\.[a-z]{2,12}$/;
@@ -193,6 +200,7 @@
       let key = "";
       const stringPattern = /"(?:[^"\\\r\n]|\\.)*"/y;
       const numberPattern = /-?\d+(?:\.\d+)?/y;
+      const literalPattern = /(?:null|true|false|undefined)\b/y;
       const keyPattern = /([A-Za-z_$][\w$]*)\s*:/y;
       while (index < source.length && files.length < settings.maxItems + 1) {
         const character = source[index];
@@ -215,12 +223,14 @@
           continue;
         }
         if (!current) {
+          albumListCut = true;
           return files;
         }
         if (!key) {
           keyPattern.lastIndex = index;
           const match = keyPattern.exec(source);
           if (!match) {
+            albumListCut = true;
             return files;
           }
           key = match[1];
@@ -242,11 +252,16 @@
           index = stringPattern.lastIndex;
         } else {
           const numberMatch = numberPattern.exec(source);
-          if (!numberMatch) {
+          literalPattern.lastIndex = index;
+          if (numberMatch) {
+            current[key] = Number(numberMatch[0]);
+            index = numberPattern.lastIndex;
+          } else if (literalPattern.test(source)) {
+            index = literalPattern.lastIndex;
+          } else {
+            albumListCut = true;
             return files;
           }
-          current[key] = Number(numberMatch[0]);
-          index = numberPattern.lastIndex;
         }
         key = "";
       }
@@ -304,6 +319,14 @@
       return text + decoder.decode();
     }
 
+    // Retry-After holds seconds or a date. Another host's answer shows it only
+    // if that host exposes the header.
+    function retryAfterOf(response) {
+      const value = response && response.headers && response.headers.get("retry-after") || "";
+      const delay = /^\s*\d+\s*$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+      return delay > 0 ? delay : 0;
+    }
+
     async function boundedFetch(url, init, readAs) {
       if (typeof fetch !== "function") {
         throw new Error("fetch is unavailable");
@@ -316,8 +339,10 @@
           signal: controller ? controller.signal : undefined
         }));
         if (!response || !response.ok) {
-          throw Object.assign(new Error(`HTTP ${response ? response.status : 0}`), {
-            status: response ? response.status : 0
+          const status = response ? response.status : 0;
+          throw Object.assign(new Error(`HTTP ${status}`), {
+            fileMissing: status >= 400 && status < 500 && ![403, 408, 429].includes(status),
+            retryAfterMs: retryAfterOf(response)
           });
         }
         const declared = Number(response.headers && response.headers.get("content-length"));
@@ -343,7 +368,7 @@
       const host = httpsUrl(meta && meta.mediafiles);
       const path = safeText(meta && meta.path, 2000);
       if (!host || host.pathname.length > 1 || !path.startsWith("/") || path.startsWith("//")) {
-        throw new Error("Bunkr did not name the file's storage location.");
+        throw Object.assign(new Error("Bunkr did not name the file's storage location."), { fileMissing: true });
       }
       return { host: host.origin, path };
     }
@@ -363,7 +388,7 @@
       const token = safeText(signature && signature.token, 200);
       const expires = Number(signature && signature.ex);
       if (!/^[A-Za-z0-9_-]{8,200}$/.test(token) || !Number.isFinite(expires) || expires <= 0) {
-        throw new Error("Bunkr did not sign the file's address.");
+        throw Object.assign(new Error("Bunkr did not sign the file's address."), { fileMissing: true });
       }
       url.searchParams.set("token", token);
       url.searchParams.set("ex", String(Math.floor(expires)));
@@ -432,6 +457,7 @@
       return match ? match[1] : "";
     }
 
+    let albumListCut = false;
     async function collectAlbum() {
       let files = parseAlbumFiles(scriptsText(pageDocument));
       if (!files || !files.length) {
@@ -450,6 +476,9 @@
       if (!files) {
         warnings.add("Bunkr did not list this album's files; the visible thumbnails were scanned instead.");
         return false;
+      }
+      if (albumListCut) {
+        warnings.add("Bunkr's list of this album could not be read to its end; some files may be missing.");
       }
       const all = files.map(normalizedFile).filter(Boolean);
       const media = all.filter((file) => file.mediaType);
@@ -506,13 +535,17 @@
 
       // Results are kept in album order; the popup sees each one at once.
       const resolved = new Array(queue.length);
-      let failed = 0;
-      let cursor = 0;
+      let pending = queue.map((_file, index) => index);
+      let refused = [];
+      let missing = 0;
+      let settled = 0;
+      let refusedInRow = 0;
+      let missingInRow = 0;
+      let retryAfterMs = 0;
       async function fileWorker() {
-        while (cursor < queue.length && !stopRequested()) {
-          const index = cursor;
+        while (pending.length && refusedInRow < maxRefusedInRow && missingInRow < maxMissingInRow && !stopRequested()) {
+          const index = pending.shift();
           const file = queue[index];
-          cursor += 1;
           try {
             let location = locationForFile.get(file.id);
             if (!location) {
@@ -523,18 +556,56 @@
             }
             const record = recordFor(file, await signedUrl(location.host, location.path));
             resolved[index] = record;
+            settled += 1;
+            refusedInRow = 0;
+            missingInRow = 0;
             if (progress && progress.found.size < settings.maxItems) {
               progress.found.set(record.url, record);
             }
-          } catch (_error) {
-            if (!stopRequested()) failed += 1;
+          } catch (error) {
+            if (error && error.fileMissing) {
+              settled += 1;
+              missing += 1;
+              missingInRow += 1;
+              continue;
+            }
+            refused.push(index);
+            refusedInRow += 1;
+            retryAfterMs = Math.max(retryAfterMs, error && error.retryAfterMs || 0);
           }
         }
       }
-      await Promise.all(Array.from(
-        { length: Math.min(settings.maxConcurrency, queue.length) },
-        () => fileWorker()
-      ));
+      // Waits before the next pass, unless the user stops the collection or all
+      // pauses together would take longer than maxWaitMs.
+      let waitedMs = 0;
+      async function pause() {
+        const delay = Math.min(maxPauseMs, Math.max(settings.retryDelayMs, retryAfterMs));
+        retryAfterMs = 0;
+        waitedMs += delay;
+        if (waitedMs > maxWaitMs) return false;
+        const resumeAt = Date.now() + delay;
+        while (Date.now() < resumeAt && !stopRequested()) {
+          await new Promise((resolve) => setTimeout(resolve, Math.min(200, Math.max(1, resumeAt - Date.now()))));
+        }
+        return !stopRequested();
+      }
+      // A service that limits its visitors answers again after a pause: go on
+      // for as long as a pass gets an answer, first about the files not asked
+      // for yet. A file Bunkr no longer has is asked for once.
+      let progressed = true;
+      for (let pass = 0; pending.length && missingInRow < maxMissingInRow && !stopRequested(); pass += 1) {
+        if (pass > 1 && !progressed || pass && !await pause()) break;
+        const before = settled;
+        refusedInRow = 0;
+        await Promise.all(Array.from(
+          { length: Math.min(pass ? 2 : settings.maxConcurrency, pending.length) },
+          () => fileWorker()
+        ));
+        pending = pending.concat(refused);
+        refused = [];
+        progressed = settled > before;
+      }
+      const failed = stopRequested() ? 0 : missing + pending.length;
       for (const record of resolved) {
         if (record) addRecord(record);
       }

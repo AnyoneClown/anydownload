@@ -4,6 +4,89 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.38.0] - 2026-12-21
+
+### Added
+
+- Trackers of Picazor creators, sections and albums use the Picazor collector: new files arrive in full size, videos included, from every page that has any. Before, a tracker saw the 300-pixel thumbnails of one page and took a video's poster for the video. A tracker you already have moves over on its next check and reports only what is new. When the website refuses the background check, the tracker reads the page through a tab of that website you have open, and tells you when it needs one.
+- The tracker form says what a background check can find on Instagram, Bunkr, FapFolder, YouTube and Telegram pages, where a tracker reads only the page's HTML.
+- Images behind plain links on a page are listed too, not only the ones the page shows.
+- HEIC, HEIF, JFIF and JPEG XL images are recognized.
+- Instagram profiles include posts the profile shares as an accepted co-author.
+- Right-clicking a Picazor photo or video poster downloads the original file.
+- A notification says when YouTube no longer offers the quality you chose and another one is downloaded.
+- When a saved streaming video lacks something, AnyDownload says so on the card, the Streaming video page, the notification and the Downloads page: the sound or the picture starts only partway through the stream, or the server did not have every part.
+- When a right-click menu action fails, a notification says why; before, only a “!” appeared on the toolbar button. Downloading a thumbnail of a Bunkr album this way says how to get the full-size file instead of saving the preview.
+
+### Changed
+
+- The notice about the YouTube file found on a page is no longer repeated by automatic updates of the same page.
+- When a website stops answering or limits requests, the files left from it wait and one is tried from time to time, instead of all failing one after another. Retry, Resume or a new download tries at once. Nothing starts while there is no network.
+- Large batches write far less to disk: about 70 MB instead of 1.4 GB for 1,500 files.
+- A tracker that could not reach its page tries again after 5 minutes instead of a whole interval, and notifies you only if it fails twice in a row.
+- Large Instagram collections respond faster: selecting a file and automatic updates of a page with thousands of items take less time.
+- When a website's collector fails, automatic updates wait five minutes before trying that page again. Refresh still tries at once.
+- Picazor and Bunkr collections wait and go on when the website limits requests, for up to two minutes in all, instead of leaving files out. Stop works during the wait, and a website that keeps refusing gets far fewer requests.
+- Streaming videos survive a lost connection: AnyDownload keeps asking for a part for about a minute and a half, waits as long as a busy server asks it to (up to a minute at a time), and shows “Waiting for the network…”.
+- Videos found by the video engine download about three times faster: whole files load in as many parts at once as you set for streaming video. Other streams are up to a fifth faster when some parts are slow.
+- A page that signs its stream addresses again no longer adds the same video twice; the newest address is used.
+- Of several soundtracks in a DASH stream, AnyDownload takes the main one instead of a commentary or audio description.
+- Approving or dismissing many items in a tracker's review inbox takes a moment instead of seconds, and the previews stay loaded while trackers change.
+- An Immich upload stops when the server refuses the API key or cannot be reached, instead of fetching every remaining file. The files not tried yet wait, and Retry continues the same upload.
+- The list of recent uploads makes room by itself: the oldest finished upload is dropped when a new one needs its place.
+- Large Immich uploads write far less to disk, and cloud sync merges large lists faster.
+- Archive Progress announces its progress to screen readers every 10% instead of with every image.
+- The privacy policy, website and add-on description now say that the Sidebar's auto-follow also uses access to all websites, and list what is kept about Immich uploads.
+- The video engine uses yt-dlp 2026.12.12, and streams are assembled with Mediabunny 1.66.8.
+
+### Fixed
+
+- Resume all no longer waits for each file to finish before it resumes the next, and the Downloads page keeps answering.
+- Paused files of servers that cannot continue a download start again by themselves, also after the computer sleeps. Files that were downloading when Firefox closed start again.
+- An open Save As dialog no longer holds up other downloads, and closing it cancels the file instead of marking it as failed.
+- Closing the last private window ends its download queue at once.
+- Files and folders whose names have joined emoji or other invisible characters can be downloaded; Firefox refused them. So can files from home servers whose address ends in .local. Long names in Chinese, Japanese and similar scripts fit the system's limit.
+- Trackers finish the first check of a long list on websites that limit requests, no longer report the same files of albums with more than 5,000 files at every check, and add nothing once they are deleted.
+- The folder named after a website is no longer remembered as your own choice, so every website gets its own folder again. A folder you enter yourself is still remembered.
+- A download or ZIP archive keeps the page, title and file names it was started with, even if the tab opens another page while Firefox asks for access.
+- If the scan after “Clear collection and rescan…” fails, Undo brings the cleared collection back. Undo also turns automatic updates on again, and an empty list says when they are off.
+- Tracker settings you are editing are no longer reset by automatic updates or a background check, and a new tracker no longer starts with Photos only turned on.
+- Bunkr albums are no longer signed again on every automatic update when an older album is still in the list.
+- The Sidebar keeps its list when a page changes its address without loading, and no longer shows the previous website's streams.
+- A warning you dismissed no longer comes back with every automatic update, and the number of files found counts the current page only.
+- Files are marked as downloaded even if the page updates while their status is being checked.
+- Cancelling an Immich upload while Firefox asks for access now really cancels it.
+- After a failed scan, the page title no longer stays at “Reading every page…”.
+- In a narrow manager, grouped Instagram tiles fill their columns and media tabs that do not fit move to a second row.
+- Screen readers announce the destination folder on the download settings button, and keyboard focus is no longer lost in an empty list.
+- Pages about a file (Wikipedia, GitHub, GitLab) are no longer saved as if they were the picture, and Wikipedia thumbnails are found in full size.
+- Galleries whose frame names one full-size image no longer lose the others, and page data that is not an address is no longer listed as media.
+- Videos with several qualities are found in the best one, and pictures with a larger version outside their `<picture>` sources are found in that size.
+- Media inside closed page components is found.
+- Load entire page finds the "Load more" button on pages with hundreds of buttons, and the next page of long Fapello profiles.
+- Pages in older encodings, such as windows-1251, keep their titles and file names, and trackers no longer mistake a slider's arrow for the next page.
+- One unusual entry in a Bunkr album no longer hides the rest of the album.
+- SVG files that start with a document type can be uploaded and archived, and a specially made file or page can no longer freeze the extension.
+- Sound no longer drifts in long streaming videos, most of all those saved in private windows.
+- Streams whose sound or picture starts after the first part keep both.
+- Streams with packed audio (.aac parts) keep sound and picture together, and streams whose parts overlap slightly no longer fail.
+- A gap in the sound or the picture no longer shifts the rest of the video.
+- DASH streams that end a little early, or whose tracks start at different clock times, download correctly.
+- HLS streams with an encrypted start section, an empty part, spaces or variables in addresses, many keys, a long playlist or no end mark download too, and so do audio-only qualities.
+- Cancelling is immediate while a stream is still being read, and a failed download stops all of its requests.
+- Approving more than 100 review items at once no longer leaves the rest behind with errors.
+- An expired cloud session asks you to sign in again instead of failing every minute, and signing in with the same account continues where sync stopped.
+- If the cloud copy is lost or restored from an older one, sync no longer deletes ignore rules and downloaded-file records from your device.
+- An error on the Downloads page stays visible until your next action or refresh, and Pause all and Resume all no longer flip back for a moment.
+- Images of a ZIP file that Firefox could not save can be retried.
+- The Uploads page works when its link has expired, shows cancelled uploads at once, and says why a plain http:// server is refused.
+- The Integrations form no longer locks for a moment when you return to it with a copied key.
+- The Account page no longer misses a change that happens while it is loading.
+- Streaming, tracker, sync and media errors that still appeared in English are translated into Ukrainian.
+- Files of large creators and albums stay marked as downloaded. AnyDownload remembered only the 500 newest files of a website, so the older ones of an 870-file creator looked new again after you cleared finished downloads; it now remembers 10,000 per website and 20,000 in all. Cloud sync still carries the newest 500 per website and no longer shortens the list on your device.
+- Picazor pages that could not be read are asked for once more, and reported if they stay unread, also when the site answers with a check page instead of an error. When the site refuses every request, the collector stops after a few instead of asking for hundreds of pages.
+- An album of expired Bunkr links no longer holds up the download queue: all of its expired files fail at once.
+
 ## [1.37.0] - 2026-12-20
 
 ### Added

@@ -23,11 +23,7 @@
   // the page, regardless of the queue's completion order.
   const DEFAULT_TEMPLATE = "{index}-{filename}";
   const MAX_TEMPLATE_LENGTH = 240;
-  // Core.sanitizePathSegment, which backs Core.sanitizeFilename, caps a single
-  // Downloads path segment at 100 UTF-16 code units.
-  const MAX_FILENAME_LENGTH = 100;
-  // Most file systems allow 255 bytes in a name; 100 CJK characters take 300.
-  const MAX_FILENAME_BYTES = 255;
+  const { MAX_FILENAME_BYTES, MAX_FILENAME_LENGTH, fitStem, utf8Length } = Core;
   // Tokens whose text comes from the page or the file and can be long. A name
   // that is too long loses text from these first, so that the rest of the
   // template, such as {index}, survives.
@@ -49,6 +45,8 @@
     "avif",
     "bmp",
     "gif",
+    "heic",
+    "heif",
     "ico",
     "jpeg",
     "jpg",
@@ -74,6 +72,8 @@
     "image/avif": "avif",
     "image/bmp": "bmp",
     "image/gif": "gif",
+    "image/heic": "heic",
+    "image/heif": "heif",
     "image/jpeg": "jpg",
     "image/jxl": "jxl",
     "image/png": "png",
@@ -222,46 +222,6 @@
     return truncated;
   }
 
-  function utf8Length(value) {
-    let bytes = 0;
-    for (const character of value) {
-      const point = character.codePointAt(0);
-      bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
-    }
-    return bytes;
-  }
-
-  // Shortens `stem` so that it and `tail` fit in one name, by length and by
-  // UTF-8 bytes, without splitting a character.
-  function fitStem(stem, tail) {
-    let fitted = truncateWithoutSplittingSurrogate(stem, Math.max(1, MAX_FILENAME_LENGTH - tail.length));
-    const budget = MAX_FILENAME_BYTES - utf8Length(tail);
-    // A UTF-16 code unit takes at most 3 bytes.
-    if (fitted.length * 3 > budget && utf8Length(fitted) > budget) {
-      let bytes = 0;
-      let end = 0;
-      for (const character of fitted) {
-        bytes += utf8Length(character);
-        if (bytes > budget) {
-          break;
-        }
-        end += character.length;
-      }
-      fitted = fitted.slice(0, end);
-    }
-    return fitted;
-  }
-
-  function capBytes(name, fallback) {
-    if (name.length * 3 <= MAX_FILENAME_BYTES || utf8Length(name) <= MAX_FILENAME_BYTES) {
-      return name;
-    }
-    const existing = extensionFromFilename(name);
-    const tail = existing ? name.slice(-(existing.length + 1)) : "";
-    const stem = fitStem(name.slice(0, name.length - tail.length), tail).replace(/[. ]+$/g, "");
-    return `${stem || fallback}${tail}`;
-  }
-
   function positiveInteger(value, fallback) {
     let number;
     try {
@@ -298,6 +258,11 @@
     return extensions.has(extension) ? extension : "";
   }
 
+  // The recognized extension may be shorter than the written one: .jfif is JPEG.
+  function withoutExtension(filename) {
+    return filename.replace(/\.[a-z0-9]{2,5}$/i, "");
+  }
+
   function extensionFromFilename(value, mediaType) {
     const match = safeText(value, 500).match(/\.([a-z0-9]{2,5})$/i);
     return match ? normalizeMediaExtension(match[1], mediaType) : "";
@@ -320,20 +285,20 @@
   function ensureExtension(value, extension, fallback) {
     let safe = Core.sanitizeFilename(value, fallback);
     if (!extension) {
-      return capBytes(safe, fallback);
+      return safe;
     }
 
     const existing = extensionFromFilename(safe);
     if (existing && equivalentExtension(existing, extension)) {
-      return capBytes(safe, fallback);
+      return safe;
     }
     if (existing) {
-      safe = safe.slice(0, -(existing.length + 1));
+      safe = withoutExtension(safe);
     }
     const extensionText = `.${extension}`;
     const stem = fitStem(safe || fallback, extensionText)
       .replace(/[. ]+$/g, "") || fallback;
-    return capBytes(Core.sanitizeFilename(`${stem}.${extension}`, `${fallback}.${extension}`), fallback);
+    return Core.sanitizeFilename(`${stem}.${extension}`, `${fallback}.${extension}`);
   }
 
   function formatDate(value) {
@@ -420,7 +385,7 @@
     const filename = ensureExtension(baseFilename, extension, fallback);
     const filenameExtension = extensionFromFilename(filename, mediaType);
     const name = filenameExtension
-      ? filename.slice(0, -(filenameExtension.length + 1))
+      ? withoutExtension(filename)
       : filename;
     const pageTitle = safeText(safeProperty(metadata, "pageTitle"), 500).trim() || "untitled";
     const width = positiveInteger(safeProperty(metadata, "width"), 0);

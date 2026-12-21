@@ -64,10 +64,13 @@ async function run() {
     assert.equal(response.status, status);
     assert.equal(response.headers.get("Cache-Control"), "no-store");
   }
-  for (const authValue of [json({ id: USER }, 401), json({ id: USER, is_anonymous: true }), json({ id: "malformed" })]) {
+  for (const [authValue, status] of [[json({ id: USER }, 401), 401], [json({ id: USER }, 403), 401],
+    [json({ id: USER, is_anonymous: true }), 401], [json({ id: "malformed" }), 401],
+    // A busy or failing sign-in service does not mean that the session ended.
+    [json({}, 429), 503], [json({}, 500), 503], [json({}, 503), 503]]) {
     let fetched = 0;
     const response = await scope.handler(request(), env, async () => { fetched++; return authValue; });
-    assert.equal(response.status, 401);
+    assert.equal(response.status, status);
     assert.equal(fetched, 1);
   }
   for (const status of [400, 401, 404, 500]) {

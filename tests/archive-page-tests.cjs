@@ -777,6 +777,62 @@ async function exerciseFailedImageRetry() {
   }
 }
 
+// Firefox stops the second of several ZIP files: its images are offered again.
+async function exerciseInterruptedPartRetry() {
+  for (const failure of ["interrupted", "refused"]) {
+    const documentObject = new FakeDocument(ARCHIVE_ELEMENT_IDS);
+    const description = documentObject.getElementById("progress-description");
+    const announced = [];
+    let shown = "";
+    Object.defineProperty(description, "textContent", { get: () => shown, set(value) { shown = value; announced.push(value); } });
+    const items = Array.from({ length: 200 }, (_value, index) => ({ url: `data:image/png;base64,AA==#${index}`, filename: `photo-${index}.png` }));
+    const blobs = new Map();
+    let calls = 0;
+    const createObjectURL = URL.createObjectURL;
+    const originalBlob = global.Blob;
+    global.Blob = require("buffer").Blob;
+    URL.createObjectURL = (blob) => { const url = `blob:part-${blobs.size}`; blobs.set(url, blob); return url; };
+    try {
+      const saved = [];
+      await ArchivePage.initializeArchivePage({
+        browser: {
+          storage: { session: { async get(key) { return { [key]: { createdAt: Date.now(), folder: "disk", incognito: false, items } }; }, async remove() {} } },
+          downloads: {
+            async download({ url }) {
+              calls += 1;
+              if (calls === 2 && failure === "refused") throw new Error("Could not save");
+              saved.push(url);
+              return calls;
+            },
+            onChanged: { addListener() {}, removeListener() {} },
+            async search({ id }) { return [id === 2 ? { id, state: "interrupted", error: "FILE_NO_SPACE" } : { id, state: "complete" }]; }
+          }
+        },
+        document: documentObject, location: { search: "?job=parts-job-123" }, window: { addEventListener() {} }, maximumPartBytes: 8192
+      });
+      const names = async (url) => [...(await blobs.get(url).text()).matchAll(/PK\x01\x02[^]*?(photo-\d+\.png)/g)].map((match) => match[1]);
+      const lost = await names("blob:part-1");
+      assert.ok(blobs.size > 2 && lost.length > 5);
+      assert.equal(documentObject.getElementById("status-heading").textContent, "Finished with download errors");
+      const retryButton = documentObject.getElementById("retry-failures-button");
+      assert.equal(retryButton.hidden, false, "Images of a ZIP file that was not saved can be retried");
+      assert.equal(documentObject.getElementById("failures-empty").hidden, true);
+      const percents = announced.filter((text) => /of the images processed/.test(text));
+      assert.equal(new Set(percents).size, 10, "The announced progress changes every 10%");
+      assert.ok(announced.length < 10 + 5 * blobs.size, `${announced.length} announcements for ${items.length} images`);
+
+      await retryButton.dispatch("click");
+      assert.equal(documentObject.getElementById("total-count").textContent, String(lost.length));
+      assert.equal(documentObject.getElementById("status-heading").textContent, "Archive complete");
+      assert.deepEqual(await names(saved.at(-1)), lost, "The retry holds exactly the images of the lost file");
+      assert.equal(retryButton.hidden, true);
+    } finally {
+      URL.createObjectURL = createObjectURL;
+      global.Blob = originalBlob;
+    }
+  }
+}
+
 // Three images load at once; the archive keeps their order.
 async function exerciseParallelFetches() {
   const documentObject = new FakeDocument(ARCHIVE_ELEMENT_IDS);
@@ -969,6 +1025,7 @@ Promise.resolve()
   .then(exerciseCancellationCopyTracksSavedParts)
   .then(exerciseFiveHundredItemPage)
   .then(exerciseFailedImageRetry)
+  .then(exerciseInterruptedPartRetry)
   .then(exerciseParallelFetches)
   .then(exerciseUkrainianPage)
   .then(() => {

@@ -187,9 +187,22 @@
     }
 
     async function refresh(state) {
-      const result = await request(state, "/auth/v1/token?grant_type=refresh_token", {
-        method: "POST", body: { refresh_token: state.session.refreshToken }
-      });
+      let result;
+      try {
+        result = await request(state, "/auth/v1/token?grant_type=refresh_token", {
+          method: "POST", body: { refresh_token: state.session.refreshToken }
+        });
+      } catch (error) {
+        // 400 and 401 refuse the token itself; a conflict, a rate limit or a
+        // server error passes and is retried. The session ends as if by signing
+        // out: the linked account and the merge base wait for the next sign-in,
+        // and nothing asks again with a token that no longer works.
+        if (![400, 401].includes(error.status)) throw error;
+        state.session = null;
+        await save(state);
+        await schedule(state);
+        throw Object.assign(new Error("Your cloud session expired. Sign in again."), { status: 401 });
+      }
       const session = sessionFrom(result);
       if (session.userId !== state.owner.userId) throw new Error("The cloud account does not match this installation.");
       state.session = session;
@@ -228,7 +241,7 @@
       const remote = Model.normalizeSnapshot(state.journal.remote);
       const stored = await readSyncedStorage();
       const current = Model.toStorage(Model.snapshot(stored));
-      const values = Model.toStorage(target);
+      const values = Model.toStorage(target, stored);
       const remove = Object.keys(current).filter((key) => !Object.hasOwn(values, key));
       applying = true;
       try {
@@ -297,8 +310,11 @@
         if (row && (!Number.isSafeInteger(row.revision) || row.revision < 1 || row.revision >= Number.MAX_SAFE_INTEGER)) {
           throw new Error("Invalid cloud sync revision.");
         }
-        const remote = Model.normalizeSnapshot(row ? row.revision === state.revision ? base : row.payload : {});
-        const merged = Model.merge(base, initial, remote);
+        const remote = row && row.revision === state.revision ? base : Model.normalizeSnapshot(row ? row.payload : {});
+        // A record that is gone, or older than the one this device saw last, was
+        // removed or restored on the server. What it lacks was not deleted by
+        // another device, so nothing is: both sides are joined as on first sync.
+        const merged = Model.merge(row && !(row.revision < state.revision) ? base : {}, initial, remote);
         let revision = row ? row.revision : 1;
         if (!row || !Model.equal(merged, remote)) {
           try {

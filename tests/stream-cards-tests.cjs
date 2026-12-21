@@ -44,6 +44,8 @@ assert.equal(Cards.progressText(job({ bytes: 20971520, partsDone: 9, partsTotal:
 assert.equal(Cards.progressText(job({ bytes: 1048576 }), now), "1.0 MiB", "Before the size of the video is known only what arrived is shown");
 assert.equal(Cards.progressText(job({}), now), "Starting…");
 assert.equal(Cards.progressText(job({ state: "saving", bytes: 5 }), now), "Saving the finished video…");
+assert.equal(Cards.progressText(job({ bytes: 20971520, partsDone: 9, partsTotal: 24, waiting: true }), now), "37% · 20.0 MiB · Waiting for the network…",
+  "While nothing arrives there is no telling how long it takes");
 
 assert.deepEqual(Cards.cardView(card(), null, now), { mode: "ready", status: "", tone: "", saved: null });
 assert.equal(Cards.cardView(card({ probe: "idle" }), null, now).mode, "reading");
@@ -65,6 +67,8 @@ const saved = job({ state: "complete", filename: "A film 1080p.mp4", downloadId:
 assert.deepEqual(Cards.cardView(card(), saved, now), { mode: "ready", status: "Saved as A film 1080p.mp4", tone: "success", saved });
 assert.equal(Cards.cardView(card({ access: ["https://parts.example/*"] }), saved, now).status, "This video also needs access to parts.example.");
 assert.equal(Cards.cardView(card({ private: true }), saved, now).status, "Saved as A film 1080p.mp4");
+const silent = job({ state: "complete", filename: "A film.mp4", downloadId: 12, finishedAt: now - 1000, error: "This file has no sound." });
+assert.deepEqual(Cards.cardView(card(), silent, now), { mode: "ready", status: "Saved as A film.mp4 · This file has no sound.", tone: "", saved: silent });
 const failed = job({ state: "failed", error: "cdn.example answered HTTP 403 for a part of the stream.", finishedAt: now - 1000 });
 assert.deepEqual(Cards.cardView(card(), failed, now),
   { mode: "ready", status: "cdn.example answered HTTP 403 for a part of the stream.", tone: "danger", saved: null });
@@ -426,6 +430,29 @@ const candidates = [{ url: MASTER, kind: "hls" }, { url: VARIANT, kind: "hls" }]
   empty.controller.update([candidates[0]], null);
   await tick();
   assert.equal(empty.view().status.textContent, "This stream could not be read.");
+
+  // --- An address that is signed again -------------------------------------------------------
+
+  // The page signs its addresses again and again: the card stays, a stream
+  // that could not be read is tried with the new address, and the download
+  // uses the newest one.
+  const signed = manager({ probe: (message) => (message.url.endsWith("1") ? { ok: false, error: "Expired." } : { ok: true, info }) });
+  signed.controller.update([{ url: `${MASTER}?token=1`, kind: "hls" }], null);
+  await tick();
+  assert.equal(signed.view().mode, "failed");
+  const element = signed.view().element;
+  signed.controller.update([{ url: `${MASTER}?token=2`, kind: "hls" }], null);
+  await tick();
+  assert.equal(signed.view().mode, "ready");
+  signed.view().select.value = "1";
+  signed.controller.update([{ url: `${MASTER}?token=3`, kind: "hls" }], null);
+  await tick();
+  assert.equal(signed.view().element, element);
+  assert.equal(signed.view().select.value, "1", "The chosen quality stays chosen");
+  assert.equal(signed.service("probe").length, 2, "What was read stays known");
+  signed.view().button("Download").click();
+  await tick();
+  assert.equal(signed.service("start")[0].url, `${MASTER}?token=3`);
 
   // --- Private windows ----------------------------------------------------------------------
 

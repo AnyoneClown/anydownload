@@ -43,7 +43,9 @@
   function render() {
     const saved = selected();
     const signedIn = loaded && Boolean(account.signedIn);
-    const disabled = busy || refreshing || !signedIn;
+    // Coming back to the window refreshes the account; what is loaded stays
+    // usable meanwhile, so a key copied elsewhere can be pasted at once.
+    const disabled = busy || !signedIn;
     elements["provider-overview"].hidden = signedIn && connections.length > 0;
     elements["provider-prerequisites"].hidden = signedIn;
     elements["upload-guide-title"].textContent = signedIn && connections.length ? t("Upload to Immich") : t("After connecting");
@@ -64,7 +66,7 @@
     elements["replace-key-button"].hidden = editing;
     elements["replace-key-button"].setAttribute("aria-expanded", String(Boolean(saved) && editing));
     elements["cancel-edit"].hidden = !saved || !editing || Boolean(active);
-    elements["cancel-edit"].disabled = busy || refreshing;
+    elements["cancel-edit"].disabled = busy;
     elements.cancel.hidden = !active;
     elements["refresh-button"].disabled = busy || refreshing;
     elements["retry-load"].disabled = busy || refreshing;
@@ -74,7 +76,7 @@
     elements.save.textContent = active ? t("Testing…") : saved ? t("Test & replace key") : t("Test & save");
   }
   function choose() {
-    if (busy || refreshing) return;
+    if (busy) return;
     elements["api-key"].value = "";
     elements["server-url"].value = selected()?.serverUrl || "";
     editing = false;
@@ -93,6 +95,7 @@
   async function refresh() {
     if (busy || refreshing) { refreshPending = true; return; }
     refreshing = true;
+    refreshPending = false;
     render();
     const currentRevision = revision;
     try {
@@ -129,13 +132,13 @@
       refreshing = false;
       elements["page-loading"].hidden = true;
       render();
-      if (refreshPending && !busy) { refreshPending = false; await refresh(); }
+      if (refreshPending && !busy) await refresh();
     }
   }
 
   async function save(event) {
     event.preventDefault();
-    if (busy || refreshing || !account.signedIn) return;
+    if (busy || !account.signedIn) return;
     const focusOrigin = document.activeElement;
     const restoreFocus = [elements.save, elements["api-key"]].includes(focusOrigin);
     error();
@@ -163,6 +166,7 @@
     const operation = { credential, controller: new AbortController() };
     active = operation;
     busy = true;
+    revision += 1; // The answer to a refresh already on its way is out of date.
     elements["api-key"].value = "";
     elements["server-url"].value = credential.serverUrl;
     elements.status.textContent = t("Waiting for server permission…");
@@ -208,12 +212,13 @@
 
   async function disconnect() {
     const saved = selected();
-    if (!saved || busy || refreshing || !account.signedIn) return;
+    if (!saved || busy || !account.signedIn) return;
     const focusOrigin = document.activeElement;
     const restoreFocus = focusOrigin === elements.disconnect;
     clearKey();
     error();
     busy = true;
+    revision += 1;
     elements.status.textContent = t("Disconnecting your library…");
     render();
     try {
@@ -266,19 +271,19 @@
       }
     });
     elements["add-server-button"].addEventListener("click", () => {
-      if (busy || refreshing || !account.signedIn) return;
+      if (busy || !account.signedIn) return;
       elements.connections.value = "";
       choose();
       elements["server-url"].focus();
     });
     elements["replace-key-button"].addEventListener("click", () => {
-      if (busy || refreshing || !account.signedIn || !selected()) return;
+      if (busy || !account.signedIn || !selected()) return;
       editing = true;
       render();
       elements["api-key"].focus();
     });
     elements["cancel-edit"].addEventListener("click", () => {
-      if (busy || refreshing) return;
+      if (busy) return;
       clearKey();
       editing = false;
       error();

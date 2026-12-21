@@ -83,6 +83,19 @@ assert.equal(
   6,
   "Per-site pruning should keep the newest completed records"
 );
+// A gallery holds up to 5,000 files: one whole creator, and several of them on
+// one site, stay marked as downloaded.
+assert.ok(Ledger.MAX_ENTRIES_PER_SITE >= 2 * 5000);
+assert.ok(Ledger.MAX_ENTRIES >= Ledger.MAX_ENTRIES_PER_SITE);
+// Files completed in one millisecond are cut off the same way in any order.
+const tied = Array.from({ length: 8 }, (_value, index) => ({
+  siteKey: "https://bounded.test", fingerprint: index.toString(16).padStart(16, "0"), completedAt: 1
+}));
+const names = (entries) => entries.map((entry) => entry.fingerprint);
+assert.deepEqual(
+  names(Ledger.newestEntries(tied, { perSite: 5, total: 5 })),
+  names(Ledger.newestEntries(tied.slice().reverse(), { perSite: 5, total: 5 }))
+);
 assert.deepEqual(Ledger.hydrate({ schemaVersion: 999, entries: first.entries }), Ledger.emptyState());
 
 console.log("Download ledger model tests passed.");

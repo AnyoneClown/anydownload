@@ -16,21 +16,9 @@
   const Core = globalThis.ImageDownloaderCore;
   const Telegram = globalThis.AnyDownloadTelegram;
   const collectImagesFromPage = globalThis.ImageDownloaderCollector;
-  const FapFolder = globalThis.AnyDownloadFapFolder;
-  const collectFapFolderMediaFromPage = globalThis.AnyDownloadFapFolderCollector ||
-    FapFolder && FapFolder.collectFromPage;
-  const Bunkr = globalThis.AnyDownloadBunkr;
-  const collectBunkrMediaFromPage = globalThis.AnyDownloadBunkrCollector ||
-    Bunkr && Bunkr.collectFromPage;
-  const Picazor = globalThis.AnyDownloadPicazor;
-  const collectPicazorMediaFromPage = globalThis.AnyDownloadPicazorCollector ||
-    Picazor && Picazor.collectFromPage;
   const Instagram = globalThis.ImageDownloaderInstagram;
   const StoryPrivacy = globalThis.AnyDownloadStoryPrivacy || null;
-  const collectInstagramMediaFromPage = Instagram && Instagram.collectFromPage;
-  const YouTube = globalThis.AnyDownloadYouTube;
-  const collectYouTubeMediaFromPage = globalThis.AnyDownloadYouTubeCollector ||
-    YouTube && YouTube.collectYouTubeMediaFromPage;
+  const Sites = globalThis.AnyDownloadSites;
   const Filters = globalThis.ImageDownloaderFilters;
   const Templates = globalThis.ImageDownloaderTemplates;
   const Gallery = globalThis.AnyDownloadGallery;
@@ -67,12 +55,6 @@
   const LIVE_FORCE_SCAN_MS = 12000;
   // Safety-net rescans of an unchanged page back off up to this interval.
   const LIVE_FORCE_SCAN_MAX_MS = 60000;
-  // Bunkr links are signed for about two hours. Automatic rescans of the same
-  // album keep the files already resolved while their links stay valid this long.
-  const BUNKR_REUSE_MIN_VALIDITY_MS = 10 * 60 * 1000;
-  const INSTAGRAM_AUTOMATIC_NETWORK_MS = 10 * 60 * 1000;
-  const INSTAGRAM_RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
-  const MAX_INSTAGRAM_NETWORK_SCOPES = 64;
   const SIDEBAR_SCAN_DEBOUNCE_MS = 140;
   const FILTER_RENDER_DEBOUNCE_MS = 90;
   const SUCCESS_NOTICE_MS = 8000;
@@ -97,8 +79,6 @@
   // Background checks apply Photos only to every match, so a tracker with it skips videos too.
   const TRACKER_PHOTOS_ONLY_HELP = t("Tracks photos only: videos and images that look like icons, logos, avatars, or tracking pixels are skipped.");
   const LOAD_ENTIRE_PAGE_TITLE = t("Scroll the page to its end, click its Load more buttons, and follow Next links to collect everything. You can stop at any time.");
-  // A YouTube address that plays one video; scanPage gives it to the YouTube collector.
-  const YOUTUBE_VIDEO_URL = /(?:[?&]v=[A-Za-z0-9_-]{11}(?:[&#]|$)|\/(?:embed|live|shorts|v)\/[A-Za-z0-9_-]{11}(?:[/?#]|$)|youtu\.be\/[A-Za-z0-9_-]{11}(?:[/?#]|$))/i;
 
   if (sidebarMode) {
     document.documentElement.classList.add("sidebar-panel");
@@ -155,7 +135,9 @@
     selected: new TrackedSelectionSet(),
     scanWarnings: [],
     busy: false,
+    // The folder is the person's own choice, not automaticFolder.
     hasStoredFolder: false,
+    automaticFolder: Core.DEFAULT_FOLDER,
     hideDownloaded: false,
     incognito: true,
     ignoredKeys: new Set(),
@@ -208,6 +190,8 @@
   let thumbnailObserver = null;
   let dimensionObserver = null;
   let downloadStatusGeneration = 0;
+  // The generation of an unanswered lookup that asked about all media, or -1.
+  let fullStatusLookup = -1;
   let downloadStatusRefreshTimer = null;
   let downloadStatusRefreshAll = false;
   const statusFingerprintCache = new WeakMap();
@@ -219,17 +203,10 @@
   let liveLastFullScanAt = 0;
   let liveForceScanMs = LIVE_FORCE_SCAN_MS;
   let liveRetryNoticeText = "";
+  // The warnings of the last scan that had any, as the notice showed them.
+  let scanWarningNotice = "";
   let renderDeferred = false;
   let ignoredKeysLoadedFor = "";
-  // Instagram network collection is expensive and uses the signed-in session.
-  // Automatic scans (live updates, Sidebar follow, page reloads) request it at
-  // most once per route every few minutes; explicit scans always may.
-  const instagramNetworkScopes = new Map();
-  let instagramRateLimitedUntil = 0;
-  // The Bunkr album or file whose full-size files were last resolved here.
-  let bunkrCollectedRouteKey = "";
-  // The Picazor listing whose pages were last read here.
-  let picazorCollectedRouteKey = "";
   let queueBadgeGeneration = 0;
   let queueBadgePollingStopped = false;
   let queueBadgeTimer = null;
@@ -413,6 +390,8 @@
       "tracker-save-button",
       "tracker-state-label",
       "tracker-status",
+      "tracker-site-note",
+      "tracker-pagination-field",
       "tracker-url-template-field",
       "tracker-url-template-input"
     ];
@@ -474,7 +453,7 @@
     const suggested = String(image && image.filename || "").slice(0, 500).trim();
     const recognized = mediaTypeFor(image) === "video"
       ? /\.(?:m4v|mkv|mov|mp4|ogg|ogv|webm)$/i.test(suggested)
-      : /\.(?:avif|bmp|gif|ico|jpe?g|png|svg|webp)$/i.test(suggested);
+      : /\.(?:apng|avif|bmp|gif|hei[cf]|ico|jfif|jpe?g|jxl|png|svg|tiff?|webp)$/i.test(suggested);
     return recognized ? Core.sanitizeFilename(suggested, inferred) : inferred;
   }
 
@@ -736,6 +715,14 @@
       ? Promise.resolve() : writeNormalStorage("set", values);
   }
 
+  // What an action may remember as the destination. The folder named after the
+  // website is never stored, or every other site would get it too. One the
+  // person typed is, even before the field reports a change.
+  function folderSettings(folder) {
+    state.hasStoredFolder = state.hasStoredFolder || folder !== state.automaticFolder;
+    return state.hasStoredFolder ? { destinationFolder: folder } : {};
+  }
+
   function handleSettingsStorageChanges(changes, areaName) {
     if (areaName !== "local" || state.incognito) return;
     let changed = false;
@@ -753,7 +740,7 @@
     const folder = changes.destinationFolder;
     if (folder && document.activeElement !== elements["folder-input"] &&
       (!state.hasStoredFolder || elements["folder-input"].value === folder.oldValue)) {
-      elements["folder-input"].value = folder.newValue || Core.DEFAULT_FOLDER;
+      elements["folder-input"].value = folder.newValue || state.automaticFolder;
       state.hasStoredFolder = Boolean(folder.newValue);
       changed = true;
     }
@@ -960,6 +947,7 @@
     state.siteKey = "";
     state.ignoredKeys.clear();
     ignoredKeysLoadedFor = "";
+    clearStreamStrip();
     elements["image-list"].replaceChildren();
     elements["page-label"].textContent = label;
     updateFilenameTemplateUi();
@@ -1297,6 +1285,8 @@
     state.showSelected = false;
     applySmartFiltersToControls({ ...state.smartFilters, photosOnly: false });
     handleSmartFilterChange();
+    // The button that was pressed is gone; go on with the first file it showed.
+    focusCollectionControl(elements["image-list"].querySelector("[data-focus-key]"));
   }
 
   // A tracker has its own Photos only setting, chosen in tracker setup.
@@ -1319,10 +1309,12 @@
 
   // The filters a tracker saved from here will use. A background check
   // applies Photos only to videos as well, so the manager's "Videos" view,
-  // where that filter does nothing, is saved without it.
+  // where that filter does nothing, is saved without it. So is a page whose
+  // tracker reads the site's own list of files: it has no icons to keep out.
   function trackerFiltersFromControls() {
     const filters = smartFiltersFromControls();
-    return filters.photosOnly && filters.mediaType === "video" && !editTrackerId && !createTrackerMode
+    return filters.photosOnly && !editTrackerId && !createTrackerMode &&
+      (filters.mediaType === "video" || Sites.trackedListing(state.pageUrl))
       ? Filters.normalizeFilters({ ...filters, photosOnly: false })
       : filters;
   }
@@ -1506,11 +1498,20 @@
         return button;
       }));
     }
-    const available = state.images.filter((image) => !isImageIgnored(image));
+    const counts = { all: 0, posts: 0, story: 0, highlights: 0 };
+    for (const image of state.images) {
+      if (isImageIgnored(image)) {
+        continue;
+      }
+      const types = new Set(normalizedInstagramCollections(image.instagramCollections).map((collection) => collection.type));
+      counts.all += 1;
+      counts.posts += Number(types.has("post"));
+      counts.story += Number(types.has("story"));
+      counts.highlights += Number(types.has("highlight"));
+    }
     INSTAGRAM_COLLECTION_TABS.forEach(([value, label], index) => {
       const button = container.children[index];
-      const count = available.filter((image) => matchesInstagramCollectionFilter(image, value)).length;
-      button.textContent = `${label} (${count.toLocaleString()})`;
+      button.textContent = `${label} (${counts[value].toLocaleString()})`;
       button.setAttribute("aria-pressed", String(state.instagramCollectionFilter === value));
     });
   }
@@ -1814,6 +1815,7 @@
     state.showSelected = false;
     state.smartFilters = smartFiltersFromControls();
     updateSmartFilterButton();
+    updateTrackerSiteNote();
     persistSmartFilters();
     resetGalleryPage();
   }
@@ -1866,14 +1868,29 @@
     if (!state.pageUrl || !state.images.length) {
       return false;
     }
-    const generation = ++downloadStatusGeneration;
-    const requestedPageUrl = state.pageUrl;
-    const asked = settings.all
+    let asked = settings.all
       ? state.images
       : state.images.filter((image) => !["downloaded", "new"].includes(image.downloadStatus));
     if (!asked.length) {
       return true;
     }
+    if (fullStatusLookup === downloadStatusGeneration) {
+      // This lookup replaces one for everything that has no answer yet.
+      asked = state.images;
+    }
+    const generation = ++downloadStatusGeneration;
+    fullStatusLookup = asked === state.images ? generation : -1;
+    try {
+      return await applyDownloadStatuses(asked, generation, settings.render);
+    } finally {
+      if (fullStatusLookup === generation) {
+        fullStatusLookup = -1;
+      }
+    }
+  }
+
+  async function applyDownloadStatuses(asked, generation, render) {
+    const requestedPageUrl = state.pageUrl;
     const requested = asked.map((image) => ({
       key: mediaIdentityKey(image),
       url: image.url,
@@ -1931,7 +1948,7 @@
         changed = state.selected.delete(image.url) || changed;
       }
     }
-    if (settings.render && changed) {
+    if (render && changed) {
       renderImages();
     }
     return true;
@@ -1964,7 +1981,7 @@
     if (
       areaName !== expectedArea ||
       !changes ||
-      (!changes["downloadLedger:v1"] && !changes["downloadQueueState:v1"]) ||
+      !["downloadLedger:v1", "downloadQueueState:v1", "downloadQueueChanges:v1"].some((key) => changes[key]) ||
       !state.pageUrl
     ) {
       return;
@@ -3172,7 +3189,9 @@
       } else {
         detail.textContent = state.images.length
           ? t("Try a different search or clear your filters to see more of your collection.")
-          : t("Scroll or expand the source page to load more images and videos; this collection updates automatically.");
+          : !state.liveCapture && !state.busy && galleryContext
+            ? t("Automatic live updates are off. To look for media again, open Page actions and choose “Clear collection and rescan…”.")
+            : t("Scroll or expand the source page to load more images and videos; this collection updates automatically.");
       }
       empty.append(title, detail);
       if (hiddenByPhotosOnly) {
@@ -3181,6 +3200,7 @@
         show.className = "secondary-button";
         show.textContent = tn(hiddenByPhotosOnly, "Show {count} hidden image", "Show {count} hidden images",
           { count: hiddenByPhotosOnly.toLocaleString() });
+        show.dataset.focusKey = "show-hidden";
         show.addEventListener("click", showPhotosOnlyHidden);
         empty.appendChild(show);
       }
@@ -3189,12 +3209,22 @@
         reset.type = "button";
         reset.className = "secondary-button";
         reset.textContent = t("Clear filters");
+        reset.dataset.focusKey = "clear-filters";
         reset.addEventListener("click", resetMediaFilters);
         empty.appendChild(reset);
       }
-      elements["image-list"].replaceChildren(empty);
+      // The same text stays the same node: a live update must not take the
+      // focus or a click from its buttons.
+      empty.anydownloadText = Array.from(empty.children, (node) => node.textContent).join("\n");
+      const shown = elements["image-list"].children;
+      if (shown.length !== 1 || shown[0].anydownloadText !== empty.anydownloadText) {
+        elements["image-list"].replaceChildren(empty);
+      }
       updateSummary(visible);
-      if (focusedKey) focusCollectionControl();
+      if (focusedKey) {
+        focusCollectionControl(Array.from(elements["image-list"].querySelectorAll("[data-focus-key]"))
+          .find((node) => node.dataset.focusKey === focusedKey));
+      }
       return;
     }
 
@@ -3221,51 +3251,6 @@
     }
   }
 
-  // When the first of these Bunkr links stops working (the `ex` value the
-  // signing service added), or 0 when one of them carries none.
-  function bunkrLinksValidUntil(images) {
-    let earliest = Infinity;
-    for (const image of images) {
-      let expires = NaN;
-      try {
-        expires = Number(new URL(image.url).searchParams.get("ex")) * 1000;
-      } catch (_error) {
-        expires = NaN;
-      }
-      if (!Number.isFinite(expires) || expires <= 0) {
-        return 0;
-      }
-      earliest = Math.min(earliest, expires);
-    }
-    return Number.isFinite(earliest) ? earliest : 0;
-  }
-
-  // The page kinds scanPage hands to their own collector.
-  function siteCollectorName(url) {
-    const value = String(url || "");
-    try {
-      if (Instagram && typeof Instagram.isInstagramUrl === "function" && Instagram.isInstagramUrl(value)) {
-        return "Instagram";
-      }
-      if (FapFolder && typeof FapFolder.isSupportedUrl === "function" && FapFolder.isSupportedUrl(value)) {
-        return "FapFolder";
-      }
-      if (Bunkr && typeof Bunkr.isSupportedUrl === "function" && Bunkr.isSupportedUrl(value)) {
-        return "Bunkr";
-      }
-      if (Picazor && typeof Picazor.isSupportedUrl === "function" && Picazor.isSupportedUrl(value)) {
-        return "Picazor";
-      }
-      if (YouTube && typeof YouTube.isYouTubeUrl === "function" && YouTube.isYouTubeUrl(value) &&
-        YOUTUBE_VIDEO_URL.test(value)) {
-        return "YouTube";
-      }
-    } catch (_error) {
-      return "";
-    }
-    return /^https:\/\/web\.telegram\.org\//i.test(value) ? "Telegram" : "";
-  }
-
   // Why Load entire page cannot start right now, or "" when it can. Only one
   // long scan runs at a time: on a page with its own collector every scan
   // step would start that collector's long run inside this one.
@@ -3279,7 +3264,7 @@
     if (!state.siteKey || !galleryContext || !Number.isInteger(state.sourceTabId)) {
       return t("Open AnyDownload on a normal web page to load all of it.");
     }
-    const collector = siteCollectorName(state.pageUrl);
+    const collector = Sites.nameForUrl(state.pageUrl);
     if (collector) {
       return t("Not available on this page: AnyDownload collects it with its own {collector} collector.", { collector });
     }
@@ -3607,6 +3592,7 @@
     if (!context || state.busy || galleryCollection) {
       return;
     }
+    const live = state.liveCapture;
     stopLiveCapture();
     const records = state.images.map(savedRecord).filter(Boolean);
     const explicitRedownloads = new Set(state.explicitRedownloads);
@@ -3623,7 +3609,7 @@
       }
       if (galleryContext === context) {
         applySavedGallery(result.gallery);
-        clearedGallery = { context, epoch: result.gallery.epoch, records, explicitRedownloads };
+        clearedGallery = { context, epoch: result.gallery.epoch, records, explicitRedownloads, live };
         closeMediaFilters();
         setNotice(t("Saved media for {host} cleared. Downloaded files and history are kept.", { host: hostLabel(context.siteKey) }));
         return true;
@@ -3647,10 +3633,17 @@
     const cleared = await clearSiteGallery({ refresh: true });
     if (!cleared || galleryContext !== context || state.sourceTabId !== sourceTabId || state.pageUrl !== pageUrl) return;
 
+    const undo = clearedGallery;
     state.explicitRedownloads.clear();
     resetCollectionView();
     const generation = sourcePageGeneration;
     const scanned = await scanPage({ pinnedSource: true });
+    if (!scanned && undo.records.length && galleryContext && galleryContext.siteKey === undo.context.siteKey &&
+      galleryContext.incognito === undo.context.incognito && galleryContext.epoch === undo.epoch) {
+      // Nothing took the place of the cleared collection, so offer it back.
+      clearedGallery = { ...undo, context: galleryContext };
+      updateGalleryControls();
+    }
     if (scanned && generation === sourcePageGeneration) {
       if (!state.scanWarnings.length) {
         setNotice(tn(state.images.length,
@@ -3665,6 +3658,7 @@
   async function undoClearSiteGallery() {
     const undo = clearedGallery;
     if (!undo || state.busy || galleryCollection || undo.context !== galleryContext || undo.epoch !== galleryContext.epoch) return;
+    let restored = false;
     state.busy = true;
     updateSummary();
     try {
@@ -3681,6 +3675,7 @@
       state.explicitRedownloads = new Set(undo.explicitRedownloads);
       applySavedGallery(result.gallery);
       clearedGallery = null;
+      restored = true;
       setNotice(t("Website collection and selections restored."), "success");
     } catch (error) {
       setNotice(error.message || String(error), "error");
@@ -3688,6 +3683,9 @@
       state.busy = false;
       renderImages();
       elements["selected-label"].focus({ preventScroll: true });
+    }
+    if (restored && undo.live) {
+      await startLiveCapture({ skipInitialScan: true, quiet: true });
     }
   }
 
@@ -4177,77 +4175,6 @@
     }
   }
 
-  function instagramNetworkScopeKey(tab) {
-    const routeKey = Instagram && typeof Instagram.routeKeyForUrl === "function"
-      ? Instagram.routeKeyForUrl(tab.url)
-      : "";
-    return `${tab.incognito ? "private" : "normal"}:${routeKey || String(tab.url || "")}`;
-  }
-
-  function claimInstagramNetwork(tab, automatic, now) {
-    const key = instagramNetworkScopeKey(tab);
-    const collectedAt = instagramNetworkScopes.get(key) || 0;
-    if (automatic && (now < instagramRateLimitedUntil ||
-      collectedAt && now - collectedAt < INSTAGRAM_AUTOMATIC_NETWORK_MS)) {
-      return "";
-    }
-    instagramNetworkScopes.delete(key);
-    instagramNetworkScopes.set(key, now);
-    while (instagramNetworkScopes.size > MAX_INSTAGRAM_NETWORK_SCOPES) {
-      instagramNetworkScopes.delete(instagramNetworkScopes.keys().next().value);
-    }
-    return key;
-  }
-
-  function noteInstagramFailure(failure, now) {
-    if (!failure || failure.code !== "rate_limited") {
-      return;
-    }
-    const retryAfterMs = Math.min(3600, Math.max(0, Number(failure.retryAfterSeconds) || 0)) * 1000;
-    instagramRateLimitedUntil = now + Math.max(INSTAGRAM_RATE_LIMIT_COOLDOWN_MS, retryAfterMs);
-  }
-
-  function wholeCount(value) {
-    return Math.max(0, Number(value) || 0);
-  }
-
-  function filesText(count) {
-    const value = wholeCount(count);
-    return tn(value, "{count} file", "{count} files", { count: value.toLocaleString() });
-  }
-
-  function fromPostsText(count) {
-    const value = wholeCount(count);
-    return tn(value, "from {count} post", "from {count} posts", { count: value.toLocaleString() });
-  }
-
-  function instagramResultSummary(run) {
-    if (!run || !run.network || !run.found) {
-      return "";
-    }
-    const files = filesText(run.found);
-    const posts = run.profile && Number(run.profile.posts) > 0 ? fromPostsText(run.profile.posts) : "";
-    if (run.failure) {
-      return posts
-        ? t("Kept {files} {posts} collected before Instagram stopped the requests.", { files, posts })
-        : t("Kept {files} collected before Instagram stopped the requests.", { files });
-    }
-    return posts ? t("Collected {files} {posts}.", { files, posts }) : t("Collected {files}.", { files });
-  }
-
-  // True when a scan of `url` runs only the ordinary page collector: no site
-  // adapter, no Telegram page, no Instagram collection run.
-  function genericCollectorPage(url, settings) {
-    const value = String(url || "");
-    return !settings.instagramCollections &&
-      !(Instagram && typeof Instagram.isInstagramUrl === "function" && Instagram.isInstagramUrl(value)) &&
-      !(FapFolder && typeof FapFolder.isSupportedUrl === "function" && FapFolder.isSupportedUrl(value)) &&
-      !(Bunkr && typeof Bunkr.isSupportedUrl === "function" && Bunkr.isSupportedUrl(value)) &&
-      !(Picazor && typeof Picazor.isSupportedUrl === "function" && Picazor.isSupportedUrl(value)) &&
-      !(YouTube && typeof YouTube.isYouTubeUrl === "function" && YouTube.isYouTubeUrl(value)) &&
-      !/^https:\/\/web\.telegram\.org\//i.test(value);
-  }
-
   // Runs the ordinary page collector in every frame, or in the main frame
   // when frames cannot be inspected. Resolves with { results,
   // usedFrameFallback } or { error }, never rejects.
@@ -4309,7 +4236,7 @@
     let previousInstagramCollectionMode = state.instagramCollectionMode;
     let scanTab = null;
     let succeeded = false;
-    let instagramClaimKey = "";
+    let siteRun = null;
     state.liveScanning = Boolean(settings.live);
     state.busy = true;
     if (!settings.preserveSelection && !state.images.length) {
@@ -4331,7 +4258,9 @@
       }
       // An ordinary page's collector does not depend on the saved gallery, so
       // it runs while the gallery is read.
-      const earlyCollection = genericCollectorPage(tab.url, settings) ? startPageCollector(tab.id) : null;
+      const earlyCollection = !settings.instagramCollections && !Sites.forUrl(tab.url)
+        ? startPageCollector(tab.id)
+        : null;
       await restoreSiteGallery(tab, settings, scanSourceGeneration);
       if (!scanSourceStillCurrent(settings, scanSourceGeneration)) {
         return false;
@@ -4348,7 +4277,7 @@
       setIncognitoContext(tab.incognito);
       state.sourceWindowId = Number.isInteger(tab.windowId) ? tab.windowId : null;
 
-      // Long collector runs (an Instagram account history, FapFolder posts)
+      // Long collector runs (an Instagram account history, a Bunkr album)
       // show their results while they work and can be stopped early.
       const progressContext = {
         settings,
@@ -4391,368 +4320,13 @@
           warnings: warning ? [warning] : []
         }
       }] : null;
-      let collectorStopped = false;
 
-      let injectionResults = null;
+      // Websites with a collector of their own (shared/sites.js).
+      siteRun = await SiteCollectors.collect({ tab, settings, previousImages, runWithProgress, partialResults });
+      const instagramRun = siteRun.instagram;
+      let injectionResults = siteRun.results;
       let usedFrameFallback = false;
-      let instagramWarning = "";
-      let instagramCollectionSucceeded = false;
-      let instagramProfileCollection = null;
-      const instagramRun = { network: false, found: 0, profile: null, failure: null };
       let preservedInstagramFallback = false;
-      let fapFolderWarning = "";
-      let fapFolderCollectionSucceeded = false;
-      const bunkrWarnings = [];
-      let bunkrCollectionSucceeded = false;
-      const picazorWarnings = [];
-      let picazorCollectionSucceeded = false;
-      let youtubeWarning = "";
-      let youtubeCollectionSucceeded = false;
-      const instagramPage = Boolean(
-        Instagram &&
-        typeof Instagram.isInstagramUrl === "function" &&
-        typeof collectInstagramMediaFromPage === "function" &&
-        Instagram.isInstagramUrl(tab.url)
-      );
-      const fapFolderPage = Boolean(
-        !instagramPage &&
-        FapFolder &&
-        typeof FapFolder.isSupportedUrl === "function" &&
-        typeof collectFapFolderMediaFromPage === "function" &&
-        FapFolder.isSupportedUrl(tab.url)
-      );
-      const bunkrPage = Boolean(
-        !instagramPage &&
-        !fapFolderPage &&
-        Bunkr &&
-        typeof Bunkr.isSupportedUrl === "function" &&
-        typeof collectBunkrMediaFromPage === "function" &&
-        Bunkr.isSupportedUrl(tab.url)
-      );
-      const picazorPage = Boolean(
-        !instagramPage &&
-        !fapFolderPage &&
-        !bunkrPage &&
-        Picazor &&
-        typeof Picazor.isSupportedUrl === "function" &&
-        typeof collectPicazorMediaFromPage === "function" &&
-        Picazor.isSupportedUrl(tab.url)
-      );
-
-      if (instagramPage) {
-        const automaticScan = !settings.instagramCollections &&
-          Boolean(settings.live || settings.sidebarFollow || settings.automatic);
-        instagramClaimKey = claimInstagramNetwork(tab, automaticScan, Date.now());
-        // Without network access the run only adds what the page already shows.
-        instagramRun.network = Boolean(instagramClaimKey);
-        if (instagramRun.network && settings.instagramCollections) {
-          elements["page-label"].textContent = t("Collecting Instagram stories and highlights…");
-        } else if (instagramRun.network && Instagram.canCollectRelated(tab.url)) {
-          elements["page-label"].textContent = t("Collecting all profile posts, carousel slides, and reels…");
-        }
-        try {
-          const instagramOptions = {
-            includeProfilePosts: !settings.instagramCollections,
-            includeStories: Boolean(settings.instagramCollections),
-            includeHighlights: Boolean(settings.instagramCollections),
-            allowNetwork: instagramRun.network,
-            maxItems: MAX_DISCOVERED_IMAGES,
-            maxDocuments: settings.instagramCollections ? 32 : 512,
-            maxDocumentBytes: 4000000,
-            maxTotalDocumentBytes: 32000000,
-            maxPayloadLength: Core.MAX_BATCH_TOTAL_URL_LENGTH
-          };
-          // A network run can take minutes; a page-only run returns at once.
-          const instagramResults = instagramRun.network
-            ? await runWithProgress({ world: "MAIN", func: collectInstagramMediaFromPage, options: instagramOptions })
-            : await browser.scripting.executeScript({
-              target: { tabId: tab.id },
-              world: "MAIN",
-              func: collectInstagramMediaFromPage,
-              args: [instagramOptions]
-            });
-          const firstInstagramResult = instagramResults && instagramResults[0];
-          const instagramResult = firstInstagramResult && firstInstagramResult.result;
-          if (instagramResult && instagramResult.handled && Array.isArray(instagramResult.images)) {
-            injectionResults = instagramResults;
-            collectorStopped = instagramResult.stopped === true;
-            instagramCollectionSucceeded = Boolean(settings.instagramCollections);
-            instagramProfileCollection = instagramResult.profileCollection;
-            instagramRun.found = instagramResult.images.length;
-            instagramRun.profile = instagramResult.profileCollection || null;
-            instagramRun.failure = instagramResult.failure && typeof instagramResult.failure === "object"
-              ? instagramResult.failure
-              : null;
-            noteInstagramFailure(instagramRun.failure, Date.now());
-          } else {
-            // Firefox reports a script that threw as { error } instead of rejecting.
-            const injected = firstInstagramResult && firstInstagramResult.error;
-            // Firefox stack frames read "functionName@url:line:column"; keep the first one.
-            const frame = injected && typeof injected.stack === "string"
-              ? (injected.stack.split("\n").find(Boolean) || "").replace(/@.*?(:\d+:\d+)$/, "$1")
-              : "";
-            const injectedMessage = injected ? localize(String(injected.message || injected)) : "";
-            const detail = injected
-              ? (frame ? t("{message} at {frame}", { message: injectedMessage, frame }) : injectedMessage).slice(0, 300)
-              : !firstInstagramResult ? t("Firefox did not run the collector in this tab.") : "";
-            if (injected) console.error("AnyDownload Instagram collector failed.", injected);
-            if (settings.instagramCollections) {
-              instagramWarning = detail
-                ? t("Instagram stories and highlights could not be collected; the existing results were kept. ({detail})", { detail })
-                : t("Instagram stories and highlights could not be collected; the existing results were kept.");
-            } else if (detail) {
-              instagramWarning = t("Instagram collection stopped with an error. Reload the Instagram tab and scan again. ({detail})", { detail });
-            }
-            injectionResults = partialResults(instagramWarning);
-            if (injectionResults) instagramWarning = "";
-          }
-        } catch (error) {
-          instagramWarning = settings.instagramCollections
-            ? t("Instagram stories and highlights could not be collected; the existing results were kept. ({detail})", { detail: errorText(error) })
-            : t("Instagram-specific collection was unavailable. ({detail})", { detail: errorText(error) });
-          injectionResults = partialResults(instagramWarning);
-          if (injectionResults) instagramWarning = "";
-        }
-      }
-
-      const instagramRouteKey = instagramPage &&
-        Instagram && typeof Instagram.routeKeyForUrl === "function"
-        ? Instagram.routeKeyForUrl(tab.url)
-        : "";
-      if (instagramRouteKey && !settings.instagramCollections && !injectionResults) {
-        injectionResults = [{
-          frameId: 0,
-          result: {
-            handled: true,
-            pageUrl: tab.url,
-            pageTitle: String(tab.title || "Instagram"),
-            embeddedFrameCount: 0,
-            images: [],
-            warnings: [
-              instagramWarning ||
-              t("Instagram did not expose media for this exact route to the current browser session.")
-            ]
-          }
-        }];
-        instagramWarning = "";
-      }
-
-      if (fapFolderPage && !injectionResults) {
-        elements["page-label"].textContent = t("Inspecting FapFolder video posts…");
-        try {
-          const fapFolderResults = await runWithProgress({
-            func: collectFapFolderMediaFromPage,
-            options: {
-              maxItems: MAX_DISCOVERED_IMAGES,
-              maxPosts: 64,
-              maxConcurrency: 3,
-              maxDocumentBytes: 2000000,
-              maxTotalDocumentBytes: 16000000,
-              maxPayloadLength: Core.MAX_BATCH_TOTAL_URL_LENGTH,
-              requestTimeoutMs: 8000
-            }
-          });
-          const fapFolderResult = fapFolderResults && fapFolderResults[0] &&
-            fapFolderResults[0].result;
-          if (fapFolderResult && fapFolderResult.handled && Array.isArray(fapFolderResult.images)) {
-            injectionResults = fapFolderResults;
-            collectorStopped = fapFolderResult.stopped === true;
-            fapFolderCollectionSucceeded = fapFolderResult.images.some((image) =>
-              image && image.mediaType === "video"
-            );
-          } else {
-            injectionResults = partialResults(t("FapFolder post inspection stopped early; the videos found so far were kept."));
-          }
-        } catch (error) {
-          injectionResults = partialResults(t("FapFolder post inspection stopped early; the videos found so far were kept. ({detail})", { detail: errorText(error) }));
-          if (!injectionResults) {
-            fapFolderWarning = t("FapFolder post inspection was unavailable; the visible page was scanned instead. ({detail})", { detail: errorText(error) });
-          }
-        }
-      }
-
-      // Each Bunkr file costs a lookup and a signing request, so automatic
-      // rescans of the album resolved last reuse its files until their signed
-      // links come close to expiring.
-      const bunkrRouteKey = bunkrPage && typeof Bunkr.routeKeyForUrl === "function"
-        ? Bunkr.routeKeyForUrl(tab.url)
-        : "";
-      if (bunkrPage && settings.live && bunkrRouteKey && bunkrRouteKey === bunkrCollectedRouteKey) {
-        const reusable = previousImages.filter((image) => image && image.sourceProvider === "bunkr");
-        if (reusable.length && bunkrLinksValidUntil(reusable) - Date.now() > BUNKR_REUSE_MIN_VALIDITY_MS) {
-          injectionResults = [{
-            frameId: 0,
-            result: {
-              handled: true,
-              pageUrl: tab.url,
-              pageTitle: state.pageTitle || String(tab.title || ""),
-              embeddedFrameCount: 0,
-              images: reusable,
-              warnings: state.scanWarnings
-            }
-          }];
-        }
-      }
-
-      // Bunkr pages show thumbnails; the full files are resolved and signed
-      // through the site's own download service.
-      if (bunkrPage && !injectionResults) {
-        elements["page-label"].textContent = t("Finding full-size Bunkr files…");
-        try {
-          const bunkrResults = await runWithProgress({
-            func: collectBunkrMediaFromPage,
-            options: {
-              maxItems: MAX_DISCOVERED_IMAGES,
-              maxConcurrency: 6,
-              maxDocumentBytes: 8000000,
-              maxPayloadLength: Core.MAX_BATCH_TOTAL_URL_LENGTH,
-              requestTimeoutMs: 10000
-            }
-          });
-          const bunkrResult = bunkrResults && bunkrResults[0] && bunkrResults[0].result;
-          if (bunkrResult && bunkrResult.handled && Array.isArray(bunkrResult.images)) {
-            injectionResults = bunkrResults;
-            collectorStopped = bunkrResult.stopped === true;
-            bunkrCollectionSucceeded = bunkrResult.images.length > 0;
-            bunkrCollectedRouteKey = bunkrCollectionSucceeded ? bunkrRouteKey : "";
-          } else {
-            injectionResults = partialResults(t("Bunkr file lookup stopped early; the files found so far were kept."));
-            // The visible page is scanned next; the collector says why.
-            if (!injectionResults && bunkrResult && Array.isArray(bunkrResult.warnings)) {
-              bunkrWarnings.push(...bunkrResult.warnings.slice(0, 4).map((warning) => String(warning).slice(0, 500)));
-            }
-          }
-        } catch (error) {
-          injectionResults = partialResults(t("Bunkr file lookup stopped early; the files found so far were kept. ({detail})", { detail: errorText(error) }));
-          if (!injectionResults) {
-            bunkrWarnings.push(t("Bunkr file lookup was unavailable; the visible page was scanned instead. ({detail})", { detail: errorText(error) }));
-          }
-        }
-      }
-
-      // A Picazor creator lists its files 24 to a page as thumbnails. The
-      // collector reads every page of the listing and names the originals.
-      // Automatic rescans of the same listing (its other pages included)
-      // keep what the last run found; an explicit scan reads it again.
-      const picazorRouteKey = picazorPage && typeof Picazor.routeKeyForUrl === "function"
-        ? Picazor.routeKeyForUrl(tab.url)
-        : "";
-      if (picazorPage && settings.live && picazorRouteKey && picazorRouteKey === picazorCollectedRouteKey) {
-        const reusable = previousImages.filter((image) => image && image.sourceProvider === "picazor");
-        if (reusable.length) {
-          injectionResults = [{
-            frameId: 0,
-            result: {
-              handled: true,
-              pageUrl: tab.url,
-              pageTitle: state.pageTitle || String(tab.title || ""),
-              embeddedFrameCount: 0,
-              images: reusable,
-              warnings: state.scanWarnings
-            }
-          }];
-        }
-      }
-      if (picazorPage && !injectionResults) {
-        elements["page-label"].textContent = t("Reading every Picazor page…");
-        try {
-          const picazorResults = await runWithProgress({
-            func: collectPicazorMediaFromPage,
-            options: {
-              maxItems: MAX_DISCOVERED_IMAGES,
-              maxPages: 300,
-              maxConcurrency: 4,
-              maxDocumentBytes: 4000000,
-              maxPayloadLength: Core.MAX_BATCH_TOTAL_URL_LENGTH,
-              requestTimeoutMs: 15000
-            }
-          });
-          const picazorResult = picazorResults && picazorResults[0] && picazorResults[0].result;
-          if (picazorResult && picazorResult.handled && Array.isArray(picazorResult.images)) {
-            injectionResults = picazorResults;
-            collectorStopped = picazorResult.stopped === true;
-            picazorCollectionSucceeded = picazorResult.images.length > 0;
-            picazorCollectedRouteKey = picazorCollectionSucceeded ? picazorRouteKey : "";
-          } else {
-            // Not a page of files: the visible page is scanned as usual.
-            injectionResults = partialResults(t("Picazor page reading stopped early; the files found so far were kept."));
-          }
-        } catch (error) {
-          injectionResults = partialResults(t("Picazor page reading stopped early; the files found so far were kept. ({detail})", { detail: errorText(error) }));
-          if (!injectionResults) {
-            picazorWarnings.push(t("Picazor pages could not be read; the visible page was scanned instead. ({detail})", { detail: errorText(error) }));
-          }
-        }
-      }
-
-      const youtubePage = Boolean(
-        !instagramPage &&
-        !fapFolderPage &&
-        !bunkrPage &&
-        !picazorPage &&
-        YouTube &&
-        typeof YouTube.isYouTubeUrl === "function" &&
-        typeof collectYouTubeMediaFromPage === "function" &&
-        YouTube.isYouTubeUrl(tab.url) &&
-        YOUTUBE_VIDEO_URL.test(String(tab.url || ""))
-      );
-
-      const youtubeVideoIdMatch = String(tab.url || "").match(
-        /(?:[?&]v=|\/(?:embed|live|shorts|v)\/|youtu\.be\/)([A-Za-z0-9_-]{11})(?:[/?&#]|$)/i
-      );
-      const youtubeVideoId = youtubeVideoIdMatch ? youtubeVideoIdMatch[1] : "";
-      const reusableYouTubeResults = Boolean(
-        youtubePage &&
-        settings.live &&
-        youtubeVideoId &&
-        previousImages.some((image) =>
-          image && image.sourceProvider === "youtube" && image.videoId === youtubeVideoId
-        )
-      );
-      if (reusableYouTubeResults) {
-        injectionResults = [{
-          frameId: 0,
-          result: {
-            handled: true,
-            pageUrl: tab.url,
-            pageTitle: state.pageTitle || String(tab.title || ""),
-            embeddedFrameCount: 0,
-            images: previousImages.filter((image) => image && image.sourceProvider === "youtube"),
-            warnings: state.scanWarnings
-          }
-        }];
-        youtubeCollectionSucceeded = true;
-      }
-
-      if (youtubePage && !injectionResults) {
-        elements["page-label"].textContent = t("Resolving a direct YouTube video file…");
-        try {
-          const youtubeResults = await browser.scripting.executeScript({
-            target: { tabId: tab.id },
-            func: collectYouTubeMediaFromPage,
-            args: [{
-              includeVideoOnly: false,
-              maxFormats: 24,
-              maxPayloadLength: Core.MAX_BATCH_TOTAL_URL_LENGTH,
-              maxResponses: 8,
-              maxScripts: 160,
-              maxScriptBytes: 4000000,
-              maxTotalScriptBytes: 12000000,
-              maxResponseBytes: 8000000,
-              requestTimeoutMs: 8000
-            }]
-          });
-          const youtubeResult = youtubeResults && youtubeResults[0] && youtubeResults[0].result;
-          if (youtubeResult && youtubeResult.handled && Array.isArray(youtubeResult.images)) {
-            injectionResults = youtubeResults;
-            youtubeCollectionSucceeded = youtubeResult.images.some((image) =>
-              image && image.mediaType === "video"
-            );
-          }
-        } catch (error) {
-          youtubeWarning = t("YouTube-specific collection was unavailable; the visible page was scanned instead. ({detail})", { detail: errorText(error) });
-        }
-      }
 
       if (settings.instagramCollections && !injectionResults) {
         const previousMatchesTab = previousPageScopeKey &&
@@ -4768,13 +4342,6 @@
           }
         }];
         preservedInstagramFallback = previousMatchesTab;
-      }
-
-      if (!injectionResults && Telegram && /^https:\/\/web\.telegram\.org\/k\//i.test(tab.url)) {
-        injectionResults = await browser.scripting.executeScript({
-          target: { tabId: tab.id }, world: "MAIN", func: Telegram.pageMedia,
-          args: [{ expectedPage: tab.url }]
-        });
       }
 
       if (!injectionResults) {
@@ -4796,17 +4363,9 @@
       if (usedFrameFallback) {
         merged.warnings.push(t("Some embedded frames could not be inspected; the main page was scanned."));
       }
-      if (instagramWarning) {
-        merged.warnings.push(instagramWarning);
-      }
-      if (fapFolderWarning) {
-        merged.warnings.push(fapFolderWarning);
-      }
-      merged.warnings.push(...bunkrWarnings);
-      merged.warnings.push(...picazorWarnings);
-      if (youtubeWarning) {
-        merged.warnings.push(youtubeWarning);
-      }
+      merged.warnings.push(...siteRun.warnings);
+      // What this scan found, before the collection's earlier media join it.
+      const foundOnPage = merged.images.length;
 
       const nextSiteKey = Core.siteKeyForUrl(merged.page.pageUrl);
       const nextPageScopeKey = pageScopeKeyForUrl(merged.page.pageUrl);
@@ -4850,7 +4409,7 @@
           maxPayloadLength: Core.MAX_BATCH_TOTAL_URL_LENGTH,
           // A page-only Instagram refresh sees grid covers and thumbnails;
           // it must not replace slides and videos resolved by the network run.
-          preferExisting: instagramPage && !instagramRun.network
+          preferExisting: instagramRun.page && !instagramRun.network
         });
         if (accumulated.trimmed) {
           merged.warnings.push(t("Automatic live updates reached the {count}-item or 2 MB safety limit.",
@@ -4883,7 +4442,7 @@
       state.pageTitle = merged.page.pageTitle || "";
       state.pageUrl = merged.page.pageUrl || "";
       state.instagramCollectionMode = Boolean(
-        instagramCollectionSucceeded ||
+        instagramRun.collections ||
         (preserveThisPage && previousInstagramCollectionMode) ||
         (settings.instagramCollections && preservedInstagramFallback && previousInstagramCollectionMode)
       );
@@ -4901,15 +4460,18 @@
         merged.warnings.push(t("Completed-download status is temporarily unavailable: {error}", { error: errorText(error) }));
       }
 
-      if (!state.hasStoredFolder) {
-        const safeHost = Core.sanitizePathSegment(hostname, "page");
-        elements["folder-input"].value = `${Core.DEFAULT_FOLDER}/${safeHost}`;
+      const automaticFolder = `${Core.DEFAULT_FOLDER}/${Core.sanitizePathSegment(hostname, "page")}`;
+      // A folder that is being typed is left alone.
+      if (!state.hasStoredFolder && ["", state.automaticFolder].includes(elements["folder-input"].value.trim())) {
+        elements["folder-input"].value = automaticFolder;
       }
+      state.automaticFolder = automaticFolder;
 
       const addedCount = preserveThisPage
         ? merged.images.filter((image) => !previousByIdentity.has(mediaIdentityKey(image))).length
         : 0;
-      const instagramSummary = instagramResultSummary(instagramRun);
+      const instagramSummary = SiteCollectors.instagramSummary(siteRun);
+      const instagramHistory = SiteCollectors.instagramHistoryNotice(siteRun);
       // Collector warnings arrive in English and are joined into one notice,
       // so each one is translated on its own first.
       // A stream the collector left out is offered by the strip above the
@@ -4917,27 +4479,29 @@
       const warnings = merged.warnings
         .filter((warning) => !(globalThis.AnyDownloadStreamLauncher && STREAM_SKIPPED_WARNING.test(warning)))
         .map((warning) => localize(warning));
-      const foundCount = { count: merged.images.length.toLocaleString() };
+      const foundCount = { count: foundOnPage.toLocaleString() };
       if (instagramRun.failure) {
         setNotice(
           [...warnings, instagramSummary].filter(Boolean).join(" "),
           instagramRun.found ? "warning" : "error"
         );
-      } else if (collectorStopped) {
+      } else if (siteRun.stopped) {
         setNotice(
-          [tn(merged.images.length,
+          [tn(foundOnPage,
             "Stopped scanning. Kept {count} media item found so far.",
             "Stopped scanning. Kept {count} media items found so far.", foundCount), ...warnings].join(" "),
           warnings.length ? "warning" : "success"
         );
       } else if (warnings.length) {
-        setNotice([instagramSummary, ...warnings].filter(Boolean).join(" "), "warning");
-      } else if (instagramProfileCollection && instagramProfileCollection.complete) {
-        setNotice(
-          t("Collected the account’s full post and reels history: {files} {posts}, including carousel slides.",
-            { files: filesText(instagramRun.found), posts: fromPostsText(instagramProfileCollection.posts) }),
-          "success"
-        );
+        // An automatic update that has nothing new to say must not bring back
+        // a warning that was dismissed or replaced by another message.
+        const text = [instagramSummary, ...warnings].filter(Boolean).join(" ");
+        if (!settings.live || text !== scanWarningNotice) {
+          setNotice(text, "warning");
+        }
+        scanWarningNotice = text;
+      } else if (instagramHistory) {
+        setNotice(instagramHistory, "success");
       } else if (settings.live && addedCount && !galleryCollection) {
         // Load entire page reports its progress in the status line instead.
         setNotice(
@@ -4947,39 +4511,15 @@
             { count: addedCount.toLocaleString() }),
           "success"
         );
-      } else if (instagramCollectionSucceeded && merged.images.length && !merged.warnings.length) {
+      } else if (instagramRun.collections && merged.images.length && !merged.warnings.length) {
         setNotice(
           t("Collected the active story and available highlights with the current Instagram session."),
           "success"
         );
-      } else if (fapFolderCollectionSucceeded && !merged.warnings.length) {
-        setNotice(
-          tn(merged.images.length,
-            "Found {count} direct video file inside the loaded FapFolder posts.",
-            "Found {count} direct video files inside the loaded FapFolder posts.", foundCount),
-          "success"
-        );
-      } else if (bunkrCollectionSucceeded && !merged.warnings.length) {
-        setNotice(
-          tn(merged.images.length,
-            "Found {count} full-size Bunkr file.",
-            "Found {count} full-size Bunkr files.", foundCount),
-          "success"
-        );
-      } else if (picazorCollectionSucceeded && !merged.warnings.length) {
-        setNotice(
-          tn(merged.images.length,
-            "Found {count} full-size file on every Picazor page.",
-            "Found {count} full-size files on every Picazor page.", foundCount),
-          "success"
-        );
-      } else if (youtubeCollectionSucceeded && !merged.warnings.length) {
-        setNotice(
-          tn(merged.images.length,
-            "Found {count} complete YouTube video file with audio.",
-            "Found {count} complete YouTube video files with audio.", foundCount),
-          "success"
-        );
+      } else if (settings.live) {
+        // Nothing new: whatever the notice says stays.
+      } else if (siteRun.foundNotice && !merged.warnings.length) {
+        setNotice(siteRun.foundNotice(foundOnPage, foundCount), "success");
       } else if (!merged.images.length) {
         setNotice(t("No downloadable media is currently exposed on this page. Automatic live updates will keep watching for it."));
       }
@@ -5005,6 +4545,9 @@
         state.instagramCollectionMode = false;
         updateInstagramCollectionFilterUi();
         elements["page-label"].textContent = t("This page cannot be scanned");
+      } else if (state.pageUrl) {
+        // The label may still say what the failed scan was doing.
+        elements["page-label"].textContent = displayPageTitle(state.pageTitle || hostFromUrl(state.pageUrl), state.pageUrl);
       }
       const message = errorText(error);
       if (sidebarMode && scanTab && !isNormalSidebarTab(scanTab)) {
@@ -5024,10 +4567,8 @@
         setNotice(`${guidance} (${message})`, "error");
       }
     } finally {
-      if (!succeeded && instagramClaimKey) {
-        // A discarded run did not reach the gallery; let the next automatic
-        // scan of this route collect it again.
-        instagramNetworkScopes.delete(instagramClaimKey);
+      if (!succeeded) {
+        SiteCollectors.discard(siteRun);
       }
       state.liveScanning = false;
       state.busy = false;
@@ -5051,14 +4592,16 @@
 
   async function requestDownloads(images, options) {
     const settings = Object.assign({ allowRedownload: false }, options || {});
-    images = images.filter((image) => {
+    const redownloads = new Set(state.explicitRedownloads);
+    const downloadable = (image) => {
       const status = downloadStatusFor(image);
       const redownloadAllowed = settings.allowRedownload ||
-        Boolean(image.downloadFingerprint) && state.explicitRedownloads.has(image.downloadFingerprint);
+        Boolean(image.downloadFingerprint) && redownloads.has(image.downloadFingerprint);
       return status !== "queued" &&
         (status !== "downloaded" || redownloadAllowed) &&
         !isImageIgnored(image);
-    });
+    };
+    images = images.filter(downloadable);
     if (state.busy || !images.length) {
       if (!state.busy) {
         setNotice(t("No downloadable media files are selected."), "error");
@@ -5077,6 +4620,18 @@
       return;
     }
 
+    // Everything the click decides is taken now: the source tab may open
+    // another page while Firefox asks for access or a setting is saved.
+    const source = { incognito: state.incognito, pageTitle: state.pageTitle, pageUrl: state.pageUrl };
+    const askForSingle = elements["ask-single-input"].checked;
+    const storedSettings = {
+      askForSingle,
+      includeBackgrounds: elements["backgrounds-input"].checked,
+      filenameTemplate: template.value,
+      ...folderSettings(folder.value)
+    };
+    const renderedItems = new Map(renderedDownloadItems(images, template.value).map((item, index) => [images[index], item]));
+
     let youtubePermissionPromise = Promise.resolve(true);
     let youtubeAnswer = holdUntilGranted([]);
     if (images.some((image) => image && image.sourceProvider === "youtube")) {
@@ -5086,8 +4641,8 @@
       }
       try {
         youtubeAnswer = holdUntilGranted(["https://www.youtube.com/*"], () => ({
-          kind: "queue", folder: folder.value, saveAs: elements["ask-single-input"].checked && images.length === 1,
-          pageTitle: state.pageTitle, pageUrl: state.pageUrl, items: renderedDownloadItems(images, template.value)
+          kind: "queue", folder: folder.value, saveAs: askForSingle && images.length === 1,
+          pageTitle: source.pageTitle, pageUrl: source.pageUrl, items: Array.from(renderedItems.values())
         }));
         // Keep this call in the direct click stack. The durable queue stores a
         // public video ID and refreshes the expiring file URL on start/retry.
@@ -5123,14 +4678,6 @@
         refreshQueueBadge();
         return;
       }
-      const storedSettings = {
-        askForSingle: elements["ask-single-input"].checked,
-        includeBackgrounds: elements["backgrounds-input"].checked,
-        filenameTemplate: template.value
-      };
-      if (!state.incognito) {
-        storedSettings.destinationFolder = folder.value;
-      }
       await persistSettings(storedSettings);
       await loadIgnoredKeys();
       for (const image of state.images) {
@@ -5138,30 +4685,22 @@
           state.selected.delete(image.url);
         }
       }
-      images = images.filter((image) => {
-        const status = downloadStatusFor(image);
-        const redownloadAllowed = settings.allowRedownload ||
-          Boolean(image.downloadFingerprint) && state.explicitRedownloads.has(image.downloadFingerprint);
-        return status !== "queued" &&
-          (status !== "downloaded" || redownloadAllowed) &&
-          !isImageIgnored(image);
-      });
+      images = images.filter(downloadable);
       if (!images.length) {
         setNotice(t("No downloadable media files are selected."), "error");
         return;
       }
-      state.hasStoredFolder = true;
-      const downloadItems = renderedDownloadItems(images, template.value);
+      const downloadItems = images.map((image) => renderedItems.get(image));
       const result = { total: images.length, failed: 0, folder: folder.value, errors: [] };
       for (let offset = 0; offset < downloadItems.length; offset += Core.MAX_BATCH_SIZE) {
         const items = downloadItems.slice(offset, offset + Core.MAX_BATCH_SIZE);
         const part = await browser.runtime.sendMessage({
           type: "DOWNLOAD_BATCH",
           folder: folder.value,
-          saveAs: elements["ask-single-input"].checked && images.length === 1,
-          incognito: state.incognito,
-          pageTitle: state.pageTitle,
-          pageUrl: state.pageUrl,
+          saveAs: askForSingle && images.length === 1,
+          incognito: source.incognito,
+          pageTitle: source.pageTitle,
+          pageUrl: source.pageUrl,
           items
         });
         if (!part || !part.ok) {
@@ -5214,7 +4753,8 @@
     return requestDownloads(selectedDownloadableImages());
   }
 
-  async function finishArchiveDownload(images, folder, permissionPromise, templateValue, archiveAnswer) {
+  // `job` is the archive as the click described it, `renderedItems` its files by image.
+  async function finishArchiveDownload(images, job, renderedItems, storedSettings, permissionPromise, archiveAnswer) {
     try {
       const access = await (archiveAnswer || holdUntilGranted([]))(permissionPromise);
       if (!access.granted) {
@@ -5238,14 +4778,6 @@
           "Preparing Archive Progress for {count} original images…",
           { count: images.length.toLocaleString() })
       );
-      const storedSettings = {
-        askForSingle: elements["ask-single-input"].checked,
-        includeBackgrounds: elements["backgrounds-input"].checked,
-        filenameTemplate: templateValue
-      };
-      if (!state.incognito) {
-        storedSettings.destinationFolder = folder.value;
-      }
       await persistSettings(storedSettings);
       await loadIgnoredKeys();
       for (const image of state.images) {
@@ -5261,18 +4793,13 @@
         throw new Error(t("No non-ignored images are selected."));
       }
 
-      state.hasStoredFolder = true;
-      const archiveItems = renderedDownloadItems(images, templateValue);
       const jobId = createPreviewId();
       const storageKey = `archiveJobRequest:${jobId}`;
       await browser.storage.session.set({
         [storageKey]: {
           createdAt: Date.now(),
-          folder: folder.value,
-          incognito: state.incognito,
-          pageTitle: state.pageTitle,
-          pageUrl: state.pageUrl,
-          items: archiveItems
+          ...job,
+          items: images.map((image) => renderedItems.get(image))
         }
       });
 
@@ -5338,6 +4865,18 @@
       return undefined;
     }
 
+    // As in requestDownloads: the click decides, whatever the tab opens next.
+    const job = {
+      folder: folder.value, incognito: state.incognito, pageTitle: state.pageTitle, pageUrl: state.pageUrl
+    };
+    const storedSettings = {
+      askForSingle: elements["ask-single-input"].checked,
+      includeBackgrounds: elements["backgrounds-input"].checked,
+      filenameTemplate: template.value,
+      ...folderSettings(folder.value)
+    };
+    const renderedItems = new Map(renderedDownloadItems(images, template.value).map((item, index) => [images[index], item]));
+
     const origins = hostPermissionPatternsForImages(images);
     let permissionPromise = Promise.resolve(true);
     let archiveAnswer = holdUntilGranted([]);
@@ -5348,8 +4887,8 @@
       }
       try {
         archiveAnswer = holdUntilGranted(origins, () => ({
-          kind: "archive", folder: folder.value, pageTitle: state.pageTitle, pageUrl: state.pageUrl,
-          windowId: state.sourceWindowId, items: renderedDownloadItems(images, template.value)
+          kind: "archive", folder: job.folder, pageTitle: job.pageTitle, pageUrl: job.pageUrl,
+          windowId: state.sourceWindowId, items: Array.from(renderedItems.values())
         }));
         // Keep this request in the direct click stack: Firefox permits optional
         // host access only while handling an explicit user action.
@@ -5368,7 +4907,7 @@
         : t("Building the ZIP locally…")
     );
     renderImages();
-    return finishArchiveDownload(images, folder, permissionPromise, template.value, archiveAnswer);
+    return finishArchiveDownload(images, job, renderedItems, storedSettings, permissionPromise, archiveAnswer);
   }
 
   function updateInstagramCollectionsButton() {
@@ -5536,6 +5075,10 @@
     state.liveCapture = true;
     liveCaptureGeneration += 1;
     const generation = liveCaptureGeneration;
+    if (!state.images.length) {
+      // The empty list says whether live updates are on.
+      renderImages();
+    }
     if (!options || !options.quiet) {
       setNotice(t("Automatic live updates are on. Newly exposed media will appear here."), "success");
     }
@@ -5624,15 +5167,26 @@
           }
           state.sourceTabId = null;
           state.sourceWindowId = null;
-        } else if (state.liveCapture) {
-          stopLiveCapture(t("Automatic live updates stopped because the source tab was closed."), "error");
+        } else {
+          if (state.liveCapture) {
+            stopLiveCapture(t("Automatic live updates stopped because the source tab was closed."), "error");
+            renderImages();
+          }
+          if (clearedGallery) {
+            clearedGallery.live = false;
+          }
         }
       });
     }
     if (browser.tabs && browser.tabs.onUpdated) {
       browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+        // A page that changes its address without loading (the next story, a
+        // photo opened in place) keeps its list in the Sidebar too.
+        const inPlace = Boolean(tabId === state.sourceTabId && changeInfo.url && changeInfo.status !== "loading" &&
+          tab && tab.status !== "loading" && state.siteKey && Core.siteKeyForUrl(changeInfo.url) === state.siteKey);
         if (
           sidebarMode &&
+          !inPlace &&
           Number.isInteger(state.sidebarWindowId) &&
           tab &&
           tab.windowId === state.sidebarWindowId &&
@@ -5667,6 +5221,9 @@
           )) {
             state.pageUrl = nextUrl;
             return;
+          }
+          if (sidebarMode) {
+            cancelScheduledSidebarFollow();
           }
           sourcePageGeneration += 1;
           saveCurrentGallery();
@@ -5912,8 +5469,10 @@
       const folder = folderStatus();
       if (folder.ok) {
         elements["folder-input"].value = folder.value;
-        state.hasStoredFolder = true;
-        await persistSettings({ destinationFolder: folder.value }).catch((error) => setNotice(error.message, "error"));
+        const chosen = folderSettings(folder.value);
+        if (state.hasStoredFolder) {
+          await persistSettings(chosen).catch((error) => setNotice(error.message, "error"));
+        }
       }
       updateSummary();
     });
@@ -6140,8 +5699,9 @@
     ignoreStoragePrefix, isImageIgnored, pruneIgnoredStorage, restoreAllIgnoredImages, restoreImage,
     validIgnoredKey
   } = IgnoreRules;
+  const SiteCollectors = globalThis.AnyDownloadManagerSiteCollectors.create({ elements, errorText, state });
   const StreamStrip = globalThis.AnyDownloadManagerStreamStrip.create({
-    elements, setNotice, siteCollectorName, state, updateMediaTypeTabs
+    elements, setNotice, state, updateMediaTypeTabs
   });
   const {
     clearStreamStrip, openStreamingVideo, refreshStreamStrip, renderStreamStrip, STREAM_SKIPPED_WARNING,
@@ -6179,9 +5739,9 @@
     wireSidebarPermissionLifecycle
   } = SidebarFollow;
   const TrackerSetup = globalThis.AnyDownloadManagerTrackerSetup.create({
-    applySmartFiltersToControls, createTrackerMode, editTrackerId, elements, errorText, folderStatus,
-    hostFromUrl, launchSourceTabId, navigationWorkspaces, persistSettings, requireValidFilenameTemplate,
-    setIncognitoContext, setNotice, showTrackerPhotosOnlyControl, smartFiltersFromControls,
+    applySmartFiltersToControls, createTrackerMode, editTrackerId, elements, errorText, folderSettings,
+    folderStatus, hostFromUrl, launchSourceTabId, navigationWorkspaces, persistSettings,
+    requireValidFilenameTemplate, setIncognitoContext, setNotice, showTrackerPhotosOnlyControl, smartFiltersFromControls,
     smartFiltersToStore, state, trackerFiltersFromControls,
     updateFilenameTemplateUi: (...args) => updateFilenameTemplateUi(...args), updateSmartFilterButton,
     workspaces
@@ -6189,7 +5749,7 @@
   const {
     deleteTracker, handleTrackerStorageChanges, initializeTrackerCreator, initializeTrackerEditor,
     refreshTrackerStatus, runTrackerNow, saveTracker, toggleTrackerEnabled, updateTrackerActionFields,
-    updateTrackerPaginationFields, updateTrackerUi
+    updateTrackerPaginationFields, updateTrackerSiteNote, updateTrackerUi
   } = TrackerSetup;
 
   // The manager's own state and functions, for the tests that drive them
@@ -6204,7 +5764,7 @@
     initializeTrackerEditor, initializeTrackerCreator, saveTracker, updateTrackerUi, trackerFiltersFromControls,
     focusIgnoredToggle, loadIgnoredKeys, ignoreStorageArea, persistSettings, handleSettingsStorageChanges,
     showWorkspace, setIncognitoContext, beginSidebarTransition, resetSidebarPageState,
-    scanPage, mergeScanResults, collectGallery, stopGalleryCollection,
+    scanPage, startLiveCapture, mergeScanResults, collectGallery, stopGalleryCollection,
     saveCurrentGallery, clearSiteGallery, undoClearSiteGallery, handleGalleryStorageChanges,
     refreshStreamStrip, clearStreamStrip
   });
