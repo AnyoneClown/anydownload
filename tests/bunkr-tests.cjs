@@ -94,6 +94,14 @@ ${[
 ];
 console.log("done");`;
 
+// The signing service answers only at the address the file pages name.
+const SIGN_URL = "https://sign-9test9.cdn.cr/sign";
+const BUILT_IN_SIGN_URL = "https://sign-1sze5u7f.cdn.cr/sign";
+const filePage = (signUrl) => `<html><script>
+    var jsCDN   = "https:\\/\\/mlk-b.cdn.cr\\/storage\\/media\\/x.jpg";
+    var signUrl = "${signUrl}";
+</script></html>`;
+
 function bunkrFetch(log, overrides = {}) {
   return async (url, init) => {
     log.push({ url: String(url), init });
@@ -109,12 +117,18 @@ function bunkrFetch(log, overrides = {}) {
       };
       return response(200, { mediafiles: "https://mlk-b.cdn.cr", path: `/storage/media/${names[id]}` });
     }
-    if (target.origin === "https://glb-apisign.cdn.cr" && target.pathname === "/sign") {
+    if (target.pathname === "/sign") {
+      if (target.origin + target.pathname !== (overrides.signUrl || SIGN_URL)) {
+        return response(403, "Forbidden", "text/html");
+      }
       if (overrides.sign) {
         const overridden = overrides.sign(target.searchParams.get("path"));
         if (overridden) return overridden;
       }
       return response(200, { token: "79271aa0626f7230c02f733bacfabf6133666576", ex: 1796676423 });
+    }
+    if (target.pathname.startsWith("/f/")) {
+      return overrides.filePage ? overrides.filePage(target) : response(200, filePage(SIGN_URL), "text/html");
     }
     if (overrides.page) {
       return overrides.page(target);
@@ -148,14 +162,15 @@ function bunkrFetch(log, overrides = {}) {
     const apiCalls = log.filter((entry) => entry.url.includes("/api/_001_v2"));
     assert.deepEqual(apiCalls.map((entry) => JSON.parse(entry.init.body).id).sort(), ["1001", "1004"]);
     assert.ok(apiCalls.every((entry) => entry.init.credentials === "omit"));
-    const signCalls = log.filter((entry) => entry.url.startsWith("https://glb-apisign.cdn.cr/sign"));
+    const signCalls = log.filter((entry) => entry.url.startsWith(`${SIGN_URL}?`));
     assert.deepEqual(signCalls.map((entry) => new URL(entry.url).searchParams.get("path")).sort(), [
       "/storage/media/clip-BBBB2222.mp4",
       "/storage/media/first-AAAA1111.jpg",
       "/storage/media/last-DDDD4444.png"
     ]);
-    assert.ok(log.every((entry) => !entry.url.startsWith("https://bunkr.cr/")),
-      "An album already in the advanced view is not fetched again");
+    assert.deepEqual(log.map((entry) => entry.url).filter((url) => url.startsWith("https://bunkr.cr/")),
+      ["https://bunkr.cr/f/SlugFirst"],
+      "An album already in the advanced view is not fetched again; one file page names the signing service");
     assert.deepEqual(result.warnings, ["1 Bunkr file is neither a photo nor a video and was skipped."]);
   }
 
@@ -203,6 +218,37 @@ function bunkrFetch(log, overrides = {}) {
     }, () => collectFromPage({ pageUrl: "https://bunkr.cr/a/au1h3lOB", retryDelayMs: 1 }));
     assert.deepEqual(result.images.map((image) => image.filename), ["first.jpg", "last.png"]);
     assert.ok(result.warnings.includes("1 Bunkr file could not be resolved to the full-size original."));
+  }
+
+  // The signing service moved: its address comes from the first file page that
+  // still opens, and the built-in one serves pages that name no usable address.
+  {
+    const collect = async (overrides) => {
+      const log = [];
+      const result = await withGlobals({
+        document: fakeDocument({ scripts: [albumScript] }),
+        fetch: bunkrFetch(log, overrides)
+      }, () => collectFromPage({ pageUrl: "https://bunkr.si/a/au1h3lOB", retryDelayMs: 1 }));
+      return { result, log };
+    };
+    const gone = await collect({
+      filePage: (target) => target.pathname === "/f/SlugFirst"
+        ? response(404, "gone", "text/html")
+        : response(200, filePage(SIGN_URL), "text/html")
+    });
+    assert.equal(gone.result.images.length, 3);
+    assert.deepEqual(gone.log.map((entry) => entry.url).filter((url) => url.includes("/f/")),
+      ["https://bunkr.si/f/SlugFirst", "https://bunkr.si/f/SlugClip"]);
+
+    for (const unusable of ["", "http://sign.cdn.cr/sign", "https://user:pass@sign.cdn.cr/sign", "https://sign.cdn.cr:8443/sign"]) {
+      const fallback = await collect({
+        signUrl: BUILT_IN_SIGN_URL,
+        filePage: () => response(200, filePage(unusable), "text/html")
+      });
+      assert.equal(fallback.result.images.length, 3, `"${unusable}" is not used`);
+      assert.ok(fallback.log.filter((entry) => entry.url.includes("/sign?"))
+        .every((entry) => entry.url.startsWith(`${BUILT_IN_SIGN_URL}?`)));
+    }
   }
 
   // Bad API answers never become download addresses.
@@ -254,7 +300,10 @@ function bunkrFetch(log, overrides = {}) {
     const log = [];
     const result = await withGlobals({
       document: fakeDocument({
-        scripts: ['var jsCDN   = "https:\\/\\/mlk-b.cdn.cr\\/storage\\/media\\/ZG3OI_d5JQs-svz78321.jpg";'],
+        scripts: [
+          'var jsCDN   = "https:\\/\\/mlk-b.cdn.cr\\/storage\\/media\\/ZG3OI_d5JQs-svz78321.jpg";\n' +
+          `var signUrl = "${SIGN_URL.replace(/\//g, "\\/")}";`
+        ],
         meta: {
           "og:title": "ZG3OI_d5JQs.jpg",
           "og:image": "https://static.scdn.st/x/thumbs/ZG3OI_d5JQs-svz78321.jpg.png"
@@ -269,7 +318,7 @@ function bunkrFetch(log, overrides = {}) {
       "https://mlk-b.cdn.cr/storage/media/ZG3OI_d5JQs-svz78321.jpg?token=79271aa0626f7230c02f733bacfabf6133666576&ex=1796676423");
     assert.equal(result.images[0].filename, "ZG3OI_d5JQs.jpg");
     assert.equal(result.images[0].identityKey, "bunkr:Ui6ZocjKBfVEu");
-    assert.equal(log.filter((entry) => entry.url.includes("/api/")).length, 0);
+    assert.equal(log.length, 1, "The open file page names everything but the signature");
   }
 
   // Without the script, the file page's download link names the file's id.
@@ -279,7 +328,7 @@ function bunkrFetch(log, overrides = {}) {
         meta: { "og:title": "clip.mp4" },
         fileLink: "https://dl.bunkr.cr/file/1002"
       }),
-      fetch: bunkrFetch([])
+      fetch: bunkrFetch([], { signUrl: BUILT_IN_SIGN_URL })
     }, () => collectFromPage({ pageUrl: "https://bunkr.cr/v/SlugClip" }));
     assert.equal(result.images.length, 1);
     assert.equal(result.images[0].mediaType, "video");
@@ -337,6 +386,9 @@ function bunkrFetch(log, overrides = {}) {
         clearTimeout: () => undefined,
         fetch: async (url, init) => {
           const target = new URL(String(url));
+          if (target.pathname.startsWith("/f/")) {
+            return response(200, filePage(SIGN_URL), "text/html");
+          }
           if (target.pathname !== "/sign") {
             const { id } = JSON.parse(init.body);
             return response(200, { mediafiles: "https://mlk-b.cdn.cr", path: `/storage/media/f${id - 1}.jpg` });

@@ -4,6 +4,12 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.38.1] - 2026-12-29
+
+### Fixed
+
+- Bunkr albums and file pages find their full-size files again. Bunkr moved the service that signs its download addresses, and AnyDownload kept asking the old one, which refuses every file. AnyDownload now reads the service's address from Bunkr's own page, so another move does not break it.
+
 ## [1.38.0] - 2026-12-21
 
 ### Added

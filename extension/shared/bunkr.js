@@ -69,7 +69,10 @@
     const maxPauseMs = 60000;
     const maxWaitMs = 120000;
     const API_URL = "https://dl.bunkr.cr/api/_001_v2";
-    const SIGN_URL = "https://glb-apisign.cdn.cr/sign";
+    // The signing service can move, and its old address then refuses every file.
+    // Bunkr's file pages name the current address; this one (December 2026) is
+    // for a page that names none.
+    let signUrl = "https://sign-1sze5u7f.cdn.cr/sign";
     const hostPattern = /^(?:www\.)?bunkrr*\.[a-z]{2,12}$/;
     const videoExtensions = new Set(["m4v", "mkv", "mov", "mp4", "ogv", "webm"]);
     const imageExtensions = new Set(["avif", "bmp", "gif", "jpeg", "jpg", "png", "webp"]);
@@ -373,6 +376,36 @@
       return { host: host.origin, path };
     }
 
+    // Takes the signing service's address from a file page's script, where the
+    // site's own code reads it: `var signUrl = "https://.../sign";`.
+    function readSignUrl(text) {
+      const match = String(text || "").match(/\b(?:signUrl|SIGN_SERVICE_URL)\s*=\s*(["'])(https:[^"'\s]{1,300})\1/);
+      const parsed = match && httpsUrl(match[2].replace(/\\\//g, "/"));
+      if (!parsed || parsed.username || parsed.password || parsed.port) {
+        return false;
+      }
+      signUrl = `${parsed.origin}${parsed.pathname}`;
+      return true;
+    }
+
+    // An album page does not name the signing service, so the page of one of its
+    // files is read for it. A file whose page is gone leaves it to the next.
+    async function findSignUrl(files) {
+      for (const file of files.slice(0, 3)) {
+        if (stopRequested()) return;
+        try {
+          const page = await boundedFetch(`${route.origin}/f/${file.slug}`, {
+            method: "GET",
+            credentials: "include",
+            headers: { Accept: "text/html" }
+          }, "text");
+          if (readSignUrl(page)) return;
+        } catch (_error) {
+          // The next file's page names the same address.
+        }
+      }
+    }
+
     async function signedUrl(host, path) {
       const url = new URL(path, host);
       let decodedPath = url.pathname;
@@ -381,7 +414,7 @@
       } catch (_error) {
         // An undecodable path is signed as written.
       }
-      const signature = await boundedFetch(`${SIGN_URL}?path=${encodeURIComponent(decodedPath)}`, {
+      const signature = await boundedFetch(`${signUrl}?path=${encodeURIComponent(decodedPath)}`, {
         method: "GET",
         credentials: "omit"
       }, "json");
@@ -528,10 +561,10 @@
           }
         }
       }
-      await Promise.all(Array.from(
+      await Promise.all([findSignUrl(queue)].concat(Array.from(
         { length: Math.min(settings.maxConcurrency, serverEntries.length) },
         () => serverWorker()
-      ));
+      )));
 
       // Results are kept in album order; the popup sees each one at once.
       const resolved = new Array(queue.length);
@@ -617,6 +650,7 @@
 
     async function collectFile() {
       const scripts = scriptsText(pageDocument);
+      readSignUrl(scripts);
       const cdnMatch = scripts.match(/\bjsCDN\s*=\s*"((?:[^"\\\r\n]|\\.)*)"/);
       let location = null;
       if (cdnMatch) {
