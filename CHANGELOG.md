@@ -4,6 +4,12 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.39.0] - 2026-12-30
+
+### Changed
+
+- A file whose connection breaks goes on where it stopped instead of starting from zero, when the server allows it. A long video gets through a connection that breaks again and again: every try that gets at least 1 MB further leaves it all its automatic retries. If the server cannot continue the file, has a different one now or refuses the request, the file starts from the beginning as before.
+
 ## [1.38.2] - 2026-12-30
 
 ### Fixed

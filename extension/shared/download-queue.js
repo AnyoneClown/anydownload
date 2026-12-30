@@ -22,6 +22,10 @@
   const AUTO_RETRY_LIMIT = 2;
   const AUTO_RETRY_DELAYS_MS = Object.freeze([5000, 30000]);
   const MAX_AUTO_RETRY_DELAY_MS = 30000;
+  // A try that went on with a broken file and got this much more of it has not
+  // failed: the file keeps all its retries, so a long one gets through a
+  // connection that breaks again and again.
+  const RESUME_PROGRESS_BYTES = 1024 * 1024;
   // A host that fails this many different files in a row, while none comes
   // through, is down or limits requests: its other files wait instead of
   // failing one by one. After each wait one file is tried. The waits double
@@ -370,6 +374,23 @@
     return hosts;
   }
 
+  // The unfinished download a file goes on with: its id and browser session in
+  // Firefox and how much of the file it had when it broke.
+  function normalizePartial(value) {
+    const id = normalizeDownloadId(read(value, "id", null));
+    return id === null ? null : {
+      id,
+      session: normalizeDownloadSession(read(value, "session", "")),
+      bytes: finiteInteger(read(value, "bytes", 0), 0, Number.MAX_SAFE_INTEGER)
+    };
+  }
+
+  // Nothing of this file waits on the disk any more.
+  function forgetUnfinishedFile(task) {
+    delete task.placed;
+    delete task.partial;
+  }
+
   function normalizeTask(value, jobId, fallbackNow, usedTaskIds, recoverInFlight, now) {
     if (!isRecord(value)) {
       return null;
@@ -407,6 +428,7 @@
     if (retryAt > timestamp(now, fallbackNow) + MAX_AUTO_RETRY_DELAY_MS) {
       retryAt = 0;
     }
+    const partial = TERMINAL_STATUSES.has(status) ? null : normalizePartial(read(value, "partial", null));
     return {
       id,
       jobId,
@@ -429,6 +451,7 @@
       retryAt,
       ...(read(value, "resumed", false) === true && downloadId !== null ? { resumed: true } : {}),
       ...(read(value, "placed", false) === true && !TERMINAL_STATUSES.has(status) ? { placed: true } : {}),
+      ...(partial ? { partial } : {}),
       needsReconciliation: Boolean(read(value, "needsReconciliation", false)) &&
         TERMINAL_STATUSES.has(status) && downloadId !== null,
       bytesReceived: totalBytes > 0 ? Math.min(bytesReceived, totalBytes) : bytesReceived,
@@ -999,6 +1022,7 @@
           source: job.source,
           saveAs: job.saveAs,
           placed: task.placed === true,
+          partial: task.partial || null,
           attempt: task.attempt
         });
       }
@@ -1009,8 +1033,11 @@
     return { state, tasks };
   }
 
+  // With `resumed`, the download is the file's unfinished one (`partial`),
+  // which stays known: the next failure is measured against it.
   function bindDownload(inputState, taskId, downloadId, options) {
     const now = resolveNow(read(options, "now", undefined));
+    const resumed = read(options, "resumed", false) === true;
     const safeTaskId = safeId(taskId);
     const safeDownloadId = normalizeDownloadId(downloadId);
     const state = cloneState(inputState, now, (task) => (
@@ -1051,6 +1078,16 @@
     found.task.status = "in_progress";
     found.task.needsReconciliation = false;
     delete found.task.placed;
+    if (resumed) {
+      found.task.resumed = true;
+      found.task.retryAt = 0;
+      found.task.error = "";
+    } else if (found.task.partial) {
+      // It could not go on: the file starts anew.
+      delete found.task.partial;
+      found.task.bytesReceived = 0;
+      found.task.totalBytes = 0;
+    }
     found.task.updatedAt = now;
     refreshJob(state, found.job, now);
     return state;
@@ -1094,6 +1131,7 @@
         task.bytesReceived = 0;
         task.totalBytes = 0;
         delete task.resumed;
+        delete task.partial;
         if (!leftBehind || task.status === "paused") {
           delete task.placed;
         }
@@ -1262,15 +1300,38 @@
     return true;
   }
 
-  function scheduleAutomaticRetry(state, task, now) {
+  // With `canResume`, Firefox still has what came of the file, and the retry
+  // goes on from there instead of starting anew (see `partial`).
+  function scheduleAutomaticRetry(state, task, now, canResume) {
     if (task.status !== "interrupted" || !isTransientError(task.error)) {
       return false;
     }
-    const hold = noteHostFailure(state, task, now);
+    const before = task.partial ? task.partial.bytes : 0;
+    const bytes = Math.max(before, task.bytesReceived);
+    const progressed = canResume && task.resumed === true && bytes - before >= RESUME_PROGRESS_BYTES;
+    if (progressed) {
+      liftHostHold(state, task);
+    }
+    const hold = progressed ? "" : noteHostFailure(state, task, now);
     const reason = task.error;
-    const used = task.autoRetries;
+    const used = progressed ? 0 : task.autoRetries;
+    // A server that answers the request to go on with an error may never do
+    // otherwise, so the last retry asks for the whole file.
+    const lastAnew = task.resumed === true && reason.startsWith("SERVER_") && !hold && used + 1 >= AUTO_RETRY_LIMIT;
+    const partial = canResume && !lastAnew
+      ? { id: task.downloadId, session: task.downloadSession, bytes }
+      : null;
+    const { placed, totalBytes } = task;
     if (hold === "fail" || (!hold && used >= AUTO_RETRY_LIMIT) || !resetTaskForRetry(task, now)) {
       return false;
+    }
+    if (partial) {
+      task.partial = partial;
+      task.bytesReceived = bytes;
+      task.totalBytes = totalBytes;
+      if (placed) {
+        task.placed = true;
+      }
     }
     // Waiting for its host uses up none of the file's own retries.
     task.autoRetries = hold ? used : used + 1;
@@ -1305,10 +1366,13 @@
     task.error = pausedInFirefox
       ? task.error
       : boundedString(read(snapshot, "error", task.error), MAX_ERROR_LENGTH, task.error);
-    if (snapshotState === "interrupted" && task.resumed && isTransientError(task.error)) {
+    const canResume = snapshotState === "interrupted" && read(snapshot, "canResume", false) === true;
+    if (snapshotState === "interrupted" && task.resumed &&
+      (canResume ? task.error.startsWith("SERVER_") && !isTransientError(task.error) : isTransientError(task.error))) {
       // Firefox also resumes a file whose server cannot go on from the middle
-      // (after a pause or when the computer wakes up), and that fails at once.
-      // The file starts anew, which is no failure of its own.
+      // or no longer takes the old address (after a pause, a broken connection
+      // or when the computer wakes up), and that fails at once. The file
+      // starts anew, which is no failure of its own.
       const used = task.autoRetries;
       if (resetTaskForRetry(task, now)) {
         task.autoRetries = used;
@@ -1338,16 +1402,16 @@
       liftHostHold(state, task);
     }
     task.needsReconciliation = TERMINAL_STATUSES.has(task.status) && !reconciled;
-    if (TERMINAL_STATUSES.has(task.status)) {
-      delete task.placed;
-    }
     task.updatedAt = now;
     recordOutcome(state, task, now);
     if (autoRetry && task.status === "interrupted") {
       // The failed attempt is already counted. A transient interruption puts
       // the task back in the queue with a persisted retry time instead of
       // leaving a failure the user has to retry by hand.
-      scheduleAutomaticRetry(state, task, now);
+      scheduleAutomaticRetry(state, task, now, canResume);
+    }
+    if (TERMINAL_STATUSES.has(task.status)) {
+      forgetUnfinishedFile(task);
     }
     return true;
   }
@@ -1537,6 +1601,7 @@
       fileSize: deltaCurrent(read(change, "fileSize", undefined), undefined),
       endTime: deltaCurrent(read(change, "endTime", undefined), undefined),
       filename: deltaCurrent(read(change, "filename", undefined), undefined),
+      canResume: deltaCurrent(read(change, "canResume", undefined), undefined),
       error: deltaCurrent(read(change, "error", undefined), undefined)
     };
     return applyDownloadSnapshot(inputState, snapshot, {
@@ -1545,6 +1610,14 @@
       autoRetry: read(options, "autoRetry", false) === true,
       taskId: read(options, "taskId", "")
     });
+  }
+
+  function pauseTask(task) {
+    task.status = "paused";
+    if (task.downloadId === null) {
+      // See releaseDownloads: Resume can come when the name is taken.
+      delete task.placed;
+    }
   }
 
   function resumeTask(state, task) {
@@ -1564,7 +1637,7 @@
       return state;
     }
     if (paused && ["queued", "starting", "in_progress"].includes(found.task.status)) {
-      found.task.status = "paused";
+      pauseTask(found.task);
     } else if (!paused && found.task.status === "paused") {
       resumeTask(state, found.task);
     }
@@ -1589,7 +1662,7 @@
           continue;
         }
         if (paused && ["queued", "starting", "in_progress"].includes(task.status)) {
-          task.status = "paused";
+          pauseTask(task);
         } else if (!paused && task.status === "paused") {
           resumeTask(state, task);
         } else {
@@ -1615,6 +1688,7 @@
       return state;
     }
     found.task.status = "cancelled";
+    forgetUnfinishedFile(found.task);
     found.task.retryAt = 0;
     found.task.needsReconciliation = false;
     found.task.error = boundedString(read(options, "reason", "Cancelled"), MAX_ERROR_LENGTH, "Cancelled");
@@ -1646,6 +1720,7 @@
           continue;
         }
         task.status = "cancelled";
+        forgetUnfinishedFile(task);
         task.retryAt = 0;
         task.needsReconciliation = false;
         task.error = reason;
@@ -1671,6 +1746,7 @@
       return state;
     }
     found.task.status = "interrupted";
+    forgetUnfinishedFile(found.task);
     found.task.retryAt = 0;
     found.task.needsReconciliation = false;
     found.task.error = boundedString(error, MAX_ERROR_LENGTH, "Download failed to start.");
@@ -1693,6 +1769,7 @@
       const tasks = job.tasks.filter(selected);
       for (const task of tasks) {
         task.status = "interrupted";
+        forgetUnfinishedFile(task);
         task.retryAt = 0;
         task.needsReconciliation = false;
         task.error = message;
@@ -1723,7 +1800,7 @@
     task.retryAt = 0;
     task.needsReconciliation = false;
     delete task.resumed;
-    delete task.placed;
+    forgetUnfinishedFile(task);
     task.bytesReceived = 0;
     task.totalBytes = 0;
     task.error = "";

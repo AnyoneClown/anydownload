@@ -545,6 +545,7 @@ function createHarness(options = {}) {
     alarms,
     browser,
     cancelCalls,
+    changeListeners: downloadChangeListeners,
     clearedAlarms,
     clearedNotifications,
     clickNotification,
@@ -3274,57 +3275,179 @@ async function testSleepAndWakeKeepTheBatchGoing() {
   assert.equal(harness.local.dump()["downloadLedger:v1"].entries.length, 3);
 }
 
-// Firefox keeps NAME.part and an empty NAME when a connection breaks. The next
-// try is a new download, so both must go first, and it gets the name back.
-async function testBrokenDownloadsLeaveNoPartialFiles() {
-  const harness = createHarness();
-  await harness.send(batchMessage(3, "broken"));
-  const broken = { state: "interrupted", paused: false, canResume: true, error: "NETWORK_FAILED" };
-  await harness.emitDownloadChange(1, broken);
-  assert.deepEqual([harness.cancelCalls, harness.eraseCalls], [[1], [1]]);
-  harness.advanceTime(6000);
-  await harness.fireAlarm(RETRY_ALARM);
-  assert.equal(harness.downloadCalls.length, 4);
-  assert.equal(harness.downloadCalls[3].filename, harness.downloadCalls[0].filename);
+// Firefox keeps NAME.part and an empty NAME when a connection breaks. A retry
+// goes on with them; when nothing goes on with them any more, both must go.
+const MIB = 1024 * 1024;
+const BROKEN = { state: "interrupted", paused: false, canResume: true, error: "NETWORK_FAILED", totalBytes: 100 * MIB };
 
-  // The last try leaves nothing either, and a full disk is no different.
-  await harness.emitDownloadChange(4, broken);
-  harness.advanceTime(31000);
+async function retryNow(harness, delay) {
+  harness.advanceTime(delay);
   await harness.fireAlarm(RETRY_ALARM);
-  await harness.emitDownloadChange(5, broken);
-  await harness.emitDownloadChange(2, { ...broken, canResume: false, error: "FILE_FAILED" });
-  assert.deepEqual([harness.cancelCalls, harness.eraseCalls], [[1, 4, 5, 2], [1, 4, 5, 2]]);
-  assert.deepEqual((await dashboardOf(harness)).jobs[0].tasks.map((task) => task.status),
-    ["interrupted", "interrupted", "in_progress"]);
+}
+
+async function testBrokenDownloadsGoOnWhereTheyStopped() {
+  const harness = createHarness();
+  await harness.send(batchMessage(1, "broken"));
+  await harness.emitDownloadChange(1, { ...BROKEN, bytesReceived: 10 * MIB });
+  let [task] = (await dashboardOf(harness)).jobs[0].tasks;
+  assert.deepEqual([task.status, task.bytesReceived, task.totalBytes], ["queued", 10 * MIB, 100 * MIB]);
+  await retryNow(harness, 6000);
+  [task] = (await dashboardOf(harness)).jobs[0].tasks;
+  assert.deepEqual([task.status, task.downloadId, harness.resumeCalls], ["in_progress", 1, [1]]);
+
+  // Every try that gets further leaves the file all its retries.
+  for (let part = 2; part <= 6; part += 1) {
+    await harness.emitDownloadChange(1, { ...BROKEN, bytesReceived: part * 10 * MIB });
+    [task] = (await dashboardOf(harness)).jobs[0].tasks;
+    assert.deepEqual([task.status, task.autoRetries], ["queued", 1], `break ${part}`);
+    await retryNow(harness, 6000);
+  }
+  await harness.emitDownloadChange(1, { state: "complete", canResume: false, error: "", bytesReceived: 100 * MIB });
+  assert.equal((await dashboardOf(harness)).jobs[0].status, "complete");
+  assert.deepEqual([harness.downloadCalls.length, harness.cancelCalls, harness.eraseCalls], [1, [], []]);
+
+  // Tries that get nothing more use the retries up, and nothing is left.
+  const dead = createHarness();
+  await dead.send(batchMessage(1, "dead"));
+  await dead.emitDownloadChange(1, { ...BROKEN, bytesReceived: 10 * MIB });
+  await retryNow(dead, 6000);
+  await dead.emitDownloadChange(1, { ...BROKEN, bytesReceived: 0 });
+  assert.equal((await dashboardOf(dead)).jobs[0].tasks[0].bytesReceived, 10 * MIB, "Firefox still has these");
+  assert.deepEqual(dead.cancelCalls, []);
+  await retryNow(dead, 31000);
+  await dead.emitDownloadChange(1, { ...BROKEN, bytesReceived: 0 });
+  assert.equal((await dashboardOf(dead)).jobs[0].status, "interrupted");
+  assert.deepEqual([dead.downloadCalls.length, dead.resumeCalls, dead.cancelCalls, dead.eraseCalls], [1, [1, 1], [1], [1]]);
+}
+
+// The server sends the whole file again or has another one now, or it answers
+// with an error: the file starts anew, under its own name.
+async function testBrokenDownloadsStartAnewWhenTheyCannotGoOn() {
+  const whole = createHarness({ ranges: () => "unknown" });
+  await whole.send(batchMessage(1, "whole"));
+  await whole.emitDownloadChange(1, BROKEN);
+  await retryNow(whole, 6000);
+  await waitFor(() => whole.downloadCalls.length === 2, "The file starts anew at once");
+  const [task] = (await dashboardOf(whole)).jobs[0].tasks;
+  assert.deepEqual([task.status, task.downloadId, task.autoRetries, task.bytesReceived], ["in_progress", 2, 1, 0]);
+  assert.equal(whole.downloadCalls[1].filename, whole.downloadCalls[0].filename);
+
+  // An address that is no longer accepted: the old try is deleted first.
+  const refused = createHarness();
+  await refused.send(batchMessage(1, "refused"));
+  await refused.emitDownloadChange(1, BROKEN);
+  await retryNow(refused, 6000);
+  const start = refused.browser.downloads.download;
+  refused.browser.downloads.download = (details) => {
+    assert.deepEqual(refused.eraseCalls, [1], "The next try started before the partial file was deleted");
+    return start(details);
+  };
+  await refused.emitDownloadChange(1, { ...BROKEN, error: "SERVER_FORBIDDEN" });
+  assert.equal(refused.downloadCalls.length, 2);
+  await refused.emitDownloadChange(2, { ...BROKEN, canResume: false, error: "SERVER_FORBIDDEN" });
+  assert.equal((await dashboardOf(refused)).jobs[0].status, "interrupted", "Its own answer is final");
+
+  // A busy server gets a second chance to go on; the last retry starts anew.
+  const busy = createHarness();
+  await busy.send(batchMessage(1, "busy"));
+  await busy.emitDownloadChange(1, BROKEN);
+  await retryNow(busy, 6000);
+  await busy.emitDownloadChange(1, { ...BROKEN, error: "SERVER_FAILED", bytesReceived: 0 });
+  assert.deepEqual(busy.eraseCalls, [1]);
+  await retryNow(busy, 31000);
+  assert.deepEqual([busy.downloadCalls.length, busy.resumeCalls], [2, [1]]);
+
+  // The user removed the broken download in Firefox.
+  const removed = createHarness();
+  await removed.send(batchMessage(1, "removed"));
+  await removed.emitDownloadChange(1, BROKEN);
+  removed.downloads.delete(1);
+  await retryNow(removed, 6000);
+  assert.deepEqual([removed.resumeCalls, removed.downloadCalls.map((call) => call.conflictAction)],
+    [[], ["uniquify", "uniquify"]]);
+}
+
+async function testBrokenDownloadsLeaveNoPartialFiles() {
+  // Cancelled while it waits for its retry, alone or paused first.
+  const cancelled = createHarness();
+  await cancelled.send(batchMessage(2, "cancelled"));
+  await cancelled.emitDownloadChange(1, BROKEN);
+  await cancelled.emitDownloadChange(2, BROKEN);
+  const [first, second] = (await dashboardOf(cancelled)).jobs[0].tasks;
+  await queueAction(cancelled, "cancel", "task", first.id);
+  assert.deepEqual([cancelled.cancelCalls, cancelled.eraseCalls], [[1], [1]]);
+  await queueAction(cancelled, "pause", "task", second.id);
+  assert.deepEqual(cancelled.eraseCalls, [1], "A paused file may go on later");
+  await queueAction(cancelled, "cancel", "all", "");
+  assert.deepEqual([cancelled.cancelCalls, cancelled.eraseCalls], [[1, 2], [1, 2]]);
+
+  // Automatic retries are off, or the disk is full: nothing goes on.
+  const final = createHarness({ local: { [DOWNLOAD_SETTINGS_KEY]: { autoRetry: false } } });
+  await final.send(batchMessage(2, "final"));
+  await final.emitDownloadChange(1, BROKEN);
+  await final.emitDownloadChange(2, { ...BROKEN, canResume: false, error: "FILE_FAILED" });
+  assert.deepEqual([final.cancelCalls, final.eraseCalls], [[1, 2], [1, 2]]);
 
   // Nothing is kept of a refused file; paused files and files stopped by a
   // sleeping computer are still Firefox's to go on with.
   const others = createHarness();
   await others.send(batchMessage(3, "others"));
-  await others.emitDownloadChange(1, { ...broken, canResume: false, error: "SERVER_FORBIDDEN" });
-  await others.emitDownloadChange(2, { ...broken, paused: true, error: "USER_CANCELED" });
-  await others.emitDownloadChange(3, { ...broken, canResume: false, error: "USER_CANCELED" });
+  await others.emitDownloadChange(1, { ...BROKEN, canResume: false, error: "SERVER_FORBIDDEN" });
+  await others.emitDownloadChange(2, { ...BROKEN, paused: true, error: "USER_CANCELED" });
+  await others.emitDownloadChange(3, { ...BROKEN, canResume: false, error: "USER_CANCELED" });
   assert.deepEqual([others.cancelCalls, others.eraseCalls], [[], []]);
 
   // The background missed the event and finds the broken file later.
-  const missed = createHarness();
+  const missed = createHarness({ local: { [DOWNLOAD_SETTINGS_KEY]: { autoRetry: false } } });
   await missed.send(batchMessage(1, "missed"));
-  Object.assign(missed.downloads.get(1), broken);
+  Object.assign(missed.downloads.get(1), BROKEN);
   await dashboardOf(missed);
   assert.deepEqual([missed.cancelCalls, missed.eraseCalls], [[1], [1]]);
 
-  // A file that starts anew at once waits until the old one is gone.
-  const resumed = createHarness();
-  await resumed.send(batchMessage(1, "resumed"));
-  await resumed.emitDownloadChange(1, { ...broken, paused: true, error: "USER_CANCELED" });
-  await resumed.emitDownloadChange(1, { state: "in_progress", paused: false, canResume: false, error: "" });
-  const start = resumed.browser.downloads.download;
-  resumed.browser.downloads.download = (details) => {
-    assert.deepEqual(resumed.eraseCalls, [1], "The next try started before the partial file was deleted");
-    return start(details);
-  };
-  await resumed.emitDownloadChange(1, broken);
-  assert.equal(resumed.downloadCalls.length, 2);
+  // A Bunkr address that expired while its file waited.
+  const expired = createHarness();
+  const expires = Math.floor(Date.now() / 1000) + 40;
+  await expired.send(batchMessage(1, "expired", { pageUrl: "https://bunkr.cr/a/album", items: [
+    { url: `https://cdn.bunkr.example/1.mp4?token=a&ex=${expires}`, filename: "1.mp4", mediaType: "video" }] }));
+  await expired.emitDownloadChange(1, BROKEN);
+  await retryNow(expired, 20000);
+  assert.match((await dashboardOf(expired)).jobs[0].tasks[0].error, /Bunkr link expired/);
+  assert.deepEqual([expired.resumeCalls, expired.eraseCalls], [[], [1]]);
+}
+
+// Firefox's own list offers Retry for a file that waits here, and events come
+// late when the background is busy.
+async function testWaitingFilesFollowFirefox() {
+  const harness = createHarness();
+  await harness.send(batchMessage(1, "follow"));
+  await harness.emitDownloadChange(1, { ...BROKEN, bytesReceived: MIB });
+  // An event from before the break.
+  harness.downloads.get(1).state = "interrupted";
+  const late = { id: 1, state: { current: "in_progress" } };
+  await harness.changeListeners[0](late);
+  assert.equal((await dashboardOf(harness)).jobs[0].tasks[0].status, "queued");
+  await harness.emitDownloadChange(1, { state: "in_progress", canResume: false, error: "" });
+  const [task] = (await dashboardOf(harness)).jobs[0].tasks;
+  assert.deepEqual([task.status, task.downloadId], ["in_progress", 1]);
+  await harness.emitDownloadChange(1, { state: "complete", bytesReceived: 100 * MIB });
+  assert.equal((await dashboardOf(harness)).jobs[0].status, "complete");
+  assert.deepEqual([harness.downloadCalls.length, harness.resumeCalls], [1, []]);
+
+  // The background stopped while the file waited: the next one goes on with
+  // it. After a restart of Firefox the file starts anew in its own place.
+  const first = createHarness();
+  await first.send(batchMessage(1, "woken"));
+  await first.emitDownloadChange(1, BROKEN);
+  const woken = createHarness({ local: first.local.dump(), session: first.session.dump(), timeOffset: 6000,
+    downloads: Array.from(first.downloads.values()) });
+  await dashboardOf(woken);
+  assert.deepEqual([woken.resumeCalls, woken.downloadCalls.length], [[1], 0]);
+  const restarted = createHarness({ local: first.local.dump(), timeOffset: 6000, downloads: [{
+    id: 1, url: "https://elsewhere.example/other.zip", filename: "/Users/tester/Downloads/other.zip", incognito: false,
+    state: "interrupted", canResume: true, paused: false, error: "NETWORK_FAILED" }] });
+  await dashboardOf(restarted);
+  assert.deepEqual([restarted.resumeCalls, restarted.cancelCalls, restarted.downloadCalls.map((call) => call.conflictAction)],
+    [[], [], ["overwrite"]]);
 }
 
 // An extension cannot delete what Firefox leaves when it closes in the middle
@@ -3647,7 +3770,10 @@ async function testOtherDownloadsDoNotReadTheQueue() {
   await testResumeDoesNotWaitForTheFile();
   await testPausedFilesOfServersWithoutRangesStartAnew();
   await testSleepAndWakeKeepTheBatchGoing();
+  await testBrokenDownloadsGoOnWhereTheyStopped();
+  await testBrokenDownloadsStartAnewWhenTheyCannotGoOn();
   await testBrokenDownloadsLeaveNoPartialFiles();
+  await testWaitingFilesFollowFirefox();
   await testFilesOfAClosedFirefoxTakeTheirPlaceBack();
   await testHeldHostKeepsItsFilesWaiting();
   await testRetryAndResumeEndAHostsWait();

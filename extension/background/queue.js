@@ -523,8 +523,8 @@
     }
 
     // When a connection breaks or the disk is full, Firefox keeps NAME.part and
-    // an empty NAME, to go on with the file later. The queue starts such a file
-    // anew, so both would stay forever and the next try would become "NAME(1)".
+    // an empty NAME, to go on with the file later. Once the queue does not go
+    // on with it, both would stay forever and a new try would become "NAME(1)".
     // cancel() deletes them (never a file with content), and Firefox cannot
     // restart that download any more, so its entry goes from Firefox's list too.
     // A download without an error was stopped by the user or by a sleeping
@@ -543,6 +543,58 @@
       } catch (_error) {
         // Firefox no longer knows the download.
       }
+    }
+
+    // Deletes what Firefox keeps of files that have just stopped, except those
+    // whose retry goes on with it. `stopped` pairs task ids with Firefox's items.
+    async function discardUnusedPartialFiles(context, stopped) {
+      await Promise.all(stopped.map(({ taskId, item }) => {
+        const found = item.state === "interrupted" && findQueueTask(context.state, taskId);
+        const partial = found && found.task.partial;
+        return partial && partial.id === item.id ? undefined : discardPartialFile(item);
+      }));
+    }
+
+    // Firefox's record of the unfinished download a waiting file goes on with,
+    // or null when Firefox no longer has it.
+    async function partialDownload(task, session) {
+      const matches = await browser.downloads.search({ id: task.partial.id }).catch(() => []);
+      const item = matches && matches[0];
+      // After a restart the id can name any other download.
+      return item && (task.partial.session === session || item.url === task.url) ? item : null;
+    }
+
+    // For waiting files that will not start any more.
+    async function discardWaitingPartialFiles(tasks) {
+      const waiting = tasks.filter((task) => task.partial && !Number.isInteger(task.downloadId));
+      if (!waiting.length) {
+        return;
+      }
+      const session = await currentDownloadSession();
+      await Promise.all(waiting.map(async (task) => discardPartialFile(await partialDownload(task, session))));
+    }
+
+    // Goes on with a claimed file where its connection broke. Answers the id of
+    // its download, or null when the file has to start anew.
+    async function resumePartialDownload(task, session) {
+      let item = await partialDownload(task, session);
+      // Firefox closed and left the unfinished file: see takesOwnPlace.
+      task.placed = task.placed && !item && task.partial.session !== session;
+      if (item && item.state === "interrupted" && item.canResume === true &&
+        typeof browser.downloads.resume === "function") {
+        // resume() settles only when the file has finished.
+        Promise.resolve(browser.downloads.resume(item.id)).catch(() => undefined);
+        item = await partialDownload(task, session);
+        if (item && item.canResume === true) {
+          // Broken again already; its event is on the way.
+          return item.id;
+        }
+      }
+      if (item && ["in_progress", "complete"].includes(item.state)) {
+        return item.id;
+      }
+      await discardPartialFile(item);
+      return null;
     }
 
     async function reconcileQueueLocked(context, markMissing) {
@@ -601,13 +653,14 @@
         { length: Math.min(QUEUE_RECONCILE_CONCURRENCY, tasks.length) },
         () => searchWorker()
       ));
-      await Promise.all(snapshots.map(discardPartialFile));
       const settings = await loadDownloadSettings();
       context.state = DownloadQueue.applyDownloadSnapshots(
         context.state,
         snapshots.filter(Boolean),
         { autoRetry: settings.autoRetry, session }
       );
+      await discardUnusedPartialFiles(context, snapshots.filter(Boolean)
+        .map((item) => ({ taskId: item.taskId, item })));
       for (const job of context.state.jobs) {
         for (const task of job.tasks) {
           const previousSignature = taskSignatures.get(task.id);
@@ -798,12 +851,12 @@
     // Firefox has accepted this download. Its object URL, if any, is retained
     // before any fallible bookkeeping so a storage error cannot revoke a live
     // source.
-    function bindQueueDownloadLocked(context, task, downloadId, objectUrl, session) {
+    function bindQueueDownloadLocked(context, task, downloadId, objectUrl, session, resumed) {
       if (objectUrl) {
         retainObjectUrlUntilFinished(downloadId, objectUrl).catch(() => undefined);
       }
       rememberDownloadRoute(downloadId, context.incognito);
-      context.state = DownloadQueue.bindDownload(context.state, task.id, downloadId, { session });
+      context.state = DownloadQueue.bindDownload(context.state, task.id, downloadId, { session, resumed });
       context.dirty = true;
     }
 
@@ -925,11 +978,13 @@
       }
     }
 
-    function failExpiredBunkrTasks(state, now) {
-      const expired = state.jobs.filter((job) => bunkrPageSource(job.source)).flatMap((job) => job.tasks
-        .filter((task) => task.status === "queued" && expiredBunkrLink(task.url, now))
-        .map((task) => task.id));
-      return expired.length ? DownloadQueue.interruptQueuedTasks(state, expired, BUNKR_LINK_EXPIRED) : state;
+    async function failExpiredBunkrTasksLocked(context, claimed, now) {
+      const expired = context.state.jobs.filter((job) => bunkrPageSource(job.source)).flatMap((job) =>
+        job.tasks.filter((task) => task.status === "queued" && expiredBunkrLink(task.url, now)));
+      await discardWaitingPartialFiles([claimed, ...expired]);
+      context.state = DownloadQueue.interruptQueuedTasks(
+        DownloadQueue.interruptTask(context.state, claimed.id, BUNKR_LINK_EXPIRED),
+        expired.map((task) => task.id), BUNKR_LINK_EXPIRED);
     }
 
     // Firefox starts a private download even when no private window is open.
@@ -996,8 +1051,14 @@
         for (const task of claimed.tasks) {
           if (bunkrPageSource(task.source) && expiredBunkrLink(task.url, Date.now())) {
             failedStarts += 1;
-            context.state = failExpiredBunkrTasks(
-              DownloadQueue.interruptTask(context.state, task.id, BUNKR_LINK_EXPIRED), Date.now());
+            await failExpiredBunkrTasksLocked(context, task, Date.now());
+            continue;
+          }
+          const resumedId = task.partial ? await resumePartialDownload(task, session) : null;
+          if (resumedId !== null) {
+            bindQueueDownloadLocked(context, task, resumedId, "", session, true);
+            started.push({ task, downloadId: resumedId });
+            slotsTaken = true;
             continue;
           }
           if (task.saveAs || queueTaskNeedsNetworkResolution(task)) {
@@ -1196,14 +1257,24 @@
         const session = await currentDownloadSession();
         if (!matchedTask && change.state && ["in_progress", "complete"].includes(change.state.current)) {
           // Firefox went on with a download that had ended here: after the
-          // computer woke up, or because the user restarted it in Firefox.
-          matchedJob = context.state.jobs.find((job) => job.tasks.some((task) => task.status === "interrupted" &&
-            task.downloadId === downloadId && task.downloadSession === session)) || null;
+          // computer woke up, or because the user restarted it in Firefox,
+          // maybe while it waited for its retry.
+          const wentOn = (task) => task.status === "interrupted"
+            ? task.downloadId === downloadId && task.downloadSession === session
+            : task.downloadId === null && Boolean(task.partial) && task.partial.id === downloadId &&
+              task.partial.session === session;
+          matchedJob = context.state.jobs.find((job) => job.tasks.some(wentOn)) || null;
+          // A late event of a download that has stopped again meanwhile.
+          const current = matchedJob && await browser.downloads.search({ id: downloadId }).catch(() => []);
+          if (current && current[0] && current[0].state === "interrupted") {
+            matchedJob = null;
+          }
           if (matchedJob) {
-            const taskId = matchedJob.tasks.find((task) => task.status === "interrupted" && task.downloadId === downloadId &&
-              task.downloadSession === session).id;
-            context.state = DownloadQueue.bindDownload(
-              DownloadQueue.retryTask(context.state, taskId).state, taskId, downloadId, { session });
+            const { id: taskId, status } = matchedJob.tasks.find(wentOn);
+            context.state = status === "interrupted"
+              ? DownloadQueue.bindDownload(
+                DownloadQueue.retryTask(context.state, taskId).state, taskId, downloadId, { session })
+              : DownloadQueue.bindDownload(context.state, taskId, downloadId, { session, resumed: true });
             context.dirty = true;
             matchedTask = findQueueTask(context.state, taskId).task;
           }
@@ -1239,13 +1310,13 @@
           try {
             const matches = await browser.downloads.search({ id: downloadId });
             if (matches && matches[0] && ["complete", "interrupted"].includes(matches[0].state)) {
-              // Before the next try starts, so that it gets the name back.
-              await discardPartialFile(matches[0]);
               context.state = DownloadQueue.applyDownloadSnapshot(
                 context.state,
                 withoutLocalFilename(matches[0]),
                 retryOptions
               );
+              // Before the next try starts, so that it gets the name back.
+              await discardUnusedPartialFiles(context, [{ taskId, item: matches[0] }]);
               appliedSnapshot = true;
             }
           } catch (_error) {
@@ -1374,7 +1445,7 @@
     }
 
     return {
-      discardPartialFile, enqueueDownloadBatch, forgetPrivateQueue, handleQueuedDownloadChange, persistQueueLocked, pumpQueueLocked, queueOperation,
+      discardPartialFile, discardWaitingPartialFiles, enqueueDownloadBatch, forgetPrivateQueue, handleQueuedDownloadChange, persistQueueLocked, pumpQueueLocked, queueOperation,
       queueTaskIds, reconcileQueueLocked, recordCompletedLedgerTasksLocked, resumeStoredQueues,
       storageOperation, wakeQueueRetries
     };

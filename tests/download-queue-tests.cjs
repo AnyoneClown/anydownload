@@ -1618,4 +1618,36 @@ assert.equal(boundedHistory.stats.lifetime.enqueued, 107);
   assert.deepEqual(places(Queue.applyDownloadSnapshot(placed, { id: 2, state: "complete" }, { now: BASE_TIME })), [true, false]);
 }
 
+// A retry goes on with what Firefox kept of a broken file. The record of it
+// survives storage, and ends with the file.
+{
+  const queued = Queue.enqueueBatch(Queue.emptyState(BASE_TIME), ["https://a.example/1.mp4"], { now: BASE_TIME }).state;
+  const id = queued.jobs[0].tasks[0].id;
+  const bound = Queue.bindDownload(Queue.claimNextTasks(queued, { now: BASE_TIME }).state, id, 7,
+    { now: BASE_TIME, session: "session-1" });
+  const broken = { id: 7, state: "interrupted", canResume: true, error: "NETWORK_FAILED", bytesReceived: 4000, totalBytes: 9000 };
+  const fail = (state, snapshot = broken) => Queue.applyDownloadSnapshot(state, snapshot, { now: BASE_TIME, autoRetry: true });
+  const only = (state) => state.jobs[0].tasks[0];
+  const waiting = Queue.hydrate(JSON.parse(JSON.stringify(fail(bound))), { now: BASE_TIME, recoverInFlight: true });
+  assert.deepEqual(only(waiting).partial, { id: 7, session: "session-1", bytes: 4000 });
+  assert.deepEqual([only(waiting).bytesReceived, only(waiting).totalBytes], [4000, 9000]);
+  assert.equal(only(fail(bound, { ...broken, canResume: false })).partial, undefined);
+  assert.equal(only(Queue.applyDownloadSnapshot(bound, broken, { now: BASE_TIME })).partial, undefined, "No retry, no record");
+
+  const claimed = Queue.claimNextTasks(waiting, { now: BASE_TIME + 6000 });
+  assert.deepEqual(claimed.tasks[0].partial, { id: 7, session: "session-1", bytes: 4000 });
+  const resumed = Queue.bindDownload(claimed.state, id, 7, { now: BASE_TIME, session: "session-1", resumed: true });
+  assert.deepEqual([only(resumed).status, only(resumed).bytesReceived, only(resumed).resumed], ["in_progress", 4000, true]);
+  // Less than 1 MiB further is not enough to keep the retries.
+  assert.equal(only(fail(resumed, { ...broken, bytesReceived: 5000 })).autoRetries, 2);
+  const further = { ...broken, bytesReceived: 4000 + 1024 * 1024, totalBytes: 9000000 };
+  assert.equal(only(fail(resumed, further)).autoRetries, 1);
+  const anew = Queue.bindDownload(claimed.state, id, 8, { now: BASE_TIME, session: "session-1" });
+  assert.deepEqual([only(anew).bytesReceived, only(anew).totalBytes, only(anew).partial], [0, 0, undefined]);
+  for (const ended of [Queue.cancelTasks(waiting, [id]).state, Queue.cancelTask(waiting, id), Queue.interruptTask(waiting, id, "x"),
+    Queue.interruptQueuedTasks(waiting, [id], "x"), Queue.applyDownloadSnapshot(resumed, { id: 7, state: "complete" })]) {
+    assert.equal(only(ended).partial, undefined);
+  }
+}
+
 console.log("All durable download queue/history checks passed.");

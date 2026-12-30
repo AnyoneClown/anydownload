@@ -190,13 +190,13 @@
     saveDownloadLedger, youtubeQueueTaskDetails
   });
   const {
-    discardPartialFile, enqueueDownloadBatch, forgetPrivateQueue, handleQueuedDownloadChange, persistQueueLocked,
-    pumpQueueLocked, queueOperation, queueTaskIds, reconcileQueueLocked, recordCompletedLedgerTasksLocked, resumeStoredQueues,
-    storageOperation, wakeQueueRetries
+    discardPartialFile, discardWaitingPartialFiles, enqueueDownloadBatch, forgetPrivateQueue, handleQueuedDownloadChange,
+    persistQueueLocked, pumpQueueLocked, queueOperation, queueTaskIds, reconcileQueueLocked,
+    recordCompletedLedgerTasksLocked, resumeStoredQueues, storageOperation, wakeQueueRetries
   } = Queue;
   const Dashboard = globalThis.AnyDownloadBackgroundDashboard.create({
-    currentDownloadSession, discardPartialFile, ledgerIdentityForQueueTask, loadDownloadLedger,
-    persistQueueLocked, pumpQueueLocked, queueOperation, queueTaskIds, randomToken, reconcileQueueLocked,
+    currentDownloadSession, discardPartialFile, discardWaitingPartialFiles, ledgerIdentityForQueueTask,
+    loadDownloadLedger, persistQueueLocked, pumpQueueLocked, queueOperation, queueTaskIds, randomToken, reconcileQueueLocked,
     recordCompletedLedgerTasksLocked
   });
   const {

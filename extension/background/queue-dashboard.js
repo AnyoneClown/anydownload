@@ -5,8 +5,8 @@
   // snapshots with revisions, queue actions, and the download status of media.
   function create(deps) {
     const {
-      currentDownloadSession, discardPartialFile, ledgerIdentityForQueueTask, loadDownloadLedger,
-      persistQueueLocked, pumpQueueLocked, queueOperation, queueTaskIds, randomToken, reconcileQueueLocked,
+      currentDownloadSession, discardPartialFile, discardWaitingPartialFiles, ledgerIdentityForQueueTask,
+      loadDownloadLedger, persistQueueLocked, pumpQueueLocked, queueOperation, queueTaskIds, randomToken, reconcileQueueLocked,
       recordCompletedLedgerTasksLocked
     } = deps;
     const Core = globalThis.ImageDownloaderCore;
@@ -378,6 +378,7 @@
               false
             ).state;
           } else if (action === "cancel") {
+            await discardWaitingPartialFiles(updatedTaskIds.map((taskId) => tasksById.get(taskId).task));
             context.state = DownloadQueue.cancelTasks(context.state, updatedTaskIds, {
               reason: "Cancelled by user"
             }).state;
