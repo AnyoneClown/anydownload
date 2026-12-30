@@ -1604,6 +1604,18 @@ assert.equal(boundedHistory.stats.lifetime.enqueued, 107);
   assert.deepEqual(released.jobs[0].tasks.map((task) => [task.status, task.downloadId, task.downloadSession, task.attempt]),
     [["paused", null, "", 1], ["queued", null, "", 1]]);
   assert.deepEqual(state.jobs[0].tasks.map((task) => task.downloadId), [1, 2], "The earlier state is not edited");
+
+  // Firefox's own name for a file stays its place while Firefox is closed.
+  const placed = Queue.placeDownloads(state, new Map([[ids[0], "1(1).jpg"], [ids[1], "2.jpg"]]), { now: BASE_TIME });
+  assert.deepEqual(placed.jobs[0].tasks.map((task) => [task.filename, task.placed]), [["1(1).jpg", true], ["2.jpg", true]]);
+  const places = (value) => value.jobs[0].tasks.map((task) => task.placed === true);
+  assert.deepEqual(places(Queue.releaseDownloads(placed, ids, { now: BASE_TIME })), [false, false]);
+  const left = Queue.releaseDownloads(placed, ids, { now: BASE_TIME, leftBehind: true });
+  assert.deepEqual(places(left), [false, true]);
+  const restored = Queue.hydrate(JSON.parse(JSON.stringify(left)), { now: BASE_TIME, recoverInFlight: true });
+  assert.deepEqual(places(restored), [false, true]);
+  assert.deepEqual(Queue.claimNextTasks(restored, { concurrency: 2, now: BASE_TIME }).tasks.map((task) => task.placed), [true]);
+  assert.deepEqual(places(Queue.applyDownloadSnapshot(placed, { id: 2, state: "complete" }, { now: BASE_TIME })), [true, false]);
 }
 
 console.log("All durable download queue/history checks passed.");

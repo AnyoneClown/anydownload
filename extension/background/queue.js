@@ -522,6 +522,29 @@
       return Boolean(userNamed);
     }
 
+    // When a connection breaks or the disk is full, Firefox keeps NAME.part and
+    // an empty NAME, to go on with the file later. The queue starts such a file
+    // anew, so both would stay forever and the next try would become "NAME(1)".
+    // cancel() deletes them (never a file with content), and Firefox cannot
+    // restart that download any more, so its entry goes from Firefox's list too.
+    // A download without an error was stopped by the user or by a sleeping
+    // computer: Firefox may still go on with it.
+    async function discardPartialFile(item) {
+      if (!item || item.state !== "interrupted" || item.paused === true ||
+        !(item.canResume === true || ["FILE_FAILED", "CRASH"].includes(item.error)) ||
+        typeof browser.downloads.cancel !== "function") {
+        return;
+      }
+      try {
+        await browser.downloads.cancel(item.id);
+        if (typeof browser.downloads.erase === "function") {
+          await browser.downloads.erase({ id: item.id });
+        }
+      } catch (_error) {
+        // Firefox no longer knows the download.
+      }
+    }
+
     async function reconcileQueueLocked(context, markMissing) {
       const tasks = queueTasksWithDownloadIds(context.state);
       if (!tasks.length) {
@@ -578,6 +601,7 @@
         { length: Math.min(QUEUE_RECONCILE_CONCURRENCY, tasks.length) },
         () => searchWorker()
       ));
+      await Promise.all(snapshots.map(discardPartialFile));
       const settings = await loadDownloadSettings();
       context.state = DownloadQueue.applyDownloadSnapshots(
         context.state,
@@ -607,7 +631,7 @@
         } else if (task.downloadSession !== session) {
           // Firefox closed while the file was downloading, and it does not keep
           // an extension's unfinished downloads: the file starts anew.
-          context.state = DownloadQueue.releaseDownloads(context.state, [task.id]);
+          context.state = DownloadQueue.releaseDownloads(context.state, [task.id], { leftBehind: true });
         } else {
           context.state = DownloadQueue.interruptTask(
             context.state,
@@ -705,12 +729,49 @@
       return Boolean((telegram && telegram.isMediaUrl(task.url)) || youtubeQueueTaskDetails(task.url));
     }
 
+    // Firefox closed while this file was downloading and left NAME.part and an
+    // empty NAME, which an extension cannot delete. Starting at the same name
+    // uses both up. Only a name Firefox itself reported for this file counts,
+    // and only while no other file of the queue has it.
+    function takesOwnPlace(state, task) {
+      if (!task.placed || task.saveAs) {
+        return false;
+      }
+      const name = task.filename.toLowerCase();
+      return !state.jobs.some((job) => job.folder === task.folder && job.tasks.some((other) =>
+        other.id !== task.id && other.filename.toLowerCase() === name));
+    }
+
+    // Reads the names Firefox gave to files that have just started.
+    async function placeStartedDownloadsLocked(context, started) {
+      const filenames = new Map();
+      await Promise.all(started.map(async ({ task, downloadId }) => {
+        if (task.saveAs) {
+          return;
+        }
+        try {
+          const [item] = await browser.downloads.search({ id: downloadId });
+          const leaf = String(item && item.filename || "").split(/[\\/]/).pop();
+          if (leaf && Core.buildDownloadPath(task.folder, leaf).split("/").pop() === leaf) {
+            filenames.set(task.id, leaf);
+          }
+        } catch (_error) {
+          // Without its name the file only starts under a new one after a restart.
+        }
+      }));
+      if (filenames.size) {
+        context.state = DownloadQueue.placeDownloads(context.state, filenames);
+        context.dirty = true;
+      }
+    }
+
     // Hands a claimed task's address to Firefox and returns the download id.
-    async function startQueueDownload(incognito, task, resolvedUrl, settings) {
+    async function startQueueDownload(context, task, resolvedUrl, settings) {
+      const incognito = context.incognito;
       const downloadOptions = {
         url: resolvedUrl,
         filename: Core.buildDownloadPath(task.folder, task.filename),
-        conflictAction: settings.conflictAction,
+        conflictAction: takesOwnPlace(context.state, task) ? "overwrite" : settings.conflictAction,
         saveAs: Boolean(task.saveAs),
         incognito
       };
@@ -780,7 +841,7 @@
         if (task.saveAs) {
           // One dialog at a time.
           const start = saveDialogs.then(async () => queueClaimCurrent(queueContext(incognito), task.id, token)
-            ? startQueueDownload(incognito, task, resolvedUrl, await loadDownloadSettings())
+            ? startQueueDownload(queueContext(incognito), task, resolvedUrl, await loadDownloadSettings())
             : null);
           saveDialogs = start.catch(() => undefined);
           downloadId = await start;
@@ -802,10 +863,11 @@
               const session = await currentDownloadSession();
               // `task` is the claim, which carries its job's folder and source.
               if (downloadId === null) {
-                downloadId = await startQueueDownload(incognito, task, resolvedUrl, await loadDownloadSettings());
+                downloadId = await startQueueDownload(context, task, resolvedUrl, await loadDownloadSettings());
               }
               bindQueueDownloadLocked(context, task, downloadId, objectUrl, session);
               objectUrl = "";
+              await placeStartedDownloadsLocked(context, [{ task, downloadId }]);
             } catch (error) {
               failure = error;
               if (downloadId !== null) {
@@ -930,6 +992,7 @@
         context.dirty = true;
         let failedStarts = 0;
         let slotsTaken = false;
+        const started = [];
         for (const task of claimed.tasks) {
           if (bunkrPageSource(task.source) && expiredBunkrLink(task.url, Date.now())) {
             failedStarts += 1;
@@ -952,7 +1015,7 @@
             const resolvedUrl = task.url.startsWith("data:")
               ? (objectUrl = dataUrlToObjectUrl(task.url))
               : task.url;
-            downloadId = await startQueueDownload(context.incognito, task, resolvedUrl, settings);
+            downloadId = await startQueueDownload(context, task, resolvedUrl, settings);
           } catch (error) {
             failedStarts += 1;
             failQueueStartLocked(context, task, error);
@@ -962,8 +1025,10 @@
             continue;
           }
           bindQueueDownloadLocked(context, task, downloadId, objectUrl, session);
+          started.push({ task, downloadId });
           slotsTaken = true;
         }
+        await placeStartedDownloadsLocked(context, started);
         if (failedStarts && !slotsTaken) {
           // Nothing started in this round, so the write can wait for the end:
           // a batch that cannot start at all is written once, not per file.
@@ -1174,6 +1239,8 @@
           try {
             const matches = await browser.downloads.search({ id: downloadId });
             if (matches && matches[0] && ["complete", "interrupted"].includes(matches[0].state)) {
+              // Before the next try starts, so that it gets the name back.
+              await discardPartialFile(matches[0]);
               context.state = DownloadQueue.applyDownloadSnapshot(
                 context.state,
                 withoutLocalFilename(matches[0]),
@@ -1307,7 +1374,7 @@
     }
 
     return {
-      enqueueDownloadBatch, forgetPrivateQueue, handleQueuedDownloadChange, persistQueueLocked, pumpQueueLocked, queueOperation,
+      discardPartialFile, enqueueDownloadBatch, forgetPrivateQueue, handleQueuedDownloadChange, persistQueueLocked, pumpQueueLocked, queueOperation,
       queueTaskIds, reconcileQueueLocked, recordCompletedLedgerTasksLocked, resumeStoredQueues,
       storageOperation, wakeQueueRetries
     };

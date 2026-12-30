@@ -4,6 +4,13 @@ All notable changes to AnyDownload are documented here.
 
 ## [Unreleased]
 
+## [1.38.2] - 2026-12-30
+
+### Fixed
+
+- Broken downloads no longer leave `.part` files and empty files behind. When a connection broke in the middle of a file, Firefox kept what it had, and every new try left another pair and saved the file as “name(1)”. AnyDownload now deletes both before it tries again or gives up, and the file keeps its name.
+- Files that were downloading when Firefox closed take the place of their unfinished copies when they start again, instead of being saved next to them.
+
 ## [1.38.1] - 2026-12-29
 
 ### Fixed

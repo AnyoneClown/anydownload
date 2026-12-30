@@ -5,8 +5,8 @@
   // snapshots with revisions, queue actions, and the download status of media.
   function create(deps) {
     const {
-      currentDownloadSession, ledgerIdentityForQueueTask, loadDownloadLedger, persistQueueLocked,
-      pumpQueueLocked, queueOperation, queueTaskIds, randomToken, reconcileQueueLocked,
+      currentDownloadSession, discardPartialFile, ledgerIdentityForQueueTask, loadDownloadLedger,
+      persistQueueLocked, pumpQueueLocked, queueOperation, queueTaskIds, randomToken, reconcileQueueLocked,
       recordCompletedLedgerTasksLocked
     } = deps;
     const Core = globalThis.ImageDownloaderCore;
@@ -222,7 +222,11 @@
     // the middle; such a file starts anew when it is resumed.
     async function cannotGoOn(downloadId) {
       const item = await firefoxDownload(downloadId);
-      return Boolean(item) && item.state === "interrupted" && item.canResume === false;
+      if (!item || item.state !== "interrupted" || item.canResume !== false) {
+        return false;
+      }
+      await discardPartialFile(item);
+      return true;
     }
 
     async function downloadQueueAction(message) {

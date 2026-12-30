@@ -428,6 +428,7 @@
       autoRetries: finiteInteger(read(value, "autoRetries", 0), 0, AUTO_RETRY_LIMIT),
       retryAt,
       ...(read(value, "resumed", false) === true && downloadId !== null ? { resumed: true } : {}),
+      ...(read(value, "placed", false) === true && !TERMINAL_STATUSES.has(status) ? { placed: true } : {}),
       needsReconciliation: Boolean(read(value, "needsReconciliation", false)) &&
         TERMINAL_STATUSES.has(status) && downloadId !== null,
       bytesReceived: totalBytes > 0 ? Math.min(bytesReceived, totalBytes) : bytesReceived,
@@ -997,6 +998,7 @@
           folder: job.folder,
           source: job.source,
           saveAs: job.saveAs,
+          placed: task.placed === true,
           attempt: task.attempt
         });
       }
@@ -1048,15 +1050,38 @@
     found.task.downloadSession = normalizeDownloadSession(read(options, "session", ""));
     found.task.status = "in_progress";
     found.task.needsReconciliation = false;
+    delete found.task.placed;
     found.task.updatedAt = now;
     refreshJob(state, found.job, now);
     return state;
   }
 
+  // Keeps the names Firefox gave to started files, by task id. `placed` says
+  // that the file at this name is the one Firefox made for this download.
+  function placeDownloads(inputState, filenames, options) {
+    const now = resolveNow(read(options, "now", undefined));
+    const selected = (task) => filenames.has(task.id) && task.downloadId !== null &&
+      !TERMINAL_STATUSES.has(task.status);
+    const state = cloneState(inputState, now, selected);
+    for (const job of state.jobs) {
+      for (const task of job.tasks.filter(selected)) {
+        task.filename = boundedString(filenames.get(task.id), MAX_FILENAME_LENGTH, task.filename);
+        if (task.filename === filenames.get(task.id)) {
+          task.placed = true;
+        }
+      }
+    }
+    return state;
+  }
+
   // Detaches files from downloads that Firefox cannot go on with, so their next
   // start is a new download. A paused file stays paused; the others are queued.
+  // With `leftBehind`, what Firefox wrote is still there, and a file that
+  // starts again by itself may take its place; the user's Resume can come days
+  // later, when another file may have that name.
   function releaseDownloads(inputState, taskIds, options) {
     const now = resolveNow(read(options, "now", undefined));
+    const leftBehind = read(options, "leftBehind", false) === true;
     const ids = new Set(taskIds);
     const selected = (task) => ids.has(task.id) && task.downloadId !== null && !TERMINAL_STATUSES.has(task.status);
     const state = cloneState(inputState, now, selected);
@@ -1069,6 +1094,9 @@
         task.bytesReceived = 0;
         task.totalBytes = 0;
         delete task.resumed;
+        if (!leftBehind || task.status === "paused") {
+          delete task.placed;
+        }
         task.updatedAt = now;
       }
       if (tasks.length) {
@@ -1310,6 +1338,9 @@
       liftHostHold(state, task);
     }
     task.needsReconciliation = TERMINAL_STATUSES.has(task.status) && !reconciled;
+    if (TERMINAL_STATUSES.has(task.status)) {
+      delete task.placed;
+    }
     task.updatedAt = now;
     recordOutcome(state, task, now);
     if (autoRetry && task.status === "interrupted") {
@@ -1692,6 +1723,7 @@
     task.retryAt = 0;
     task.needsReconciliation = false;
     delete task.resumed;
+    delete task.placed;
     task.bytesReceived = 0;
     task.totalBytes = 0;
     task.error = "";
@@ -1968,6 +2000,7 @@
     enqueueBatch,
     claimNextTasks,
     bindDownload,
+    placeDownloads,
     releaseDownloads,
     applyDownloadChange,
     applyDownloadSnapshot,
